@@ -393,10 +393,10 @@ impl ContainerOutlet {
             .get("file_external_id")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let mut text = format!(
-            "{} {external_id} attached from {path}",
-            if media { "Image" } else { "File" }
-        );
+        if !media && !external_id.is_empty() {
+            raw["link"] = json!(format!("file://{external_id}"));
+        }
+        let mut text = format_file_transfer_text(media, external_id, &path);
         if let Some(notice) = notice {
             text.push('\n');
             text.push_str(&notice);
@@ -411,32 +411,46 @@ impl ContainerOutlet {
     }
 }
 
+fn format_file_transfer_text(media: bool, external_id: &str, path: &str) -> String {
+    if media {
+        format!("Image {external_id} read from {path}")
+    } else if external_id.is_empty() {
+        format!("File uploaded from {path}")
+    } else {
+        format!("File {external_id} uploaded from {path}\nLink: file://{external_id}")
+    }
+}
+
+fn container_tool_specs(default_timeout: Duration) -> Vec<ToolSpec> {
+    let path_schema = json!({"type": "object", "properties": {
+        "local_path": {"type": "string", "description": "File path inside the task container. Relative paths start at /workspace; host paths are never accessible."}
+    }, "required": ["local_path"], "additionalProperties": false});
+    let mut download_schema = path_schema.clone();
+    download_schema["properties"]["file_id"] =
+        json!({"type": "string", "description": "Chat file external UUID."});
+    download_schema["required"] = json!(["file_id", "local_path"]);
+    vec![
+        ToolSpec::new("run_command", "Run a command in the Linux container shared by this chat and its subagents. Files persist between calls. Automatic deletion is limited to idle TTL eviction when retention limits are exceeded. argv takes precedence over command (/bin/sh -c). Default cwd: /workspace. Use the background wrapper for long cancellable work; stopping foreground chat generation does not cancel a dispatched exec. A timeout or background cancel first stops this command's processes, including background children. If selective stopping fails, the same container restarts: all concurrent commands stop, but files remain. Inspect workspace generation and reset warnings in every result. Never automatically retry a command with unknown outcome.", json!({
+            "type": "object", "properties": {
+                "command": {"type": "string"},
+                "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                "cwd": {"type": "string"},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}},
+                "stdin": {"type": "string"},
+                "timeout_seconds": {"type": "integer", "minimum": 1, "description": format!("Command timeout; default {} seconds. On timeout this command is stopped; if selective stopping fails, the container restarts with files preserved.", default_timeout.as_secs())},
+                "use_secrets": {"type": "array", "items": {"type": "string"}, "description": "Managed secret names to inject into this exec only. Raw progress is suppressed and exact values are redacted from the final output."}
+            }, "additionalProperties": false
+        })).with_background_support(),
+        ToolSpec::new("download_file", "Download a chat attachment into the task container; create parent directories as needed.", download_schema),
+        ToolSpec::new("upload_file", "Upload a regular file from the task container as a user-visible artifact and return its file://<UUID> link. Archive directories yourself first; symlinks are not followed.", path_schema.clone()),
+        ToolSpec::new("read_image", "Read an image from the task container for model visual inspection only; not attached to the user-visible message.", path_schema),
+    ]
+}
+
 #[async_trait]
 impl ToolProvider for ContainerOutlet {
     fn tools(&self) -> Vec<ToolSpec> {
-        let path_schema = json!({"type": "object", "properties": {
-            "local_path": {"type": "string", "description": "File path inside the task container. Relative paths start at /workspace; host paths are never accessible."}
-        }, "required": ["local_path"], "additionalProperties": false});
-        let mut download_schema = path_schema.clone();
-        download_schema["properties"]["file_id"] =
-            json!({"type": "string", "description": "Chat file external UUID."});
-        download_schema["required"] = json!(["file_id", "local_path"]);
-        vec![
-            ToolSpec::new("run_command", "Run a command in the Linux container shared by this chat and its subagents. Files persist between calls. Automatic deletion is limited to idle TTL eviction when retention limits are exceeded. argv takes precedence over command (/bin/sh -c). Default cwd: /workspace. Use the background wrapper for long cancellable work; stopping foreground chat generation does not cancel a dispatched exec. A timeout or background cancel first stops this command's processes, including background children. If selective stopping fails, the same container restarts: all concurrent commands stop, but files remain. Inspect workspace generation and reset warnings in every result. Never automatically retry a command with unknown outcome.", json!({
-                "type": "object", "properties": {
-                    "command": {"type": "string"},
-                    "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-                    "cwd": {"type": "string"},
-                    "env": {"type": "object", "additionalProperties": {"type": "string"}},
-                    "stdin": {"type": "string"},
-                    "timeout_seconds": {"type": "integer", "minimum": 1, "description": format!("Command timeout; default {} seconds. On timeout this command is stopped; if selective stopping fails, the container restarts with files preserved.", self.default_timeout.as_secs())},
-                    "use_secrets": {"type": "array", "items": {"type": "string"}, "description": "Managed secret names to inject into this exec only. Raw progress is suppressed and exact values are redacted from the final output."}
-                }, "additionalProperties": false
-            })).with_background_support(),
-            ToolSpec::new("download_file", "Download a chat attachment into the task container; create parent directories as needed.", download_schema),
-            ToolSpec::new("upload_file", "Upload a regular file from the task container as a user-visible artifact. Archive directories yourself first; symlinks are not followed.", path_schema.clone()),
-            ToolSpec::new("read_image", "Read an image from the task container and attach it as media input.", path_schema),
-        ]
+        container_tool_specs(self.default_timeout)
     }
 
     fn metadata(&self) -> Map<String, Value> {
@@ -899,6 +913,38 @@ mod tests {
                 &["secret".into(), "long-secret".into()]
             ),
             "[REDACTED] short"
+        );
+    }
+    #[test]
+    fn file_tools_document_visibility_and_return_canonical_links() {
+        let tools = container_tool_specs(Duration::from_secs(300));
+        let read_image = tools.iter().find(|tool| tool.name == "read_image").unwrap();
+        assert!(read_image.description.contains("model visual inspection only"));
+        assert!(read_image
+            .description
+            .contains("not attached to the user-visible message"));
+
+        let upload_file = tools
+            .iter()
+            .find(|tool| tool.name == "upload_file")
+            .unwrap();
+        assert!(upload_file.description.contains("file://<UUID>"));
+
+        assert_eq!(
+            format_file_transfer_text(
+                false,
+                "11111111-2222-3333-4444-555555555555",
+                "/workspace/report.docx"
+            ),
+            "File 11111111-2222-3333-4444-555555555555 uploaded from /workspace/report.docx\nLink: file://11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(
+            format_file_transfer_text(
+                true,
+                "11111111-2222-3333-4444-555555555555",
+                "/workspace/page.png"
+            ),
+            "Image 11111111-2222-3333-4444-555555555555 read from /workspace/page.png"
         );
     }
 }

@@ -688,6 +688,9 @@ async fn binary_files_images_and_streaming_safety_limits() {
         let uploaded = outlet.call("upload_file", json!({"local_path":"/workspace/reports/document.bin"}), ctx()).await?;
         ensure!(uploaded.artifacts.len() == 1 && uploaded.media.is_empty(), "upload must return an artifact");
         ensure!(uploaded.raw["sha256"] == expected_hash, "uploaded sha256 changed");
+        let uploaded_id = uploaded.artifacts[0]["file_external_id"].as_str().unwrap_or_default();
+        ensure!(uploaded.text.contains(&format!("Link: file://{uploaded_id}")), "canonical file link missing: {}", uploaded.text);
+        ensure!(uploaded.raw["link"] == format!("file://{uploaded_id}"), "canonical file link missing from raw metadata");
         let uploads = server.uploads();
         ensure!(uploads.len() == 1 && uploads[0].body == binary, "Docker extraction or chunked HTTP upload changed binary bytes");
         ensure!(uploads[0].path.starts_with(&format!("/api/outlet/calls/{CALL}/files")), "file upload escaped call scope");
@@ -696,6 +699,7 @@ async fn binary_files_images_and_streaming_safety_limits() {
         outlet.call("download_file", json!({"file_id":image_id, "local_path":"/workspace/page.png"}), ctx()).await?;
         let image = outlet.call("read_image", json!({"local_path":"/workspace/page.png"}), ctx()).await?;
         ensure!(image.media.len() == 1 && image.artifacts.is_empty(), "image must return model media");
+        ensure!(image.text.contains("read from /workspace/page.png"), "unexpected read_image text: {}", image.text);
         let uploads = server.uploads();
         ensure!(uploads.len() == 2 && uploads[1].body == png, "image bytes changed");
         ensure!(uploads[1].headers.get("content-type").map(String::as_str) == Some("application/octet-stream"), "file transport must stay opaque to server body parsers");

@@ -316,7 +316,7 @@ impl ShellOutlet {
             .get("file_external_id")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let mut text = format!("Image {external_id} attached from {display_path}");
+        let mut text = format!("Image {external_id} read from {display_path}");
         if let Some(notice) = notice {
             text.push('\n');
             text.push_str(&notice);
@@ -384,13 +384,22 @@ impl ShellOutlet {
             .get("file_external_id")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let text = if external_id.is_empty() {
+            "File uploaded".to_string()
+        } else {
+            format!("File {external_id} uploaded\nLink: file://{external_id}")
+        };
+        let mut raw = json!({
+            "path": path.to_string_lossy(),
+            "sha256": sha256,
+        });
+        if !external_id.is_empty() {
+            raw["link"] = json!(format!("file://{external_id}"));
+        }
 
         Ok(ToolResult {
-            text: format!("File {external_id} uploaded"),
-            raw: json!({
-                "path": path.to_string_lossy(),
-                "sha256": sha256,
-            }),
+            text,
+            raw,
             media: Vec::new(),
             artifacts: vec![uploaded],
         })
@@ -405,7 +414,7 @@ impl ToolProvider for ShellOutlet {
                 .with_background_support(),
             ToolSpec::new(
                 "read_image",
-                "Read an image file from the runner filesystem and attach it as media input.",
+                "Read an image file from the runner filesystem for model visual inspection only; not attached to the user-visible message.",
                 read_image_schema(),
             ),
             ToolSpec::new(
@@ -415,7 +424,7 @@ impl ToolProvider for ShellOutlet {
             ),
             ToolSpec::new(
                 "upload_file",
-                "Upload a runner filesystem file as a user-visible artifact.",
+                "Upload a runner filesystem file as a user-visible artifact and return its file://<UUID> link.",
                 upload_file_schema(),
             ),
         ]
@@ -1796,7 +1805,7 @@ mod tests {
         assert_eq!(result.media[0]["file_external_id"], "snapshot-image");
         assert_eq!(
             result.text,
-            format!("Image snapshot-image attached from {}", path.display())
+            format!("Image snapshot-image read from {}", path.display())
         );
     }
 
@@ -1840,7 +1849,7 @@ mod tests {
         let (first_line, notice) = result.text.split_once('\n').unwrap();
         assert_eq!(
             first_line,
-            format!("Image downscaled-image attached from {}", path.display())
+            format!("Image downscaled-image read from {}", path.display())
         );
         assert!(
             notice.starts_with("Image was downscaled from 3000x120 ("),
@@ -1966,5 +1975,51 @@ mod tests {
             .iter()
             .filter(|tool| tool.name != "run_command")
             .all(|tool| !tool.supports_background));
+
+        let read_image = tools.iter().find(|tool| tool.name == "read_image").unwrap();
+        assert!(read_image.description.contains("model visual inspection only"));
+        assert!(read_image
+            .description
+            .contains("not attached to the user-visible message"));
+
+        let upload_file = tools
+            .iter()
+            .find(|tool| tool.name == "upload_file")
+            .unwrap();
+        assert!(upload_file.description.contains("file://<UUID>"));
+    }
+
+    #[tokio::test]
+    async fn upload_file_returns_canonical_file_link() {
+        let path = unique_temp_path("report.txt");
+        tokio::fs::write(&path, b"hello artifact").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = spawn_upload_server(listener, "11111111-2222-3333-4444-555555555555");
+        let context = CallContext::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            format!("http://{address}"),
+            "token",
+            "upload-call",
+        );
+
+        let result = ShellOutlet::new()
+            .upload_file(context, json!({"local_path": path}))
+            .await
+            .unwrap();
+        let upload = server.await.unwrap();
+        tokio::fs::remove_file(&path).await.unwrap();
+
+        assert_eq!(upload.body, b"hello artifact");
+        assert_eq!(
+            result.text,
+            "File 11111111-2222-3333-4444-555555555555 uploaded\nLink: file://11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(
+            result.raw["link"],
+            "file://11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(result.artifacts.len(), 1);
+        assert!(result.media.is_empty());
     }
 }

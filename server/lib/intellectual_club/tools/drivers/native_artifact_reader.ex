@@ -28,7 +28,7 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReader do
 
   @impl true
   def description do
-    "Read chat artifacts by file_id, search extracted text, attach images, and save text files."
+    "Read chat artifacts by file_id, search extracted text, inspect images, and save text files."
   end
 
   @impl true
@@ -161,7 +161,8 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReader do
       },
       %{
         "name" => "read_image",
-        "description" => "Read an image artifact by file_id and attach it as image media.",
+        "description" =>
+          "Read an image artifact by file_id for model visual inspection only; not attached to the user-visible message.",
         "schema" => %{
           "type" => "object",
           "properties" => %{
@@ -177,7 +178,8 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReader do
       },
       %{
         "name" => "upload_file",
-        "description" => "Save text as a user-visible text artifact.",
+        "description" =>
+          "Save text as a user-visible text artifact and return its file://<UUID> link.",
         "schema" => %{
           "type" => "object",
           "properties" => %{
@@ -439,9 +441,10 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReader do
          {:ok, file} <- Files.create_from_binary(filename, "text/plain", text) do
       {:ok,
        %ExecutionResult{
-         text: "File #{file.external_id} uploaded",
+         text: "File #{file.external_id} uploaded\nLink: file://#{file.external_id}",
          raw: %{
            "file_id" => file.external_id,
+           "link" => "file://#{file.external_id}",
            "filename" => file.filename,
            "mime_type" => file.mime_type,
            "size_bytes" => file.size_bytes

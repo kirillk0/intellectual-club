@@ -72,9 +72,11 @@ so files remain in the writable layer and cleanup has no hidden persistent volum
   optional `cwd`, `env`, `stdin`, positive `timeout_seconds`, `use_secrets`.
 - `download_file(file_id, local_path)`: authorized chat attachment to the container;
   creates parent directories.
-- `upload_file(local_path)`: regular container file to a user-visible chat artifact.
-- `read_image(local_path)`: image file as model image input. JPEG/PNG/GIF/WebP files
-  within the inline limits are attached unchanged; other decodable images, BMP
+- `upload_file(local_path)`: regular container file to a user-visible chat artifact
+  (returns its `file://<UUID>` link).
+- `read_image(local_path)`: image file for model visual inspection only (not attached
+  to the user-visible message). JPEG/PNG/GIF/WebP files
+  within the inline limits are read unchanged; other decodable images, BMP
   included, are converted as described in [Image Input](../../README.md#image-input).
 
 Relative paths start at `/workspace`; absolute paths are also container paths, never

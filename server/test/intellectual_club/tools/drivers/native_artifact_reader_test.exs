@@ -325,10 +325,11 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReaderTest do
                "filename" => "../answer.txt"
              })
 
-    assert result.text =~ "File "
     assert [%{file_id: file_id, file_external_id: file_external_id}] = result.artifacts
     assert is_integer(file_id)
     assert is_binary(file_external_id)
+    assert result.text == "File #{file_external_id} uploaded\nLink: file://#{file_external_id}"
+    assert result.raw["link"] == "file://#{file_external_id}"
 
     assert {:ok, {file, payload}} = Files.load_payload(file_id)
     assert file.filename == "answer.txt"

@@ -206,7 +206,8 @@ defmodule IntellectualClub.Tools.Drivers.Ssh do
       },
       %{
         "name" => "read_image",
-        "description" => "Read an image file from the remote host and attach it as media.",
+        "description" =>
+          "Read an image file from the remote host for model visual inspection only; not attached to the user-visible message.",
         "schema" => %{
           "type" => "object",
           "properties" => %{
@@ -240,7 +241,8 @@ defmodule IntellectualClub.Tools.Drivers.Ssh do
       },
       %{
         "name" => "upload_file",
-        "description" => "Upload a remote file as a user-visible artifact.",
+        "description" =>
+          "Upload a remote file as a user-visible artifact and return its file://<UUID> link.",
         "schema" => %{
           "type" => "object",
           "properties" => %{
@@ -662,8 +664,12 @@ defmodule IntellectualClub.Tools.Drivers.Ssh do
          {:ok, file} <- Files.create_from_binary(Path.basename(remote_path), mime_type, payload) do
       {:ok,
        %ExecutionResult{
-         text: "File #{file.external_id} uploaded",
-         raw: %{"path" => remote_path},
+         text: "File #{file.external_id} uploaded\nLink: file://#{file.external_id}",
+         raw: %{
+           "path" => remote_path,
+           "file_id" => file.external_id,
+           "link" => "file://#{file.external_id}"
+         },
          media: [],
          artifacts: [file_result(file)]
        }}
