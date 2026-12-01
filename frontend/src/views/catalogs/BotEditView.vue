@@ -8,7 +8,12 @@
       :navDisabled="navDisabled"
       :showDelete="!isNew && !sharedReadonly"
       :showDuplicate="!isNew"
+      :loading="loading"
+      :loadError="Boolean(loadError)"
       :saving="saving"
+      :duplicating="duplicating"
+      :deleting="deleting"
+      :duplicated="duplicated"
       @save="save"
       @cancel="cancelChanges"
       @close="goList"
@@ -18,10 +23,11 @@
       @delete="remove"
       @duplicate="duplicate"
     >
-      <template #extra-actions>
+      <template #extra-actions="{ disabled }">
         <ShareToolbarButton
           v-if="!isNew && !sharedReadonly"
           :shared="hasOutgoingShares"
+          :disabled="disabled"
           @click="openShareModal"
         />
       </template>
@@ -37,7 +43,7 @@
       <strong>Shared with you.</strong> This bot is read-only. Duplicate it to create an editable copy.
     </div>
 
-    <fieldset class="stack" :disabled="loading || saving || Boolean(loadError)">
+    <fieldset class="stack" :disabled="loading || busy || Boolean(loadError)">
       <div class="card stack">
         <div v-if="formErrors.length" class="error-text">{{ formErrors.join(' ') }}</div>
 
@@ -904,7 +910,11 @@ editor.registerDirtySource(
   () => bindings.dirty.value || compatibleTagBindingsDirty.value || toolBindings.dirty.value
 );
 const saving = computed(() => editor.saving.value);
-const guardDirty = computed(() => dirty.value && !saving.value);
+const duplicating = editor.duplicating;
+const deleting = editor.deleting;
+const duplicated = editor.duplicated;
+const busy = editor.busy;
+const guardDirty = computed(() => dirty.value && !busy.value);
 const headerDirty = computed(() => dirty.value && !loading.value && !loadError.value);
 
 useUnsavedChangesGuard(guardDirty);
@@ -931,10 +941,11 @@ const toolsTabCount = computed(() => toolBindings.sortedToolBindings.value.lengt
 const configTagsTabCount = computed(() => draftCompatibleTagIds.value.length);
 const firstMessagesTabCount = computed(() => form.first_messages.length);
 const save = async () => {
-  if (saving.value) return;
+  if (busy.value) return;
   await editor.save();
 };
 const cancelChanges = () => {
+  if (busy.value) return;
   editor.reset();
   bindings.reset();
   resetCompatibleTagBindings(currentCompatibleTagBindings.value.map((binding) => ({ ...binding })));

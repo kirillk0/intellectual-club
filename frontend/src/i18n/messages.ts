@@ -406,6 +406,8 @@ export const ruMessages: Record<string, string> = {
   'Download JSON': 'Скачать JSON',
   'Duplicate': 'Дублировать',
   'Duplicate is not available for this record.': 'Дублирование недоступно для этой записи.',
+  'Duplicated': 'Дублировано',
+  'Duplicating…': 'Дублирование…',
   'Edit': 'Изменить',
   'Edit queued message': 'Изменить сообщение в очереди',
   'Edit queued steer': 'Изменить отложенное направление',

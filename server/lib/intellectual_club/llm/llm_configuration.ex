@@ -8,6 +8,7 @@ defmodule IntellectualClub.Llm.LlmConfiguration do
     extensions: [AshJsonApi.Resource],
     authorizers: [Ash.Policy.Authorizer]
 
+  alias IntellectualClub.Duplication
   alias IntellectualClub.Llm.LlmConfigurationKnowledgeBlock
   alias IntellectualClub.Llm.LlmConfigurationTagBinding
   alias IntellectualClub.Llm.Validations.CompleteManualPricing
@@ -326,7 +327,7 @@ defmodule IntellectualClub.Llm.LlmConfiguration do
         |> Ash.Changeset.change_attributes(%{
           provider_id: source.provider_id,
           model_name: source.model_name,
-          note: source.note,
+          note: Duplication.next_copy_label(source.note),
           parameters: source.parameters,
           temperature: source.temperature,
           reasoning_effort: source.reasoning_effort,

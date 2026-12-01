@@ -2,9 +2,10 @@
   <button
     class="icon-button crud-icon-button share-toolbar-button"
     type="button"
+    :disabled="disabled"
     :aria-label="accessibleLabel"
     :title="accessibleLabel"
-    @click="emit('click')"
+    @click="handleClick"
   >
     <SvgIcon name="share-outgoing" size="16" />
     <span v-if="shared" class="share-toolbar-button__indicator" aria-hidden="true"></span>
@@ -17,6 +18,7 @@ import SvgIcon from '@/components/icons/SvgIcon.vue';
 
 const props = defineProps<{
   shared?: boolean;
+  disabled?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -26,6 +28,11 @@ const emit = defineEmits<{
 const accessibleLabel = computed(() =>
   props.shared ? 'Sharing settings. Shared with groups.' : 'Sharing settings'
 );
+
+const handleClick = () => {
+  if (props.disabled) return;
+  emit('click');
+};
 </script>
 
 <style scoped>
@@ -45,7 +52,7 @@ const accessibleLabel = computed(() =>
   pointer-events: none;
 }
 
-.share-toolbar-button:hover .share-toolbar-button__indicator {
+.share-toolbar-button:hover:not(:disabled) .share-toolbar-button__indicator {
   box-shadow: 0 0 0 2px var(--color-surface-hover);
 }
 </style>

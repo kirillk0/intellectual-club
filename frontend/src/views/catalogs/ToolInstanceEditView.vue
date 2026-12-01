@@ -8,7 +8,12 @@
       :navDisabled="navDisabled"
       :showDelete="!isNew && !sharedReadonly"
       :showDuplicate="!isNew"
+      :loading="loading"
+      :loadError="Boolean(loadError)"
       :saving="saving || discovering"
+      :duplicating="duplicating"
+      :deleting="deleting"
+      :duplicated="duplicated"
       @save="saveWithValidation"
       @cancel="reset"
       @close="goList"
@@ -18,10 +23,11 @@
       @delete="remove"
       @duplicate="duplicate"
     >
-      <template #extra-actions>
+      <template #extra-actions="{ disabled }">
         <ShareToolbarButton
           v-if="!isNew && !sharedReadonly"
           :shared="sharing.hasOutgoingShares.value"
+          :disabled="disabled"
           @click="sharing.openModal"
         />
       </template>
@@ -37,7 +43,7 @@
       <strong>Shared with you.</strong> This tool is read-only. Duplicate it to create an editable copy.
     </div>
 
-    <fieldset class="stack" :disabled="loading || saving || Boolean(loadError)">
+    <fieldset class="stack" :disabled="loading || busy || Boolean(loadError)">
       <div class="card stack">
         <fieldset class="stack" :disabled="sharedReadonly">
           <div v-if="formErrors.length" class="error-text">{{ formErrors.join(' ') }}</div>
@@ -183,7 +189,7 @@
             :manifest-text="luaManifestText"
             :source-error="configFieldErrorMessage('source')"
             :manifest-error="luaManifestError || configFieldErrorMessage('manifest')"
-            :readonly="sharedReadonly || loading || saving || Boolean(loadError)"
+            :readonly="sharedReadonly || loading || busy || Boolean(loadError)"
             @update:source="updateLuaSource"
             @update:manifest-text="updateLuaManifest"
           />
@@ -399,7 +405,7 @@
             v-else-if="toolTab === 'description'"
             v-model:content="form.description"
             :content-error="errors.hasField('description') ? errors.messageFor('description') : null"
-            :readonly="loading || saving || Boolean(loadError) || sharedReadonly"
+            :readonly="loading || busy || Boolean(loadError) || sharedReadonly"
             label="Description"
             placeholder="Describe when and how the model should use this tool."
             hint="Visible to the model when this tool is available."
@@ -1205,10 +1211,14 @@ const managedSecretsError = managedSecrets.error;
 const managedSecretsDirty = managedSecrets.dirty;
 const replaceManagedSecrets = managedSecrets.replaceSecrets;
 const saving = computed(() => editor.saving.value || managedSecrets.syncing.value);
+const duplicating = editor.duplicating;
+const deleting = editor.deleting;
+const duplicated = editor.duplicated;
+const busy = computed(() => saving.value || duplicating.value || deleting.value);
 const dirty = computed(() => editor.dirty.value || managedSecretsDirty.value || luaManifestDraftDirty.value);
 editor.registerDirtySource(() => managedSecretsDirty.value);
 editor.registerDirtySource(() => luaManifestDraftDirty.value);
-useUnsavedChangesGuard(computed(() => dirty.value && !saving.value));
+useUnsavedChangesGuard(computed(() => dirty.value && !busy.value));
 const sharedReadonly = computed(() => !isNew.value && form.can_edit === false);
 const sharing = useResourceGroupSharing({
   resourceKey: 'tool-instance-shares',
@@ -1264,13 +1274,13 @@ const resetConfigText = () => {
 };
 
 function updateLuaSource(source: string) {
-  if (sharedReadonly.value || loading.value || saving.value) return;
+  if (sharedReadonly.value || loading.value || busy.value) return;
   form.config = { ...form.config, source };
   clearConfigFieldErrors('source');
 }
 
 function updateLuaManifest(text: string) {
-  if (sharedReadonly.value || loading.value || saving.value) return;
+  if (sharedReadonly.value || loading.value || busy.value) return;
   luaManifestText.value = text;
   clearConfigFieldErrors('manifest');
   const parsed = luaManifestValidation.value;
@@ -1296,12 +1306,14 @@ const handleConfigInput = () => {
 };
 
 const reset = () => {
+  if (busy.value || discovering.value) return;
   editor.reset();
   managedSecrets.reset();
   aliasTouched.value = false;
   resetConfigText();
 };
 const createNew = () => {
+  if (busy.value || discovering.value) return;
   aliasTouched.value = false;
   editor.createNew();
 };
@@ -2396,7 +2408,7 @@ async function toggleFunctionInterruption(fn: ToolFunctionRow, event: Event) {
 }
 
 const saveWithValidation = async () => {
-  if (discovering.value || sharedReadonly.value) return;
+  if (busy.value || discovering.value || sharedReadonly.value) return;
 
   if (isLua.value && luaManifestError.value) {
     toolTab.value = 'settings';

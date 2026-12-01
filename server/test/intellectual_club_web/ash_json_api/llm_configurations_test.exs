@@ -178,9 +178,13 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmConfigurationsTest do
           })
         )
 
-      {copy_id, _response} =
+      {copy_id, response} =
         duplicate!(owner, "/api/ash/llm-configurations", "llm-configurations", source.id)
 
+      copy = Ash.get!(LlmConfiguration, copy_id, actor: actor)
+      assert copy.model_name == source.model_name
+      assert copy.note == "cfg copy"
+      assert response["data"]["attributes"]["note"] == "cfg copy"
       assert_stored_settings(copy_id, actor, settings)
 
       assert LlmConfigurationKnowledgeBlock
@@ -197,6 +201,30 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmConfigurationsTest do
              |> Ash.read!(actor: actor)
              |> Enum.map(& &1.llm_configuration_tag_id)
              |> Enum.sort() == Enum.sort([tag_a.id, tag_b.id])
+    end
+
+    test "marks duplicated notes with copy and increments subsequent copy suffixes" do
+      %{user: actor} = owner = user_fixture()
+      provider = create_provider!(actor)
+
+      for {initial_note, expected_notes} <- [
+            {nil, ["copy", "copy 2", "copy 3"]},
+            {"   ", ["copy", "copy 2"]},
+            {"fast", ["fast copy", "fast copy 2", "fast copy 3"]}
+          ] do
+        source = create_configuration!(actor, provider: provider, note: initial_note)
+
+        Enum.reduce(expected_notes, source.id, fn expected_note, current_id ->
+          {copy_id, response} =
+            duplicate!(owner, "/api/ash/llm-configurations", "llm-configurations", current_id)
+
+          copy = Ash.get!(LlmConfiguration, copy_id, actor: actor)
+          assert copy.model_name == source.model_name
+          assert copy.note == expected_note
+          assert response["data"]["attributes"]["note"] == expected_note
+          copy_id
+        end)
+      end
     end
   end
 

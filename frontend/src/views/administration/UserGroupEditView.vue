@@ -7,7 +7,10 @@
       :total="totalCount"
       :navDisabled="navDisabled"
       :showDelete="!isNew"
+      :loading="loading"
+      :loadError="Boolean(loadError)"
       :saving="saving"
+      :deleting="deleting"
       @save="save"
       @cancel="reset"
       @close="goList"
@@ -25,7 +28,7 @@
       @keep-editing="keepEditingRemoteDocument"
     />
 
-    <fieldset class="stack" :disabled="loading || saving || Boolean(loadError)">
+    <fieldset class="stack" :disabled="loading || busy || Boolean(loadError)">
       <div class="card stack">
         <div v-if="saveFormErrors.length" class="error-text">{{ saveFormErrors.join(' ') }}</div>
 
@@ -175,6 +178,8 @@ const form = editor.form;
 const loaded = editor.loaded;
 const loading = computed(() => editor.loading.value || usersQuery.isPending.value);
 const saving = editor.saving;
+const deleting = editor.deleting;
+const busy = editor.busy;
 const loadError = editor.loadError;
 const remoteUpdateAvailable = editor.remoteUpdateAvailable;
 const reloadRemoteDocument = editor.reloadRemoteDocument;
@@ -193,7 +198,7 @@ const saveFormErrors = computed(() => saveErrors.formErrors.value);
 const dirty = editor.dirty;
 const headerDirty = computed(() => dirty.value && !loading.value && !loadError.value);
 
-useUnsavedChangesGuard(dirty);
+useUnsavedChangesGuard(computed(() => dirty.value && !deleting.value));
 
 function toggleUser(userId: number) {
   form.user_ids = normalizeIdList(
@@ -205,6 +210,7 @@ function toggleUser(userId: number) {
 }
 
 function reset() {
+  if (busy.value) return;
   editor.reset();
 }
 
@@ -213,6 +219,7 @@ function detailValue(value?: string | null) {
 }
 
 async function save() {
+  if (busy.value) return;
   await editor.save();
 }
 </script>

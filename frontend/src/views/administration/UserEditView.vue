@@ -7,7 +7,10 @@
       :total="totalCount"
       :navDisabled="navDisabled"
       :showDelete="!isNew && !isSelf"
+      :loading="loading"
+      :loadError="Boolean(loadError)"
       :saving="saving"
+      :deleting="deleting"
       @save="save"
       @cancel="reset"
       @close="goList"
@@ -25,7 +28,7 @@
       @keep-editing="keepEditingRemoteDocument"
     />
 
-    <fieldset class="stack" :disabled="loading || saving || Boolean(loadError)">
+    <fieldset class="stack" :disabled="loading || busy || Boolean(loadError)">
       <div class="card stack">
         <div v-if="saveFormErrors.length" class="error-text">{{ saveFormErrors.join(' ') }}</div>
 
@@ -366,6 +369,8 @@ const form = editor.form;
 const loaded = editor.loaded;
 const loading = computed(() => editor.loading.value || groupsQuery.isPending.value);
 const saving = editor.saving;
+const deleting = editor.deleting;
+const busy = editor.busy;
 const loadError = editor.loadError;
 const remoteUpdateAvailable = editor.remoteUpdateAvailable;
 const reloadRemoteDocument = editor.reloadRemoteDocument;
@@ -411,7 +416,7 @@ const canResetPassword = computed(
 );
 const resettingPassword = ref(false);
 
-useUnsavedChangesGuard(dirty);
+useUnsavedChangesGuard(computed(() => dirty.value && !deleting.value));
 
 function toggleGroup(groupId: number) {
   form.group_ids = normalizeIdList(
@@ -437,6 +442,7 @@ watch(
 );
 
 function reset() {
+  if (busy.value) return;
   editor.reset();
 
   if (isNew.value) {
@@ -491,7 +497,7 @@ async function syncCurrentSessionIfNeeded(userId: number | undefined) {
 }
 
 async function save() {
-  if (saving.value) return;
+  if (busy.value) return;
   saveErrors.clear();
 
   if (isNew.value && passwordMismatch.value) {

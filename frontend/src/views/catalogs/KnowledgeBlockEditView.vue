@@ -8,7 +8,12 @@
       :navDisabled="navDisabled"
       :showDelete="!isNew && !sharedReadonly"
       :showDuplicate="!isNew"
+      :loading="loading"
+      :loadError="Boolean(loadError)"
       :saving="saving"
+      :duplicating="duplicating"
+      :deleting="deleting"
+      :duplicated="duplicated"
       @save="save"
       @cancel="cancelChanges"
       @close="goList"
@@ -18,10 +23,11 @@
       @delete="remove"
       @duplicate="duplicate"
     >
-      <template #extra-actions>
+      <template #extra-actions="{ disabled }">
         <ShareToolbarButton
           v-if="!isNew && !sharedReadonly"
           :shared="sharing.hasOutgoingShares.value"
+          :disabled="disabled"
           @click="sharing.openModal"
         />
       </template>
@@ -35,7 +41,7 @@
     />
     <KnowledgeBlockReadonlyBanner v-if="sharedReadonly" />
 
-    <fieldset class="stack" :disabled="loading || saving || Boolean(loadError)">
+    <fieldset class="stack" :disabled="loading || busy || Boolean(loadError)">
       <fieldset class="stack" :disabled="sharedReadonly">
         <KnowledgeBlockMainFields
           v-model:name="form.name"
@@ -61,7 +67,7 @@
             ref="codeEditorRef"
             v-model:content="form.content"
             :content-error="contentError"
-            :readonly="loading || saving || Boolean(loadError) || sharedReadonly"
+            :readonly="loading || busy || Boolean(loadError) || sharedReadonly"
             @clear-content-error="errors.clearField('content')"
           />
 
@@ -444,9 +450,13 @@ const saving = computed(
     fileBindings.syncing.value ||
     managedSecrets.syncing.value
 );
+const duplicating = editor.duplicating;
+const deleting = editor.deleting;
+const duplicated = editor.duplicated;
+const busy = computed(() => saving.value || duplicating.value || deleting.value);
 const filesActionDisabled = computed(
   () =>
-    saving.value ||
+    busy.value ||
     sharedReadonly.value ||
     filesLoading.value ||
     (!isNew.value && !fileBindings.loaded.value)
@@ -510,7 +520,7 @@ const dirty = computed(
 editor.registerDirtySource(
   () => tagsDirty.value || filesDirty.value || managedSecretsDirty.value
 );
-const guardDirty = computed(() => dirty.value && !saving.value);
+const guardDirty = computed(() => dirty.value && !busy.value);
 const headerDirty = computed(() => dirty.value && !loading.value && !loadError.value);
 useUnsavedChangesGuard(guardDirty);
 
@@ -519,7 +529,7 @@ function clearField(field: 'name' | 'version') {
 }
 
 const save = async () => {
-  if (saving.value) return;
+  if (busy.value) return;
   const contentDraftKeyBeforeSave = knowledgeBlockContentDraftStorageKey.value;
 
   suppressFilesAutoLoad.value = true;
@@ -568,6 +578,7 @@ async function saveRelated(blockId: number | null): Promise<boolean> {
 }
 
 const cancelChanges = () => {
+  if (busy.value) return;
   codeEditorRef.value?.resetScroll();
   editor.reset();
   tagsDraft.reset();

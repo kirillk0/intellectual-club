@@ -21,6 +21,30 @@ function deepClone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+const RECENT_DUPLICATE_FEEDBACK_MS = 1800;
+
+const recentDuplicate = ref<{ type: string; id: number } | null>(null);
+let recentDuplicateTimer: number | null = null;
+
+export function clearRecentCrudDuplicateFeedback() {
+  if (recentDuplicateTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(recentDuplicateTimer);
+  }
+  recentDuplicateTimer = null;
+  recentDuplicate.value = null;
+}
+
+function markRecentDuplicate(type: string, id: number) {
+  clearRecentCrudDuplicateFeedback();
+  recentDuplicate.value = { type, id };
+  if (typeof window !== 'undefined') {
+    recentDuplicateTimer = window.setTimeout(() => {
+      recentDuplicateTimer = null;
+      recentDuplicate.value = null;
+    }, RECENT_DUPLICATE_FEEDBACK_MS);
+  }
+}
+
 type QueryValue = string | number | boolean | null | undefined;
 type CrudFormState<TForm extends Record<string, unknown>> = Reactive<TForm>;
 type CrudDirtyForm<TForm extends Record<string, unknown>> = TForm | CrudFormState<TForm>;
@@ -104,6 +128,13 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
   const saving = ref(false);
   const deleting = ref(false);
   const duplicating = ref(false);
+  const busy = computed(() => saving.value || deleting.value || duplicating.value);
+  const duplicated = computed(
+    () =>
+      !duplicating.value &&
+      recentDuplicate.value?.type === options.type &&
+      recentDuplicate.value?.id === numericId.value
+  );
   const loadError = ref<string | null>(null);
   const remoteUpdateAvailable = ref(false);
   const remoteDocument = ref<JsonApiSingleResponse | null>(null);
@@ -155,6 +186,8 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
   });
 
   const navigateTo = (id: number) => {
+    if (busy.value) return;
+    clearRecentCrudDuplicateFeedback();
     if (stack.active.value) {
       return stackNav.replace({ path: options.editPath(id), query: editorQuery.value });
     }
@@ -169,11 +202,15 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
   });
 
   const reset = () => {
+    if (busy.value) return;
+    clearRecentCrudDuplicateFeedback();
     Object.assign(form, deepClone(base.value));
     errors.clear();
   };
 
   const goList = () => {
+    if (busy.value) return;
+    clearRecentCrudDuplicateFeedback();
     if (stack.active.value) {
       stackNav.close();
       return;
@@ -181,7 +218,11 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
     return stackNav.push(returnTo.value || options.indexPath);
   };
 
-  const createNew = () => stackNav.replace({ path: options.editPath('new'), query: editorQuery.value });
+  const createNew = () => {
+    if (busy.value) return;
+    clearRecentCrudDuplicateFeedback();
+    return stackNav.replace({ path: options.editPath('new'), query: editorQuery.value });
+  };
 
   const documentQuery = (mode: 'load' | 'save' | 'duplicate') => {
     const params = options.documentQuery?.({ mode });
@@ -252,6 +293,12 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
   const startSession = () => {
     sessionVersion += 1;
     createdId.value = undefined;
+    if (
+      recentDuplicate.value?.type === options.type &&
+      recentDuplicate.value.id !== numericId.value
+    ) {
+      clearRecentCrudDuplicateFeedback();
+    }
     errors.clear();
     loadError.value = null;
     remoteDocument.value = null;
@@ -294,7 +341,7 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
       return;
     }
 
-    if (saving.value) return;
+    if (busy.value) return;
 
     if (hasDirtyDraft()) {
       if (nextFingerprint === dismissedRemoteFingerprint) return;
@@ -359,8 +406,16 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
     }
   );
 
+  watch(
+    () => dirty.value,
+    (isDirty) => {
+      if (isDirty && duplicated.value) clearRecentCrudDuplicateFeedback();
+    }
+  );
+
   const save = async () => {
-    if (saving.value) return false;
+    if (busy.value) return false;
+    clearRecentCrudDuplicateFeedback();
     const writeSession = sessionVersion;
     const writeId = numericId.value ?? createdId.value;
     errors.clear();
@@ -434,9 +489,11 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
   };
 
   const remove = async () => {
-    if (deleting.value) return;
+    if (busy.value || loading.value || loadError.value) return;
     if (isNew.value || numericId.value === undefined) return;
     if (!window.confirm('Delete this record?')) return;
+    if (busy.value || loading.value || loadError.value) return;
+    clearRecentCrudDuplicateFeedback();
     errors.clear();
     loadError.value = null;
     deleting.value = true;
@@ -467,12 +524,13 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
   };
 
   const duplicate = async () => {
-    if (duplicating.value) return;
+    if (busy.value || loading.value || loadError.value) return;
     if (isNew.value || numericId.value === undefined) return;
     if (!options.duplicatePath) {
       alert('Duplicate is not available for this record.');
       return;
     }
+    clearRecentCrudDuplicateFeedback();
     duplicating.value = true;
     const duplicateSession = sessionVersion;
     const sourceId = numericId.value;
@@ -480,15 +538,17 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
     loadError.value = null;
 
     try {
-      const duplicated = await jsonApiCreate(
+      const duplicatedResponse = await jsonApiCreate(
         options.duplicatePath(sourceId),
         options.type,
         {},
         documentQuery('duplicate')
       );
       if (sessionVersion !== duplicateSession || numericId.value !== sourceId) return;
-      const newId = toIntId(duplicated.data?.id);
-      const canonical = newId ? await readCanonicalDocument(newId, duplicated) : duplicated;
+      const newId = toIntId(duplicatedResponse.data?.id);
+      const canonical = newId
+        ? await readCanonicalDocument(newId, duplicatedResponse)
+        : duplicatedResponse;
       if (sessionVersion !== duplicateSession || numericId.value !== sourceId) return;
       if (newId) {
         serverStateQueryClient.setQueryData(
@@ -501,9 +561,11 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
 
       if (newId) {
         if (recordsetKey.value) appendRecordsetId(recordsetKey.value, newId);
+        markRecentDuplicate(options.type, newId);
         await stackNav.replace({ path: options.editPath(newId), query: editorQuery.value });
       }
     } catch (error) {
+      clearRecentCrudDuplicateFeedback();
       if (errors.setFromApiError(error)) return;
       console.error(error);
       alert('Failed to duplicate record.');
@@ -522,6 +584,8 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
     saving,
     deleting,
     duplicating,
+    busy,
+    duplicated,
     errors,
     dirty,
     registerDirtySource,

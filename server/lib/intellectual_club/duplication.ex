@@ -3,7 +3,7 @@ defmodule IntellectualClub.Duplication do
   Small helpers for server-side duplication actions.
   """
 
-  @copy_suffix_regex ~r/^(?<base>.*?)(?:\s+copy(?:\s+(?<num>\d+))?)$/i
+  @copy_suffix_regex ~r/^(?:(?<base>.*?)\s+)?copy(?:\s+(?<num>\d+))?$/i
 
   @doc """
   Produces a user-friendly next "copy" label.
@@ -14,6 +14,8 @@ defmodule IntellectualClub.Duplication do
     - "v1 copy" -> "v1 copy 2"
     - "v1 copy 2" -> "v1 copy 3"
     - "" / nil -> "copy"
+    - "copy" -> "copy 2"
+    - "copy 2" -> "copy 3"
   """
   @spec next_copy_label(String.t() | nil) :: String.t()
   def next_copy_label(value) do

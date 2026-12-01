@@ -8,7 +8,12 @@
       :navDisabled="navDisabled"
       :showDelete="!isNew && !sharedReadonly"
       :showDuplicate="!isNew"
+      :loading="loading"
+      :loadError="Boolean(loadError)"
       :saving="saving"
+      :duplicating="duplicating"
+      :deleting="deleting"
+      :duplicated="duplicated"
       @save="save"
       @cancel="reset"
       @close="goList"
@@ -36,7 +41,7 @@
       supported type is selected.
     </div>
 
-    <fieldset class="stack" :disabled="loading || saving || Boolean(loadError)">
+    <fieldset class="stack" :disabled="loading || busy || Boolean(loadError)">
       <div class="card stack">
         <fieldset class="stack" :disabled="sharedReadonly">
           <div v-if="formErrors.length" class="error-text">{{ formErrors.join(' ') }}</div>
@@ -395,8 +400,6 @@ const editor = useCrudEditor<ProviderForm>({
   duplicatePath: (id) => `/api/ash/llm-providers/${id}/duplicate`,
 });
 
-useUnsavedChangesGuard(editor.dirty);
-
 const showHeaderValues = ref(false);
 watch(editor.idParam, () => { showHeaderValues.value = false; });
 const form = editor.form;
@@ -410,7 +413,12 @@ const remoteUpdateAvailable = editor.remoteUpdateAvailable;
 const reloadRemoteDocument = editor.reloadRemoteDocument;
 const keepEditingRemoteDocument = editor.keepEditingRemoteDocument;
 const saving = editor.saving;
+const duplicating = editor.duplicating;
+const deleting = editor.deleting;
+const duplicated = editor.duplicated;
+const busy = editor.busy;
 const dirty = editor.dirty;
+useUnsavedChangesGuard(computed(() => dirty.value && !deleting.value));
 const sharedReadonly = computed(() => !isNew.value && form.can_edit === false);
 const headerDirty = computed(() => dirty.value && !loading.value && !loadError.value);
 const providerTab = useEditorTabState<'settings' | 'credentials'>('llm-provider', 'settings');
@@ -559,6 +567,7 @@ const goPrev = editor.goPrev;
 const goNext = editor.goNext;
 
 const save = async () => {
+  if (busy.value) return;
   const headerError = headerRowsError(form.header_rows);
   if (headerError) {
     providerTab.value = 'settings';
@@ -574,6 +583,7 @@ const save = async () => {
   await editor.reloadRemoteDocument();
 };
 const reset = () => {
+  if (busy.value) return;
   showHeaderValues.value = false;
   clearApiKey.value = false;
   clearOauthRefreshToken.value = false;

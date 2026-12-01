@@ -8,7 +8,12 @@
       :navDisabled="navDisabled"
       :showDelete="!isNew && !sharedReadonly"
       :showDuplicate="!isNew"
+      :loading="loading"
+      :loadError="Boolean(loadError)"
       :saving="saving"
+      :duplicating="duplicating"
+      :deleting="deleting"
+      :duplicated="duplicated"
       @save="saveWithValidation"
       @cancel="cancelChanges"
       @close="goList"
@@ -18,10 +23,11 @@
       @delete="remove"
       @duplicate="duplicate"
     >
-      <template #extra-actions>
+      <template #extra-actions="{ disabled }">
         <ShareToolbarButton
           v-if="!isNew && !sharedReadonly"
           :shared="hasOutgoingShares"
+          :disabled="disabled"
           @click="openShareModal"
         />
       </template>
@@ -37,7 +43,7 @@
       <strong>Shared with you.</strong> This configuration is read-only. Duplicate it to create an editable copy.
     </div>
 
-    <fieldset class="stack" :disabled="loading || saving || Boolean(loadError)">
+    <fieldset class="stack" :disabled="loading || busy || Boolean(loadError)">
       <div class="card stack">
         <div v-if="formErrors.length" class="error-text">{{ formErrors.join(' ') }}</div>
 
@@ -882,7 +888,11 @@ const removeTag = (tagId: number) => {
 const dirty = computed(() => editor.dirty.value || bindings.dirty.value || tagBindingsDirty.value);
 editor.registerDirtySource(() => bindings.dirty.value || tagBindingsDirty.value);
 const saving = computed(() => editor.saving.value);
-const guardDirty = computed(() => dirty.value && !saving.value);
+const duplicating = editor.duplicating;
+const deleting = editor.deleting;
+const duplicated = editor.duplicated;
+const busy = editor.busy;
+const guardDirty = computed(() => dirty.value && !busy.value);
 const headerDirty = computed(() => dirty.value && !loading.value && !loadError.value);
 
 useUnsavedChangesGuard(guardDirty);
@@ -928,10 +938,10 @@ const configTab = useEditorTabState<'settings' | 'parameters' | 'tags' | 'blocks
 const tagsTabCount = computed(() => draftTagIds.value.length);
 const blocksTabCount = computed(() => bindings.draft.value.length);
 const parametersEditorReadonly = computed(
-  () => sharedReadonly.value || loading.value || saving.value || Boolean(loadError.value)
+  () => sharedReadonly.value || loading.value || busy.value || Boolean(loadError.value)
 );
 const save = async () => {
-  if (saving.value) return;
+  if (busy.value) return;
   await editor.save();
 };
 const remove = editor.remove;
@@ -939,6 +949,7 @@ const duplicate = editor.duplicate;
 const createNew = editor.createNew;
 const goList = editor.goList;
 const cancelChanges = () => {
+  if (busy.value) return;
   editor.reset();
   bindings.reset();
   resetTagBindingsToLoaded(currentTagBindings.value.map((binding) => ({ ...binding })));

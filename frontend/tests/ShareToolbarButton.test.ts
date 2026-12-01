@@ -25,4 +25,16 @@ describe('ShareToolbarButton', () => {
 
     expect(wrapper.emitted('click')).toHaveLength(1);
   });
+
+  it('suppresses clicks while disabled', async () => {
+    const wrapper = mount(ShareToolbarButton, {
+      props: { disabled: true },
+    });
+
+    const button = wrapper.get('button');
+    expect(button.attributes('disabled')).toBeDefined();
+    await button.trigger('click');
+
+    expect(wrapper.emitted('click')).toBeUndefined();
+  });
 });

@@ -5,6 +5,7 @@ import { createMemoryHistory, createRouter } from 'vue-router';
 
 const jsonApiMocks = vi.hoisted(() => ({
   get: vi.fn(),
+  create: vi.fn(),
   update: vi.fn(),
   remove: vi.fn(),
 }));
@@ -14,6 +15,7 @@ vi.mock('@/api/jsonApi', async () => {
   return {
     ...actual,
     jsonApiGet: jsonApiMocks.get,
+    jsonApiCreate: jsonApiMocks.create,
     jsonApiUpdate: jsonApiMocks.update,
     jsonApiDelete: jsonApiMocks.remove,
   };
@@ -21,7 +23,10 @@ vi.mock('@/api/jsonApi', async () => {
 
 import type { JsonApiSingleResponse } from '@/api/jsonApi';
 import { HttpError } from '@/api/client';
-import { useCrudEditor } from '@/features/catalogs/model/useCrudEditor';
+import {
+  clearRecentCrudDuplicateFeedback,
+  useCrudEditor,
+} from '@/features/catalogs/model/useCrudEditor';
 import { setPreferredLocale, translate } from '@/i18n';
 import { useNavigationStack } from '@/features/stack/navigationStack';
 import {
@@ -50,6 +55,7 @@ function useTestEditor() {
     basePath: '/api/test-items',
     indexPath: '/items',
     editPath: (id) => `/items/${id}`,
+    duplicatePath: (id) => `/api/test-items/${id}/duplicate`,
     defaultForm: () => ({ name: '' }),
     fromApi: (resource) => ({ name: String(resource.attributes?.name || '') }),
     toAttributes: (form) => ({ name: form.name }),
@@ -103,12 +109,16 @@ async function mountEditor(path = '/items/1', stackedFrom?: string) {
 
 describe('useCrudEditor canonical documents', () => {
   beforeEach(() => {
+    clearRecentCrudDuplicateFeedback();
     jsonApiMocks.get.mockReset();
+    jsonApiMocks.create.mockReset();
     jsonApiMocks.update.mockReset();
     jsonApiMocks.remove.mockReset();
   });
 
   afterEach(() => {
+    clearRecentCrudDuplicateFeedback();
+    vi.useRealTimers();
     activeWrapper?.unmount();
     activeWrapper = null;
     serverStateQueryClient.clear();
@@ -363,5 +373,84 @@ describe('useCrudEditor canonical documents', () => {
     completeDelete();
     await removing;
     expect(editor.deleting.value).toBe(true);
+  });
+
+  it('prevents concurrent actions while duplicating and exposes completion feedback on the new copy', async () => {
+    vi.useFakeTimers();
+    const original = document(1, 'Original');
+    const copy = document(2, 'Original (copy)');
+    let resolveDuplicate!: (payload: JsonApiSingleResponse) => void;
+    jsonApiMocks.get.mockImplementation(async (path: string) =>
+      path.endsWith('/2') ? copy : original
+    );
+    jsonApiMocks.create.mockImplementation(
+      () =>
+        new Promise<JsonApiSingleResponse>((resolve) => {
+          resolveDuplicate = resolve;
+        })
+    );
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    const { editor, router } = await mountEditor('/items/1');
+    await vi.waitFor(() => expect(editor.loaded.value).toBe(true));
+
+    const firstDuplicate = editor.duplicate();
+    expect(editor.duplicating.value).toBe(true);
+    expect(editor.busy.value).toBe(true);
+    expect(editor.duplicated.value).toBe(false);
+
+    // Repeated duplicate clicks and conflicting actions are ignored while in flight.
+    await editor.duplicate();
+    await expect(editor.save()).resolves.toBe(false);
+    await editor.remove();
+    editor.createNew();
+    editor.goList();
+    expect(jsonApiMocks.create).toHaveBeenCalledTimes(1);
+    expect(jsonApiMocks.update).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(router.currentRoute.value.path).toBe('/items/1');
+
+    resolveDuplicate(copy);
+    await firstDuplicate;
+    await flushPromises();
+
+    expect(editor.duplicating.value).toBe(false);
+    expect(editor.busy.value).toBe(false);
+    expect(router.currentRoute.value.path).toBe('/items/2');
+    expect(editor.form.name).toBe('Original (copy)');
+    expect(editor.duplicated.value).toBe(true);
+
+    // Feedback clears automatically after the confirmation window.
+    vi.advanceTimersByTime(1800);
+    expect(editor.duplicated.value).toBe(false);
+  });
+
+  it('clears duplicate feedback when editing the copy and resets busy state on duplicate failure', async () => {
+    const original = document(1, 'Original');
+    const copy = document(2, 'Original (copy)');
+    jsonApiMocks.get.mockImplementation(async (path: string) =>
+      path.endsWith('/2') ? copy : original
+    );
+    jsonApiMocks.create.mockRejectedValueOnce(new Error('Network timeout'));
+    const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const { editor, router } = await mountEditor('/items/1');
+    await vi.waitFor(() => expect(editor.loaded.value).toBe(true));
+
+    await editor.duplicate();
+    expect(editor.duplicating.value).toBe(false);
+    expect(editor.duplicated.value).toBe(false);
+    expect(router.currentRoute.value.path).toBe('/items/1');
+    expect(alert).toHaveBeenCalledWith('Failed to duplicate record.');
+
+    jsonApiMocks.create.mockResolvedValueOnce(copy);
+    await editor.duplicate();
+    await flushPromises();
+    expect(editor.duplicated.value).toBe(true);
+
+    editor.form.name = 'Edited copy';
+    await nextTick();
+    expect(editor.duplicated.value).toBe(false);
   });
 });

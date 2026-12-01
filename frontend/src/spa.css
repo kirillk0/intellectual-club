@@ -199,7 +199,7 @@ button {
   transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
-button:hover {
+button:hover:not(:disabled) {
   background: var(--color-surface-hover);
 }
 
@@ -215,7 +215,7 @@ button.danger {
   border-color: var(--color-danger-border);
 }
 
-button.danger:hover {
+button.danger:hover:not(:disabled) {
   background: var(--color-danger-bg);
 }
 
@@ -529,6 +529,12 @@ fieldset {
   background: var(--color-surface-muted);
   border-radius: 10px;
   font-size: 1.05rem;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.08s ease,
+    box-shadow 0.12s ease;
 }
 
 .icon-button__label {
@@ -542,9 +548,26 @@ fieldset {
   line-height: 1;
 }
 
-.menu-toggle:hover,
-.icon-button:hover {
+.menu-toggle:hover:not(:disabled),
+.icon-button:hover:not(:disabled) {
   background: var(--color-surface-hover);
+}
+
+.menu-toggle:active:not(:disabled),
+.icon-button:active:not(:disabled) {
+  background: color-mix(in srgb, var(--color-surface-hover) 82%, var(--color-text) 18%);
+  border-color: color-mix(in srgb, var(--color-border-strong) 70%, var(--color-text) 30%);
+  transform: translateY(1px) scale(0.96);
+}
+
+.icon-button.primary:hover:not(:disabled) {
+  background: var(--color-primary-hover);
+  border-color: var(--color-primary-hover);
+}
+
+.icon-button.primary:active:not(:disabled) {
+  background: color-mix(in srgb, var(--color-primary-hover) 85%, var(--color-primary-contrast) 15%);
+  border-color: color-mix(in srgb, var(--color-primary-hover) 85%, var(--color-primary-contrast) 15%);
 }
 
 /* Compact buttons next to search fields. */
@@ -989,9 +1012,14 @@ input[type='search']:has(~ .search-clear-button)::-webkit-search-cancel-button {
   border-color: var(--color-primary);
 }
 
-.crud-icon-button.primary:hover {
+.crud-icon-button.primary:hover:not(:disabled) {
   background: var(--color-primary-hover);
   border-color: var(--color-primary-hover);
+}
+
+.crud-icon-button.primary:active:not(:disabled) {
+  background: color-mix(in srgb, var(--color-primary-hover) 85%, var(--color-primary-contrast) 15%);
+  border-color: color-mix(in srgb, var(--color-primary-hover) 85%, var(--color-primary-contrast) 15%);
 }
 
 .crud-icon-button.danger {
@@ -1000,8 +1028,78 @@ input[type='search']:has(~ .search-clear-button)::-webkit-search-cancel-button {
   border-color: var(--color-danger-border);
 }
 
-.crud-icon-button.danger:hover {
+.crud-icon-button.danger:hover:not(:disabled) {
   background: var(--color-danger-bg);
+}
+
+.crud-icon-button.danger:active:not(:disabled) {
+  background: color-mix(in srgb, var(--color-danger-bg) 80%, var(--color-danger) 20%);
+  border-color: var(--color-danger);
+}
+
+.crud-icon-button--busy:disabled {
+  opacity: 0.92;
+  cursor: progress;
+  background: var(--color-info-bg);
+  border-color: var(--color-info-border-strong);
+  color: var(--color-info-text);
+}
+
+.crud-icon-button.primary.crud-icon-button--busy:disabled {
+  opacity: 0.92;
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: var(--color-primary-contrast);
+}
+
+.crud-icon-button.danger.crud-icon-button--busy:disabled {
+  opacity: 0.92;
+  background: var(--color-danger-bg);
+  border-color: var(--color-danger);
+  color: var(--color-danger);
+}
+
+.crud-icon-button--success {
+  color: var(--color-success-text);
+  background: var(--color-success-bg);
+  border-color: var(--color-success-border);
+}
+
+.crud-icon-button--success:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-success-bg) 85%, var(--color-success) 15%);
+}
+
+.crud-icon-button--success:active:not(:disabled) {
+  background: color-mix(in srgb, var(--color-success-bg) 75%, var(--color-success) 25%);
+  border-color: var(--color-success);
+}
+
+.crud-button-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  border: 2px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-top-color: currentColor;
+  border-radius: 999px;
+  animation: crud-button-spin 0.75s linear infinite;
+}
+
+@keyframes crud-button-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .menu-toggle:active:not(:disabled),
+  .icon-button:active:not(:disabled) {
+    transform: none;
+  }
+
+  .crud-button-spinner {
+    animation-duration: 1.8s;
+  }
 }
 
 /* List card header actions: icon-only in narrow containers, icon with label in wide ones. */
