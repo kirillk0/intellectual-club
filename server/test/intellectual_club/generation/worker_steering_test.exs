@@ -198,15 +198,16 @@ defmodule IntellectualClub.Generation.WorkerSteeringTest do
 
     test "steering stops waiting for background tasks without canceling them" do
       fixture = generation_fixture!()
-      task = create_background_task!(fixture.actor, status: :running)
-      tool = create_tool_instance!(fixture.actor, type: "native-agent-management")
-      create_tool_function!(fixture.actor, tool, name: "wait_backround_tasks")
+      task = create_background_task!(fixture.actor, status: :running, source_chat_id: fixture.chat.id)
 
       gen =
         start_generation!(fixture,
-          tool_instances_by_alias: %{"agent" => tool},
-          test_tool_name: "agent__wait_backround_tasks",
-          test_tool_args: %{"background_task_ids" => [task.id]}
+          tool_instances_by_alias: %{
+            IntellectualClub.Tools.BackgroundTasksTool.alias_name() =>
+              IntellectualClub.Tools.BackgroundTasksTool.builtin_marker()
+          },
+          test_tool_name: "background_tasks__wait",
+          test_tool_args: %{"ids" => ["task:#{task.id}"]}
         )
 
       trace_receives!(gen.worker)

@@ -85,6 +85,8 @@ defmodule IntellectualClub.Chat.ChatMessage do
     references do
       reference(:chat, on_delete: :delete, match_with: [owner_id: :owner_id], deferrable: true)
       reference(:llm_configuration, on_delete: :nilify)
+      reference(:lifecycle_parent_message, on_delete: :nilify)
+      reference(:source_tool_call_item, on_delete: :nilify)
     end
 
     custom_indexes do
@@ -98,6 +100,27 @@ defmodule IntellectualClub.Chat.ChatMessage do
       index([:chat_id, :id],
         name: "chat_messages_active_generation_index",
         where: "status = 'generating'"
+      )
+
+      index([:lifecycle_parent_message_id],
+        name: "chat_messages_active_lifecycle_parent_index",
+        where: "lifecycle_parent_message_id IS NOT NULL AND status = 'generating'"
+      )
+
+      index([:chat_id],
+        name: "chat_messages_chat_lifecycle_parent_index",
+        where: "lifecycle_parent_message_id IS NOT NULL"
+      )
+
+      index([:source_tool_call_item_id],
+        unique: true,
+        name: "chat_messages_unique_source_tool_call_item_id_index",
+        where: "source_tool_call_item_id IS NOT NULL"
+      )
+
+      index([:id],
+        name: "chat_messages_active_lifecycle_cancel_requested_index",
+        where: "lifecycle_cancel_requested = true AND status = 'generating'"
       )
     end
   end
@@ -150,6 +173,12 @@ defmodule IntellectualClub.Chat.ChatMessage do
       select_by_default?(false)
     end
 
+    attribute :lifecycle_cancel_requested, :boolean do
+      allow_nil?(false)
+      default(false)
+      public?(false)
+    end
+
     create_timestamp(:created_at, public?: true)
     update_timestamp(:updated_at)
   end
@@ -175,6 +204,16 @@ defmodule IntellectualClub.Chat.ChatMessage do
 
     belongs_to :llm_configuration, IntellectualClub.Llm.LlmConfiguration,
       allow_nil?: true,
+      attribute_type: :integer
+
+    belongs_to :lifecycle_parent_message, __MODULE__,
+      allow_nil?: true,
+      public?: false,
+      attribute_type: :integer
+
+    belongs_to :source_tool_call_item, IntellectualClub.Chat.ChatMessageItem,
+      allow_nil?: true,
+      public?: false,
       attribute_type: :integer
 
     has_many :steps, IntellectualClub.Chat.ChatMessageStep do
@@ -421,6 +460,22 @@ defmodule IntellectualClub.Chat.ChatMessage do
 
       require_atomic?(false)
       change(UnarchiveOnGenerationStart)
+
+      change(fn changeset, _context ->
+        case Ash.Changeset.get_attribute(changeset, :status) do
+          :done when changeset.data.lifecycle_cancel_requested == true ->
+            Ash.Changeset.add_error(changeset,
+              field: :status,
+              message: "cannot complete a generation with a pending lifecycle cancellation request"
+            )
+
+          status when status in [:done, :canceled, :error] ->
+            Ash.Changeset.force_change_attribute(changeset, :lifecycle_cancel_requested, false)
+
+          _other ->
+            changeset
+        end
+      end)
     end
 
     update :set_generation_recovery do
@@ -449,6 +504,42 @@ defmodule IntellectualClub.Chat.ChatMessage do
     update :set_generation_fence do
       accept([:generation_fence_token])
       require_atomic?(false)
+    end
+
+    update :detach_deleted_lifecycle_references do
+      public?(false)
+      accept([])
+      argument :message_ids, {:array, :integer}, allow_nil?: false, default: []
+      argument :item_ids, {:array, :integer}, allow_nil?: false, default: []
+
+      change(
+        atomic_update(
+          :lifecycle_parent_message_id,
+          expr(
+            if lifecycle_parent_message_id in ^arg(:message_ids),
+              do: nil,
+              else: lifecycle_parent_message_id
+          )
+        )
+      )
+
+      change(
+        atomic_update(
+          :source_tool_call_item_id,
+          expr(
+            if source_tool_call_item_id in ^arg(:item_ids),
+              do: nil,
+              else: source_tool_call_item_id
+          )
+        )
+      )
+
+      change(
+        atomic_update(
+          :lifecycle_cancel_requested,
+          expr(lifecycle_cancel_requested or status == :generating)
+        )
+      )
     end
   end
 

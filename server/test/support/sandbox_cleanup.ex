@@ -23,6 +23,7 @@ defmodule IntellectualClub.SandboxCleanup do
 
   # Call only for a shared sandbox, while its separate SQL owner is still alive.
   def stop_background_tasks! do
+    IntellectualClub.BackgroundTasks.ReadCursor.clear_all()
     deadline = System.monotonic_time(:millisecond) + @drain_timeout_ms
 
     # Keep the original PIDs: an empty replacement manager is not an

@@ -6,6 +6,7 @@ defmodule IntellectualClub.Tools.BindingResolver do
   alias IntellectualClub.Knowledge.PromptContent
 
   alias IntellectualClub.Tools.{
+    BackgroundTasksTool,
     BotToolBinding,
     BotUserToolBinding,
     ChatToolBinding,
@@ -33,19 +34,24 @@ defmodule IntellectualClub.Tools.BindingResolver do
 
     missing_aliases = missing_per_user_aliases(bot_bindings, entries)
 
-    {tool_groups, background_unavailable_aliases} =
+    tool_groups =
       entries
       |> build_tool_groups(actor)
+      |> gate_instance_steer_functions()
       |> gate_unavailable_functions(chat, actor)
-      |> gate_background_functions()
+      |> maybe_inject_background_tasks_group()
 
-    entries = annotate_background_availability(entries, background_unavailable_aliases)
+    tool_instances_by_alias =
+      entries
+      |> Map.new(&{&1.alias, &1.tool_instance})
+      |> maybe_put_background_tasks_marker(tool_groups)
+
     artifact_tools_available = artifact_tools_available?(tool_groups)
 
     %{
       ordered_alias_entries: alias_entries(entries),
       effective_tool_bindings: entries,
-      tool_instances_by_alias: Map.new(entries, &{&1.alias, &1.tool_instance}),
+      tool_instances_by_alias: tool_instances_by_alias,
       tools_payload: tools_payload_from_groups(tool_groups),
       tool_context: render_tool_context(tool_groups),
       tool_groups: tool_groups,
@@ -288,53 +294,51 @@ defmodule IntellectualClub.Tools.BindingResolver do
 
   defp unavailable_functions(_tool_instance, _chat, _actor), do: []
 
-  defp gate_background_functions(groups) when is_list(groups) do
-    if background_task_status_available?(groups) do
-      {groups, MapSet.new()}
+  defp gate_instance_steer_functions(groups) when is_list(groups) do
+    Enum.flat_map(groups, fn group ->
+      has_background? = Enum.any?(group.functions, & &1.is_background_function)
+
+      functions =
+        if has_background? do
+          group.functions
+        else
+          Enum.reject(group.functions, &Map.get(&1, :requires_background_on_instance, false))
+        end
+
+      if functions == [], do: [], else: [%{group | functions: functions}]
+    end)
+  end
+
+  defp gate_instance_steer_functions(_other), do: []
+
+  defp maybe_inject_background_tasks_group(groups) when is_list(groups) do
+    has_background? =
+      Enum.any?(groups, fn group ->
+        Enum.any?(group.functions, & &1.is_background_function)
+      end)
+
+    if has_background? do
+      groups ++ [BackgroundTasksTool.tool_group()]
     else
-      background_unavailable_aliases =
-        groups
-        |> Enum.filter(fn group ->
-          Enum.any?(group.functions, & &1.is_background_function)
-        end)
-        |> Enum.map(& &1.alias)
-        |> MapSet.new()
-
-      visible_groups =
-        Enum.flat_map(groups, fn group ->
-          functions = Enum.reject(group.functions, & &1.is_background_function)
-
-          if functions == [] do
-            []
-          else
-            [%{group | functions: functions}]
-          end
-        end)
-
-      {visible_groups, background_unavailable_aliases}
+      groups
     end
   end
 
-  defp gate_background_functions(_other), do: {[], MapSet.new()}
+  defp maybe_inject_background_tasks_group(_other), do: []
 
-  defp background_task_status_available?(groups) when is_list(groups) do
-    Enum.any?(groups, fn group ->
-      Enum.any?(group.functions, & &1.provides_background_task_status)
-    end)
+  defp maybe_put_background_tasks_marker(tool_instances_by_alias, tool_groups)
+       when is_map(tool_instances_by_alias) and is_list(tool_groups) do
+    bg_alias = BackgroundTasksTool.alias_name()
+
+    if Enum.any?(
+         tool_groups,
+         &(&1.alias == bg_alias and &1.type == "builtin-background-tasks")
+       ) do
+      Map.put(tool_instances_by_alias, bg_alias, BackgroundTasksTool.builtin_marker())
+    else
+      tool_instances_by_alias
+    end
   end
-
-  defp annotate_background_availability(entries, background_unavailable_aliases)
-       when is_list(entries) do
-    Enum.map(entries, fn entry ->
-      Map.put(
-        entry,
-        :background_functions_unavailable,
-        MapSet.member?(background_unavailable_aliases, entry.alias)
-      )
-    end)
-  end
-
-  defp annotate_background_availability(_entries, _background_unavailable_aliases), do: []
 
   defp artifact_tools_available?(groups) when is_list(groups) do
     Enum.any?(groups, fn
@@ -342,8 +346,6 @@ defmodule IntellectualClub.Tools.BindingResolver do
       _other -> false
     end)
   end
-
-  defp artifact_tools_available?(_other), do: false
 
   defp tools_payload_from_groups(groups) when is_list(groups) do
     Enum.flat_map(groups, fn %{alias: alias_value, functions: functions} ->
@@ -364,8 +366,6 @@ defmodule IntellectualClub.Tools.BindingResolver do
       end)
     end)
   end
-
-  defp tools_payload_from_groups(_other), do: []
 
   defp render_tool_context(groups) when is_list(groups) and groups != [] do
     group_sections =
@@ -517,7 +517,7 @@ defmodule IntellectualClub.Tools.BindingResolver do
             parameters_schema: fn_record.parameters_schema || %{},
             enabled: fn_record.enabled and fn_record.discovery_available,
             is_background_function: fn_record.execution_mode == :background,
-            provides_background_task_status: false
+            requires_background_on_instance: false
           }
         end)
 
@@ -575,7 +575,7 @@ defmodule IntellectualClub.Tools.BindingResolver do
         enabled: enabled_by_default,
         enabled_by_default: enabled_by_default,
         is_background_function: function_flag?(raw, "is_background_function"),
-        provides_background_task_status: function_flag?(raw, "provides_background_task_status")
+        requires_background_on_instance: function_flag?(raw, "requires_background_on_instance")
       }
     end
   end

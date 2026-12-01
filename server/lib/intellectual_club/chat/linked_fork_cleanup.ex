@@ -25,6 +25,7 @@ defmodule IntellectualClub.Chat.LinkedForkCleanup do
 
   alias IntellectualClub.Chat.LinkedForkCleanupLocks
   alias IntellectualClub.Files.{GarbageCollector, UploadStaging}
+  alias IntellectualClub.Generation.QueueCoordinator
   alias IntellectualClub.Generation.Supervisor, as: GenerationSupervisor
   alias IntellectualClub.Generation.Worker
   alias IntellectualClub.Llm.LlmUsageRecord
@@ -209,6 +210,61 @@ defmodule IntellectualClub.Chat.LinkedForkCleanup do
         |> ensure_bulk_success!()
       end
 
+      retained_cancel_message_ids =
+        cond do
+          messages == [] and items == [] ->
+            []
+
+          items == [] ->
+            ChatMessage
+            |> Ash.Query.filter(
+              status == :generating and id not in ^messages and
+                lifecycle_parent_message_id in ^messages
+            )
+            |> Ash.Query.select([:id])
+            |> Ash.read!(actor: actor)
+            |> Enum.map(& &1.id)
+
+          messages == [] ->
+            ChatMessage
+            |> Ash.Query.filter(
+              status == :generating and source_tool_call_item_id in ^items
+            )
+            |> Ash.Query.select([:id])
+            |> Ash.read!(actor: actor)
+            |> Enum.map(& &1.id)
+
+          true ->
+            ChatMessage
+            |> Ash.Query.filter(
+              status == :generating and id not in ^messages and
+                (lifecycle_parent_message_id in ^messages or
+                   source_tool_call_item_id in ^items)
+            )
+            |> Ash.Query.select([:id])
+            |> Ash.read!(actor: actor)
+            |> Enum.map(& &1.id)
+        end
+        |> Enum.uniq()
+
+      if retained_cancel_message_ids != [] do
+        ChatMessage
+        |> Ash.Query.filter(id in ^retained_cancel_message_ids)
+        |> Ash.Query.sort(id: :asc)
+        |> Ash.Query.lock("FOR NO KEY UPDATE")
+        |> Ash.Query.select([:id])
+        |> Ash.read!(actor: actor)
+
+        ChatMessage
+        |> Ash.Query.filter(id in ^retained_cancel_message_ids)
+        |> Ash.bulk_update!(
+          :detach_deleted_lifecycle_references,
+          %{message_ids: messages, item_ids: items},
+          bulk_opts(actor)
+        )
+        |> ensure_bulk_success!()
+      end
+
       worker_messages =
         plan.deleted.messages
         |> Map.values()
@@ -216,9 +272,11 @@ defmodule IntellectualClub.Chat.LinkedForkCleanup do
           &(&1.status == :generating or is_pid(GenerationSupervisor.generation_worker_pid(&1.id)))
         )
         |> Enum.map(& &1.id)
+        |> Enum.uniq()
 
       work = %{
         message_ids: worker_messages,
+        retained_cancel_message_ids: retained_cancel_message_ids,
         task_ids: tasks |> Enum.filter(&(&1.status in [:queued, :running])) |> Enum.map(& &1.id),
         upload_ids: Enum.map(uploads, & &1.external_id),
         file_hashes: MapSet.new()
@@ -284,6 +342,7 @@ defmodule IntellectualClub.Chat.LinkedForkCleanup do
 
   defp schedule_work(_barrier, _actor, %{
          message_ids: [],
+         retained_cancel_message_ids: [],
          task_ids: [],
          upload_ids: [],
          file_hashes: []
@@ -323,6 +382,20 @@ defmodule IntellectualClub.Chat.LinkedForkCleanup do
             nil -> :ok
           end
         end)
+      end)
+
+      Enum.each(Map.get(work, :retained_cancel_message_ids, []), fn message_id ->
+        case GenerationSupervisor.cancel_generation(message_id,
+               include_background_tasks?: true,
+               cancel_orphaned?: true
+             ) do
+          :not_found ->
+            _ = QueueCoordinator.cancel_generation(message_id, error_detail: nil)
+            :ok
+
+          _other ->
+            :ok
+        end
       end)
 
       Enum.each(work.task_ids, fn task_id ->

@@ -34,13 +34,13 @@ the source message's subsequent completion/cancellation status.
 ## Unavailable agent functions
 
 Subchat policy can reject functions inside subchats: `fork`, `fork_background`,
-`spawn` and `spawn_background` once the executing tool instance's
-`nested_subchats_limit` is exhausted, and `handoff` unless
-`allow_handoff_in_subchats` is enabled. The handoff policy belongs to the tool
-instance that created the subagent lineage: every fork and spawn chat records it
-in the private `parent_tool_instance_id` attribute, and deleting that instance
-clears the link. Compaction keeps the same chat and lineage. While the chat owner
-can read that instance, its setting decides; otherwise the instance executing
+`spawn`, `spawn_background`, `followup_subchat`, `followup_subchat_background`, and
+`steer_subchat` once the executing tool instance's `nested_subchats_limit` is
+exhausted, and `handoff` unless `allow_handoff_in_subchats` is enabled. The handoff
+policy belongs to the tool instance that created the subagent lineage: every fork and
+spawn chat records it in the private `parent_tool_instance_id` attribute, and deleting
+that instance clears the link. Compaction keeps the same chat and lineage. While the
+chat owner can read that instance, its setting decides; otherwise the instance executing
 `handoff` does.
 A linked fork keeps the parent's tool list unchanged so the inherited request
 prefix stays cacheable. Instead, its boundary steering names the model-visible functions
@@ -54,27 +54,31 @@ functions from both the tool payload and the system prompt tool context. Executi
 
 ## Bot subagents
 
-The Bot Subagent tool (`native-bot-subagent`) exposes `spawn` and
-`spawn_background` with the same arguments and lifecycle as Agent Management, but
-the spawned chat is run by the bot selected in the tool instance configuration
-(`bot_id`), not by the calling chat's bot. The child uses that bot's knowledge
-blocks and tool bindings; chat-level bindings of the calling chat are not copied.
-The optional `llm_configuration_id` on the tool instance overrides the LLM
-configuration for both functions. With the field empty, the subagent uses the
-bot's default when readable, the calling turn's pinned configuration when the
-bot accepts it, or the usual chat default. The instance also carries
+The Bot Subagent tool (`native-bot-subagent`) exposes `spawn`, `spawn_background`,
+`followup_subchat`, `followup_subchat_background`, and `steer_subchat` with the same
+arguments and lifecycle as Agent Management, but the spawned chat is run by the bot
+selected in the tool instance configuration (`bot_id`), not by the calling chat's bot.
+The child uses that bot's knowledge blocks and tool bindings; chat-level bindings of
+the calling chat are not copied. The optional `llm_configuration_id` on the tool
+instance overrides the LLM configuration for spawn functions. With the field empty, the
+subagent uses the bot's default when readable, the calling turn's pinned configuration
+when the bot accepts it, or the usual chat default. The instance also carries
 `nested_subchats_limit` and `allow_handoff_in_subchats`, which apply exactly as
 for Agent Management: the limit gates spawning from inside subchats, and the
 handoff flag governs the spawned lineage. Drivers declare this through the
 optional `spawn_target/1` callback; drivers without it inherit the calling chat.
-`spawn` is enabled by default; `spawn_background` is disabled by default and, once
-enabled, stays hidden unless a bound tool provides `check_background_task_status`.
+`spawn` is enabled by default; `spawn_background`, `followup_subchat`,
+`followup_subchat_background`, and `steer_subchat` are disabled by default. Whenever
+any background function is enabled on any bound tool, the built-in `background_tasks`
+quasi-alias (`background_tasks__wait` and `background_tasks__cancel`) is injected
+automatically without requiring Agent Management.
 
 ## Subagent files
 
-Completed fork and spawn results expose a file manifest and `file_references`.
-Receiving a result, synchronously or through `check_background_task_status`, does
-not publish the child's artifacts as attachments in the calling message.
+Completed fork, spawn, and follow-up results expose a file manifest and `file_references`.
+Receiving a result synchronously, through `background_tasks__wait`, or via a
+race-to-finish `steer_subchat` call does not publish the child's artifacts as attachments
+in the calling message.
 
 The parent writer persists reference UUIDs in the tool receipt's opaque metadata,
 separately from driver `raw` output and media contents. File tools use these
@@ -105,27 +109,40 @@ reference its original root generation even after user follow-ups. Local edit,
 retry, delete-message and branching operations are disabled in linked-fork UI/API;
 new follow-ups, steering, cancellation and inspection remain available.
 
-Background forks retain the existing generation-bound task lifecycle: finishing
-or canceling the parent cancels its unfinished tasks. The parent must await their
-status before finishing. Tool handoff now compacts the same message, so active
-tasks keep their lifecycle anchor and remain running. Linked storage does not
-make these tasks detached jobs.
+Background subchats (`fork_background`, `spawn_background`, and
+`followup_subchat_background`) create or append to the target chat immediately and
+return its typed `"chat:<id>"` handle; synchronous calls also include `"chat:<id>"` in
+their result header so any subchat can receive later follow-ups. Each background
+subchat generation stores `lifecycle_parent_message_id` pointing to the calling parent
+assistant message: finishing or canceling the parent cancels its unfinished background
+subchat turns, while tool handoff compacts the same message so active background turns
+stay attached. Follow-up calls also record `source_tool_call_item_id` for crash-recovery
+idempotency and are scoped to child subchats owned by the calling chat and tool instance.
 
-Agent Management also exposes `wait_backround_tasks` (disabled by default).
-Pass a non-empty `background_task_ids` array and optionally `timeout_seconds`
-(a non-negative number; fractional seconds are supported). Omitting the timeout
-waits without a time limit; zero returns immediately. Optional `wait_mode` is
-`"all"` (default) or `"any"`. The function waits until **all** tasks (or **any one**
-task with `"any"`) are `completed`, `failed`, or `canceled`, or until the timeout
-expires. An already finished task satisfies `"any"` immediately.
-It returns `background_tasks` entries with `background_task_id` and `status`, plus
-`timed_out`, which is false when the selected wait condition is satisfied.
-Both modes return all requested tasks, including those still running or queued.
-Duplicate IDs are returned once, in their first occurrence order.
-Missing tasks and tasks owned by another user fail with `not_found`.
-Use `check_background_task_status` separately to fetch progress and results.
-Stopping generation interrupts the wait; timing out does not cancel the tasks.
-Recovery counts time already elapsed since the persisted tool call toward the timeout.
+Whenever a chat has any enabled background function (subchat or outlet/SSH command),
+`BindingResolver` automatically injects the reserved `background_tasks` quasi-alias
+with two tools:
+
+- `background_tasks__wait`: pass a non-empty `ids` array of typed IDs (`"chat:<id>"`
+  and/or `"task:<uuid>"`), optional `wait_mode` (`"all"` default, or `"any"`), and
+  optional `timeout_seconds` (non-negative number; omit to wait without limit, `0` to
+  inspect immediately without waiting). It waits until the condition holds or the
+  timeout expires, then immediately returns each item's status, step/elapsed activity
+  summary, and unread output via an ephemeral in-memory virtual read cursor (no
+  model-visible cursor tokens). Re-reading an already fully read completed subchat
+  (e.g. after parent `handoff`) returns only its final step answer. Completed subchat
+  `file_references` are propagated onto the wait receipt directly.
+- `background_tasks__cancel`: pass a typed `id` (`"chat:<id>"` or `"task:<uuid>"`) to
+  cancel the active run and return its final status and any remaining unread output.
+
+`steer_subchat` (per tool instance, hidden if that instance has no enabled background
+functions) queues steering onto an active child subchat generation and wakes its
+worker. If the subchat already finished before steering was delivered, no new turn is
+started and its unread final answer is returned immediately.
+
+Stopping generation interrupts `background_tasks__wait`; timing out does not cancel
+the tasks. Recovery counts time already elapsed since the persisted tool call toward
+the timeout.
 
 Nested forks recursively compose these prefixes. Reading checks every source
 with the same actor, rejects cycles and limits inheritance to 32 sources. Sharing

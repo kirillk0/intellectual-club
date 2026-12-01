@@ -112,9 +112,7 @@ defmodule IntellectualClub.Tools.DriverMetadata do
         "safe_to_interrupt" => Map.get(raw, "safe_to_interrupt") == true,
         "enabled_by_default" => enabled_by_default,
         "parameters_schema" => parameters_schema,
-        "is_background_function" => Map.get(raw, "is_background_function") == true,
-        "provides_background_task_status" =>
-          Map.get(raw, "provides_background_task_status") == true
+        "is_background_function" => Map.get(raw, "is_background_function") == true
       }
     end
   end

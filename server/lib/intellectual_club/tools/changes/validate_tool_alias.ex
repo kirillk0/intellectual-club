@@ -11,6 +11,7 @@ defmodule IntellectualClub.Tools.Changes.ValidateToolAlias do
 
   @alias_re ~r/^[A-Za-z][A-Za-z0-9_-]{0,63}$/
   @max_alias_length 64
+  @reserved_aliases ["background_tasks"]
 
   @impl true
   def change(changeset, _opts, _context) do
@@ -39,6 +40,12 @@ defmodule IntellectualClub.Tools.Changes.ValidateToolAlias do
           message: "must not contain \"__\""
         )
 
+      String.downcase(alias_value) in @reserved_aliases ->
+        Changeset.add_error(changeset,
+          field: :alias,
+          message: "is reserved"
+        )
+
       not Regex.match?(@alias_re, alias_value) ->
         Changeset.add_error(changeset,
           field: :alias,
@@ -51,8 +58,13 @@ defmodule IntellectualClub.Tools.Changes.ValidateToolAlias do
   end
 
   defp generated_alias(name) do
-    name
-    |> normalize_base()
+    base = normalize_base(name)
+
+    if String.downcase(base) in @reserved_aliases do
+      base <> "_tool"
+    else
+      base
+    end
   end
 
   defp normalize_base(value) do

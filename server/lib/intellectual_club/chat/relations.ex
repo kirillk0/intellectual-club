@@ -5,6 +5,7 @@ defmodule IntellectualClub.Chat.Relations do
 
   alias IntellectualClub.BackgroundTasks.BackgroundTask
   alias IntellectualClub.Chat.Chat
+  alias IntellectualClub.Chat.ChatMessage
   alias IntellectualClub.Chat.ChatMessageItem
   alias IntellectualClub.Chat.ChatMessageStep
   alias IntellectualClub.Chat.Fork
@@ -207,36 +208,59 @@ defmodule IntellectualClub.Chat.Relations do
       |> Enum.filter(&is_integer/1)
       |> Enum.uniq()
 
-    BackgroundTask
-    |> Ash.Query.filter(
-      kind in ["fork", "spawn"] and
-        (target_chat_id in ^chat_ids or source_tool_call_item_id in ^parent_tool_call_item_ids)
-    )
-    |> Ash.Query.select([:target_chat_id, :source_tool_call_item_id])
-    |> Ash.read(actor: actor)
-    |> case do
-      {:ok, tasks} ->
-        target_chat_ids =
-          tasks
-          |> Enum.map(& &1.target_chat_id)
-          |> Enum.filter(&is_integer/1)
+    legacy_ids =
+      BackgroundTask
+      |> Ash.Query.filter(
+        kind in ["fork", "spawn"] and
+          (target_chat_id in ^chat_ids or source_tool_call_item_id in ^parent_tool_call_item_ids)
+      )
+      |> Ash.Query.select([:target_chat_id, :source_tool_call_item_id])
+      |> Ash.read(actor: actor)
+      |> case do
+        {:ok, tasks} ->
+          target_chat_ids =
+            tasks
+            |> Enum.map(& &1.target_chat_id)
+            |> Enum.filter(&is_integer/1)
 
-        source_tool_call_item_ids =
-          tasks
-          |> Enum.map(& &1.source_tool_call_item_id)
-          |> Enum.filter(&is_integer/1)
-          |> MapSet.new()
+          source_tool_call_item_ids =
+            tasks
+            |> Enum.map(& &1.source_tool_call_item_id)
+            |> Enum.filter(&is_integer/1)
+            |> MapSet.new()
 
-        fallback_chat_ids =
-          chats
-          |> Enum.filter(&MapSet.member?(source_tool_call_item_ids, &1.parent_tool_call_item_id))
-          |> Enum.map(& &1.id)
+          fallback_chat_ids =
+            chats
+            |> Enum.filter(&MapSet.member?(source_tool_call_item_ids, &1.parent_tool_call_item_id))
+            |> Enum.map(& &1.id)
 
-        MapSet.new(target_chat_ids ++ fallback_chat_ids)
+          MapSet.new(target_chat_ids ++ fallback_chat_ids)
 
-      _other ->
+        _other ->
+          MapSet.new()
+      end
+
+    direct_ids =
+      if chat_ids == [] do
         MapSet.new()
-    end
+      else
+        ChatMessage
+        |> Ash.Query.filter(chat_id in ^chat_ids and not is_nil(lifecycle_parent_message_id))
+        |> Ash.Query.select([:chat_id])
+        |> Ash.read(actor: actor)
+        |> case do
+          {:ok, messages} ->
+            messages
+            |> Enum.map(& &1.chat_id)
+            |> Enum.filter(&is_integer/1)
+            |> MapSet.new()
+
+          _other ->
+            MapSet.new()
+        end
+      end
+
+    MapSet.union(legacy_ids, direct_ids)
   end
 
   defp local_fork_anchor(messages, actor) when is_list(messages) do

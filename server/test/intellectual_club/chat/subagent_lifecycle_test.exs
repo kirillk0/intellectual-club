@@ -25,6 +25,7 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
 
   alias IntellectualClub.BackgroundTasks
   alias IntellectualClub.BackgroundTasks.BackgroundTask
+  alias IntellectualClub.BackgroundTasks.TaskRef
 
   alias IntellectualClub.Chat.{
     Chat,
@@ -34,17 +35,21 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
     ChatShare,
     Fork,
     ForkBoundary,
+    Handoff,
     Previews,
+    QueuedMessages,
+    Relations,
     Spawn,
     Threads
   }
 
+  alias IntellectualClub.Generation.Context, as: GenerationContext
   alias IntellectualClub.Generation.{History, Lease, Persistence, QueueCoordinator, RuntimeTrace}
   alias IntellectualClub.Generation.Supervisor, as: GenerationSupervisor
   alias IntellectualClub.Generation.ToolResult
   alias IntellectualClub.SqlCapture
-  alias IntellectualClub.Tools.Drivers.NativeAgentManagement
-  alias IntellectualClub.Tools.ExecutionResult
+  alias IntellectualClub.Tools.Drivers.{NativeAgentManagement, NativeBotSubagent}
+  alias IntellectualClub.Tools.{BackgroundTasksTool, ExecutionContext, ExecutionResult, Executor}
 
   describe "fork" do
     test "returns a new child result before the parent writer persists its receipt" do
@@ -982,7 +987,7 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
   end
 
   describe "background subagents" do
-    test "fork_background completes through the durable task adapter while its worker waits" do
+    test "fork_background launches a direct child subchat and streams unread output via background_tasks__wait" do
       gate_generations!()
       %{user: actor} = user_fixture()
       configuration = create_gated_configuration!(actor)
@@ -994,6 +999,249 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
                  parent.tool_instance,
                  "fork_background",
                  %{"brief" => "  Background summary  ", "prompt" => "  " <> task <> "  "},
+                 tool_call_context(parent, actor)
+               )
+
+      child_chat_id = launch.raw["chat_id"]
+      subchat_ref = launch.raw["subchat_id"]
+      generation_message_id = launch.raw["generation_message_id"]
+
+      assert is_integer(child_chat_id)
+      assert subchat_ref == TaskRef.format_subchat(child_chat_id)
+      assert launch.text =~ "Started #{subchat_ref}"
+      assert launch.raw["background_task_id"] == nil
+      assert [] = BackgroundTask |> Ash.Query.filter(target_chat_id == ^child_chat_id) |> Ash.read!(actor: actor)
+
+      child_chat = Ash.get!(Chat, child_chat_id, actor: actor)
+      assert child_chat.note == "Background summary"
+      assert child_chat.fork_task == task
+      assert child_chat.parent_tool_instance_id == parent.tool_instance.id
+
+      child_message = Ash.get!(ChatMessage, generation_message_id, actor: actor)
+      assert child_message.lifecycle_parent_message_id == parent.message.id
+
+      relations = Relations.relations(parent.chat, [parent.message], actor)
+      child_entries = relations.children_by_message_id[Integer.to_string(parent.message.id)] || []
+      assert Enum.any?(child_entries, &(&1.chat.id == child_chat_id and &1.background_task == true))
+
+      gate = await_gated_generation!()
+      wait_ctx = %ExecutionContext{owner_id: actor.id, chat_id: parent.chat.id}
+
+      # Non-blocking wait while running reports activity summary and unread partial answer.
+      running_first =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [subchat_ref], "timeout_seconds" => 0},
+          wait_ctx
+        )
+
+      assert running_first.raw["timed_out"] == true
+      assert [first_item] = running_first.raw["items"]
+      assert first_item["id"] == subchat_ref
+      assert first_item["status"] == "running"
+      assert first_item["step"] >= 1
+      assert running_first.text =~ "[#{subchat_ref} | running | step"
+      assert running_first.text =~ partial_answer()
+
+      # Immediate second check while nothing new arrived does not repeat partial_answer().
+      running_second =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [subchat_ref], "timeout_seconds" => 0},
+          wait_ctx
+        )
+
+      assert running_second.text =~ "(no new messages)"
+      refute running_second.text =~ partial_answer()
+
+      release_gated_generation(gate)
+
+      # Blocking wait completes and returns only the unread tail without duplicating partial_answer().
+      completed =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [subchat_ref]},
+          wait_ctx
+        )
+
+      assert completed.raw["timed_out"] == false
+      assert [done_item] = completed.raw["items"]
+      assert done_item["status"] == "completed"
+      assert done_item["read_mode"] == "unread"
+      assert completed.text =~ "[#{subchat_ref} | completed"
+      refute completed.text =~ partial_answer()
+
+      # Re-reading after completion (e.g. after parent compaction) returns the final step answer.
+      reread =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [subchat_ref], "timeout_seconds" => 0},
+          wait_ctx
+        )
+
+      assert [reread_item] = reread.raw["items"]
+      assert reread_item["read_mode"] == "final_answer"
+      assert reread.text =~ "final answer"
+      assert reread.text =~ partial_answer()
+    end
+
+    test "direct background subchat cancels when its lifecycle parent cancels or via background_tasks__cancel" do
+      gate_generations!()
+      %{user: actor} = user_fixture()
+      configuration = create_gated_configuration!(actor)
+      bot = create_bot!(actor, default_llm_configuration_id: configuration.id)
+
+      bot_tool =
+        create_tool_instance!(actor,
+          type: "native-bot-subagent",
+          name: unique_name("Worker bot"),
+          alias: "worker_bot",
+          config: %{"bot_id" => bot.id}
+        )
+
+      parent =
+        create_parent_call!(actor, :spawn, %{"brief" => "Bot work", "prompt" => "Wait"},
+          chat: %{llm_configuration_id: configuration.id}
+        )
+
+      assert {:ok, launch_one} =
+               NativeBotSubagent.execute(
+                 bot_tool,
+                 "spawn_background",
+                 %{"brief" => "Cancel via tool", "prompt" => "Wait for cancel"},
+                 tool_call_context(parent, actor)
+               )
+
+      _gate_one = await_gated_generation!()
+      subchat_one = launch_one.raw["subchat_id"]
+      msg_one_id = launch_one.raw["generation_message_id"]
+
+      canceled_result =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__cancel",
+          %{"id" => subchat_one},
+          %ExecutionContext{owner_id: actor.id, chat_id: parent.chat.id}
+        )
+
+      assert canceled_result.raw["status"] == "canceled"
+      assert canceled_result.text =~ "[#{subchat_one} | canceled"
+      wait_for_status!(msg_one_id, actor, :canceled)
+
+      # A second direct background subchat cancels when its lifecycle parent generation cancels.
+      parent_two =
+        create_parent_call!(actor, :spawn, %{"brief" => "Parent canceled", "prompt" => "Wait"},
+          chat: %{llm_configuration_id: configuration.id}
+        )
+
+      assert {:ok, launch_two} =
+               NativeBotSubagent.execute(
+                 bot_tool,
+                 "spawn_background",
+                 %{"brief" => "Cancel with parent", "prompt" => "Wait for parent"},
+                 tool_call_context(parent_two, actor)
+               )
+
+      _gate_two = await_gated_generation!()
+      msg_two_id = launch_two.raw["generation_message_id"]
+
+      assert :canceled = QueueCoordinator.cancel_generation(parent_two.message.id, error_detail: nil)
+      wait_for_status!(msg_two_id, actor, :canceled)
+    end
+
+    test "background_tasks__wait mixes subchat and durable task IDs for wait_mode any and all" do
+      gate_generations!()
+      %{user: actor} = user_fixture()
+      configuration = create_gated_configuration!(actor)
+
+      parent =
+        create_parent_call!(actor, :spawn, %{"brief" => "Mixed wait", "prompt" => "Work"},
+          chat: %{llm_configuration_id: configuration.id}
+        )
+
+      assert {:ok, launch} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "spawn_background",
+                 %{"brief" => "Mixed child", "prompt" => "Work slowly"},
+                 tool_call_context(parent, actor)
+               )
+
+      gate = await_gated_generation!()
+      subchat_ref = launch.raw["subchat_id"]
+
+      durable_task =
+        create_background_task!(actor, %{
+          kind: "ssh_command",
+          adapter: "test",
+          status: :running,
+          source_chat_id: parent.chat.id,
+          function_name: "run_command",
+          arguments: %{},
+          execution_context: %{}
+        })
+
+      task_ref = TaskRef.format_task(durable_task.id)
+      wait_ctx = %ExecutionContext{owner_id: actor.id, chat_id: parent.chat.id}
+
+      # wait_mode: "any" returns as soon as the durable task finishes while subchat still runs.
+      any_waiter =
+        Task.async(fn ->
+          Executor.execute_llm_tool(
+            bg_tools(),
+            "background_tasks__wait",
+            %{"ids" => [subchat_ref, task_ref], "wait_mode" => "any"},
+            wait_ctx
+          )
+        end)
+
+      assert {:ok, _} = BackgroundTasks.mark_completed(durable_task, %ExecutionResult{text: "SSH OK"})
+      any_result = Task.await(any_waiter, 5_000)
+
+      assert any_result.raw["timed_out"] == false
+      assert Enum.map(any_result.raw["items"], &{&1["id"], &1["status"]}) == [
+               {subchat_ref, "running"},
+               {task_ref, "completed"}
+             ]
+      assert any_result.text =~ "SSH OK"
+
+      # wait_mode: "all" waits until the subchat finishes as well.
+      all_waiter =
+        Task.async(fn ->
+          Executor.execute_llm_tool(
+            bg_tools(),
+            "background_tasks__wait",
+            %{"ids" => [subchat_ref, task_ref], "wait_mode" => "all"},
+            wait_ctx
+          )
+        end)
+
+      release_gated_generation(gate)
+      all_result = Task.await(all_waiter, 5_000)
+
+      assert all_result.raw["timed_out"] == false
+      assert Enum.map(all_result.raw["items"], &{&1["id"], &1["status"]}) == [
+               {subchat_ref, "completed"},
+               {task_ref, "completed"}
+             ]
+    end
+
+    test "legacy BackgroundTasks.start_fork completes through the durable task adapter" do
+      gate_generations!()
+      %{user: actor} = user_fixture()
+      configuration = create_gated_configuration!(actor)
+      task = "Complete via legacy adapter"
+      parent = fork_parent!(actor, task, chat: %{llm_configuration_id: configuration.id})
+
+      assert {:ok, launch} =
+               BackgroundTasks.start_fork(
+                 parent.tool_instance,
+                 "Background summary",
+                 task,
                  tool_call_context(parent, actor)
                )
 
@@ -1151,6 +1399,739 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
 
       assert {chat_query.source, message_query.source, task_query.source} ==
                {"chats", "chat_messages", "background_tasks"}
+    end
+  end
+
+  describe "followup_subchat and steer_subchat" do
+    test "followup_subchat continues a completed spawn subchat across parent turns and after handoff, and is idempotent per tool call" do
+      %{user: actor} = user_fixture()
+      parent = spawn_parent!(actor, "Research", "Initial question")
+
+      assert {:ok, initial} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "spawn",
+                 %{"brief" => "Research", "prompt" => "Initial question"},
+                 tool_call_context(parent, actor)
+               )
+
+      child_chat_id = initial.raw["spawn"]["chat_id"]
+      subchat_ref = TaskRef.format_subchat(child_chat_id)
+      assert initial.text =~ "[#{subchat_ref} | completed"
+
+      # Complete the first parent message and add a manual handoff checkpoint in the same chat.
+      set_message_status!(actor, parent.message, :done)
+
+      {:ok, handoff_req} =
+        Threads.add_message_to_end(parent.chat, :user, "Compact", actor: actor)
+
+      {:ok, handoff_summary} =
+        Threads.add_message_to_end(parent.chat, :assistant, "Compacted context summary.",
+          actor: actor,
+          parent_id: handoff_req.id
+        )
+
+      assert {:ok, %{message: checkpoint}} = Handoff.complete_manual_generation(handoff_summary.id, actor)
+
+      # Next parent turn after handoff continues the same subchat.
+      next_parent_msg =
+        create_generating_message!(actor, parent.chat,
+          parent_id: checkpoint.id,
+          user_text: "Ask the subchat a follow-up"
+        )
+
+      next_step = create_step!(actor, next_parent_msg, sequence: 1, status: :waiting_tools)
+      followup_call_item = create_item!(actor, next_step, sequence: 1, type: :tool_call)
+
+      followup_ctx = %ExecutionContext{
+        owner_id: actor.id,
+        chat_id: parent.chat.id,
+        message_id: next_parent_msg.id,
+        assistant_message_id: next_parent_msg.id,
+        step_id: next_step.id,
+        tool_call_item_id: followup_call_item.id
+      }
+
+      count_before = count_messages!(child_chat_id, actor)
+
+      assert {:ok, followup_result} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "followup_subchat",
+                 %{"subchat_id" => subchat_ref, "prompt" => "Second question after handoff"},
+                 followup_ctx
+               )
+
+      assert followup_result.text =~ "[#{subchat_ref} | completed"
+      assert count_messages!(child_chat_id, actor) == count_before + 2
+
+      # Re-executing with the same source tool_call_item_id recovers idempotently without duplicating turns.
+      assert {:ok, recovered_result} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "followup_subchat",
+                 %{"subchat_id" => subchat_ref, "prompt" => "Second question after handoff"},
+                 followup_ctx
+               )
+
+      assert recovered_result.text =~ "[#{subchat_ref} | completed"
+      assert count_messages!(child_chat_id, actor) == count_before + 2
+    end
+
+    test "followup_subchat supports linked forks, enforces tool instance scoping, and rejects concurrent turns" do
+      gate_generations!()
+      %{user: actor} = user_fixture()
+      configuration = create_gated_configuration!(actor)
+      parent = fork_parent!(actor, "Initial fork analysis")
+
+      assert {:ok, initial} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "fork",
+                 %{"brief" => "Fork analysis", "prompt" => "Initial fork analysis"},
+                 tool_call_context(parent, actor)
+               )
+
+      child_chat_id = initial.raw["fork"]["chat_id"]
+      subchat_ref = TaskRef.format_subchat(child_chat_id)
+
+      # Different tool instances cannot follow up or steer another tool instance's subchat.
+      bot = create_bot!(actor, default_llm_configuration_id: configuration.id)
+
+      bot_tool =
+        create_tool_instance!(actor,
+          type: "native-bot-subagent",
+          name: unique_name("Other bot"),
+          alias: "other_bot",
+          config: %{"bot_id" => bot.id}
+        )
+
+      other_agent_tool =
+        create_tool_instance!(actor,
+          type: "native-agent-management",
+          name: unique_name("Other agent"),
+          alias: "other_agent"
+        )
+
+      scope_step = create_step!(actor, parent.message, sequence: 2, status: :waiting_tools)
+      bot_call_item = create_item!(actor, scope_step, sequence: 1, type: :tool_call)
+      bg_call_item = create_item!(actor, scope_step, sequence: 2, type: :tool_call)
+      busy_call_item = create_item!(actor, scope_step, sequence: 3, type: :tool_call)
+
+      base_ctx = %ExecutionContext{
+        owner_id: actor.id,
+        chat_id: parent.chat.id,
+        message_id: parent.message.id,
+        assistant_message_id: parent.message.id,
+        step_id: scope_step.id,
+        tool_call_item_id: bot_call_item.id
+      }
+
+      assert {:error, err_bot} =
+               NativeBotSubagent.execute(
+                 bot_tool,
+                 "followup_subchat",
+                 %{"subchat_id" => subchat_ref, "prompt" => "Hijack"},
+                 base_ctx
+               )
+
+      assert err_bot =~ "does not belong to this tool instance"
+
+      assert {:error, err_agent} =
+               NativeAgentManagement.execute(
+                 other_agent_tool,
+                 "steer_subchat",
+                 %{"subchat_id" => subchat_ref, "message" => "Hijack"},
+                 base_ctx
+               )
+
+      assert err_agent =~ "does not belong to this tool instance"
+
+      # Switch the child chat to the gated configuration and start a background follow-up on the linked fork.
+      child_chat = Ash.get!(Chat, child_chat_id, actor: actor)
+
+      child_chat
+      |> Ash.Changeset.for_update(:update, %{llm_configuration_id: configuration.id}, actor: actor)
+      |> Ash.update!(actor: actor)
+
+      assert {:ok, bg_followup} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "followup_subchat_background",
+                 %{"subchat_id" => subchat_ref, "prompt" => "Dig deeper in fork"},
+                 %{base_ctx | tool_call_item_id: bg_call_item.id}
+               )
+
+      assert bg_followup.raw["subchat_id"] == subchat_ref
+      assert bg_followup.text == "Started follow-up in #{subchat_ref}."
+      gate = await_gated_generation!()
+
+      # Concurrent follow-up while already generating is rejected.
+      assert {:error, busy_msg} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "followup_subchat",
+                 %{"subchat_id" => subchat_ref, "prompt" => "Too early"},
+                 %{base_ctx | tool_call_item_id: busy_call_item.id}
+               )
+
+      assert busy_msg =~ "currently running"
+      assert busy_msg =~ "steer_subchat"
+
+      release_gated_generation(gate)
+
+      waited =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [subchat_ref]},
+          %ExecutionContext{owner_id: actor.id, chat_id: parent.chat.id}
+        )
+
+      assert waited.raw["timed_out"] == false
+      assert [%{"status" => "completed"}] = waited.raw["items"]
+    end
+
+    test "steer_subchat queues steering while running and returns unread final answer inline after completion" do
+      gate_generations!()
+      %{user: actor} = user_fixture()
+      configuration = create_gated_configuration!(actor)
+
+      parent =
+        create_parent_call!(actor, :spawn, %{"brief" => "Steerable", "prompt" => "Initial task"},
+          chat: %{llm_configuration_id: configuration.id}
+        )
+
+      assert {:ok, launch} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "spawn_background",
+                 %{"brief" => "Steerable", "prompt" => "Initial task"},
+                 tool_call_context(parent, actor)
+               )
+
+      child_chat_id = launch.raw["chat_id"]
+      subchat_ref = launch.raw["subchat_id"]
+      child_msg_id = launch.raw["generation_message_id"]
+      _gate = await_gated_generation!()
+
+      ctx = %ExecutionContext{
+        owner_id: actor.id,
+        chat_id: parent.chat.id,
+        message_id: parent.message.id,
+        assistant_message_id: parent.message.id
+      }
+
+      assert {:ok, steered} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "steer_subchat",
+                 %{"subchat_id" => subchat_ref, "message" => "Focus only on edge cases"},
+                 ctx
+               )
+
+      assert steered.raw["steered"] == true
+      assert steered.text == "Steering queued for #{subchat_ref}."
+
+      assert {:ok, queued} = QueuedMessages.list_for_chat(child_chat_id, actor)
+
+      assert Enum.any?(
+               queued,
+               &(&1.kind == :steer and &1.target_generation_message_id == child_msg_id)
+             )
+
+      # While gate holds step 1, worker consumes the queued steer, interrupts step 1,
+      # and starts a steered continuation step on the same message.
+      second_gate = await_gated_generation!()
+      release_gated_generation(second_gate)
+
+      wait_for_status!(child_msg_id, actor, :done)
+      count_after_done = count_messages!(child_chat_id, actor)
+
+      # Race-to-finish: steering a finished subchat does NOT start a new turn and returns unread answer inline.
+      assert {:ok, finished_steer} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "steer_subchat",
+                 %{"subchat_id" => subchat_ref, "message" => "Too late steer"},
+                 ctx
+               )
+
+      assert finished_steer.raw["steered"] == false
+      assert finished_steer.raw["status"] == "completed"
+      assert finished_steer.text =~ "already finished — steer not sent"
+      assert finished_steer.text =~ partial_answer()
+      assert count_messages!(child_chat_id, actor) == count_after_done
+    end
+
+    test "canceling a later parent turn cancels an in-flight synchronous followup_subchat" do
+      %{user: actor} = user_fixture()
+      parent = spawn_parent!(actor, "Persistent child", "Initial question")
+
+      assert {:ok, initial} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "spawn",
+                 %{"brief" => "Persistent child", "prompt" => "Initial question"},
+                 tool_call_context(parent, actor)
+               )
+
+      child_chat_id = initial.raw["spawn"]["chat_id"]
+      subchat_ref = TaskRef.format_subchat(child_chat_id)
+      set_message_status!(actor, parent.message, :done)
+
+      gate_generations!()
+      configuration = create_gated_configuration!(actor)
+      child_chat = Ash.get!(Chat, child_chat_id, actor: actor)
+
+      child_chat
+      |> Ash.Changeset.for_update(:update, %{llm_configuration_id: configuration.id}, actor: actor)
+      |> Ash.update!(actor: actor)
+
+      # Second parent turn launches a synchronous follow-up into the earlier subchat.
+      parent_turn2 =
+        create_generating_message!(actor, parent.chat,
+          parent_id: parent.message.id,
+          user_text: "Continue subchat"
+        )
+
+      step2 = create_step!(actor, parent_turn2, sequence: 1, status: :waiting_tools)
+      call2 = create_item!(actor, step2, sequence: 1, type: :tool_call)
+
+      ctx2 = %ExecutionContext{
+        owner_id: actor.id,
+        chat_id: parent.chat.id,
+        message_id: parent_turn2.id,
+        assistant_message_id: parent_turn2.id,
+        step_id: step2.id,
+        tool_call_item_id: call2.id
+      }
+
+      followup_task =
+        Task.async(fn ->
+          NativeAgentManagement.execute(
+            parent.tool_instance,
+            "followup_subchat",
+            %{"subchat_id" => subchat_ref, "prompt" => "Long sync follow-up"},
+            ctx2
+          )
+        end)
+
+      _gate = await_gated_generation!()
+
+      # Canceling the new parent turn must synchronously cancel the in-flight follow-up child.
+      assert :ok = GenerationSupervisor.cancel_generation(parent_turn2.id, cancel_orphaned?: true)
+
+      {:ok, result} = Task.await(followup_task, 5_000)
+      assert result.raw["isError"] == true
+
+      latest_child_msg =
+        ChatMessage
+        |> Ash.Query.filter(chat_id == ^child_chat_id and role == :assistant)
+        |> Ash.Query.sort(id: :desc)
+        |> Ash.Query.limit(1)
+        |> Ash.read_one!(actor: actor)
+
+      assert latest_child_msg.status == :canceled
+    end
+
+    test "canceling a later parent turn cancels only its follow-up branch without stopping sibling branches in the same subchat" do
+      %{user: actor} = user_fixture()
+      parent = spawn_parent!(actor, "Branching child", "Initial question")
+
+      assert {:ok, initial} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "spawn",
+                 %{"brief" => "Branching child", "prompt" => "Initial question"},
+                 tool_call_context(parent, actor)
+               )
+
+      child_chat_id = initial.raw["spawn"]["chat_id"]
+      initial_prompt_id = initial.raw["spawn"]["prompt_message_id"]
+      subchat_ref = TaskRef.format_subchat(child_chat_id)
+      set_message_status!(actor, parent.message, :done)
+
+      gate_generations!()
+      configuration = create_gated_configuration!(actor)
+      child_chat = Ash.get!(Chat, child_chat_id, actor: actor)
+
+      child_chat
+      |> Ash.Changeset.for_update(:update, %{llm_configuration_id: configuration.id}, actor: actor)
+      |> Ash.update!(actor: actor)
+
+      parent_turn2 =
+        create_generating_message!(actor, parent.chat,
+          parent_id: parent.message.id,
+          user_text: "Follow up on branch B"
+        )
+
+      step2 = create_step!(actor, parent_turn2, sequence: 1, status: :waiting_tools)
+      call2 = create_item!(actor, step2, sequence: 1, type: :tool_call)
+
+      ctx2 = %ExecutionContext{
+        owner_id: actor.id,
+        chat_id: parent.chat.id,
+        message_id: parent_turn2.id,
+        assistant_message_id: parent_turn2.id,
+        step_id: step2.id,
+        tool_call_item_id: call2.id
+      }
+
+      followup_task =
+        Task.async(fn ->
+          NativeAgentManagement.execute(
+            parent.tool_instance,
+            "followup_subchat",
+            %{"subchat_id" => subchat_ref, "prompt" => "Follow-up branch"},
+            ctx2
+          )
+        end)
+
+      _followup_gate = await_gated_generation!()
+
+      # Start an independent sibling branch generation in the same subchat.
+      sibling_ctx =
+        GenerationContext.build!(child_chat_id,
+          actor: actor,
+          parent_id: initial_prompt_id
+        )
+
+      assert {:ok, _started} =
+               GenerationSupervisor.start_prepared_generation(
+                 sibling_ctx.chat_id,
+                 sibling_ctx.message_id,
+                 sibling_ctx.step_id,
+                 sibling_ctx.request_payload || %{},
+                 actor: actor
+               )
+
+      sibling_gate = await_gated_generation!()
+
+      try do
+        assert :ok =
+                 GenerationSupervisor.cancel_generation(parent_turn2.id, cancel_orphaned?: true)
+
+        {:ok, result} = Task.await(followup_task, 5_000)
+        assert result.raw["isError"] == true
+
+        followup_msg =
+          ChatMessage
+          |> Ash.Query.filter(
+            chat_id == ^child_chat_id and source_tool_call_item_id == ^call2.id
+          )
+          |> Ash.read_one!(actor: actor)
+
+        assert followup_msg.status == :canceled
+
+        sibling_current = Ash.get!(ChatMessage, sibling_ctx.message_id, actor: actor)
+        assert sibling_current.status == :generating
+        assert is_pid(GenerationSupervisor.generation_worker_pid(sibling_ctx.message_id))
+      after
+        release_gated_generation(sibling_gate)
+      end
+
+      completed_sibling = wait_for_status!(sibling_ctx.message_id, actor, [:done])
+      assert completed_sibling.status == :done
+    end
+
+    test "tool steering never converts to a follow-up on completion and is idempotent per tool call" do
+      %{user: actor} = user_fixture()
+      parent = spawn_parent!(actor, "Steer invariants", "Work")
+      child = create_subchat!(actor, parent.chat, :spawn, parent_tool_instance_id: parent.tool_instance.id)
+      child_msg = create_generating_message!(actor, child, user_text: "Run", step: :waiting_provider)
+      subchat_ref = TaskRef.format_subchat(child.id)
+
+      steer_step = create_step!(actor, parent.message, sequence: 2, status: :waiting_tools)
+      steer_call_item = create_item!(actor, steer_step, sequence: 1, type: :tool_call)
+
+      ctx = %ExecutionContext{
+        owner_id: actor.id,
+        chat_id: parent.chat.id,
+        message_id: parent.message.id,
+        assistant_message_id: parent.message.id,
+        step_id: steer_step.id,
+        tool_call_item_id: steer_call_item.id
+      }
+
+      # 1. Enqueue tool steer and verify recovery replay with the same tool_call_item_id is idempotent.
+      assert {:ok, first_steer} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "steer_subchat",
+                 %{"subchat_id" => subchat_ref, "message" => "Stay concise"},
+                 ctx
+               )
+
+      assert first_steer.raw["steered"] == true
+      queued_id = first_steer.raw["queued_message_id"]
+
+      assert {:ok, replayed_steer} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "steer_subchat",
+                 %{"subchat_id" => subchat_ref, "message" => "Stay concise"},
+                 ctx
+               )
+
+      assert replayed_steer.raw["steered"] == true
+      assert replayed_steer.raw["queued_message_id"] == queued_id
+
+      assert {:ok, active_queue} = QueuedMessages.list_for_chat(child.id, actor)
+      assert length(active_queue) == 1
+
+      # 2. If the generation completes before consuming the tool steer, settlement cancels it
+      #    instead of converting it to a follow-up that would launch a new turn.
+      set_message_status!(actor, child_msg, :done)
+      assert {:ok, settled} = QueueCoordinator.settle_generation(child_msg.id, :done)
+      assert settled.converted_steers == 0
+
+      assert {:ok, []} = QueuedMessages.list_for_chat(child.id, actor)
+      assert {:ok, canceled_entry} = QueuedMessages.get(queued_id, actor)
+      assert canceled_entry.kind == :steer
+      assert canceled_entry.status == :canceled
+
+      # Replaying the same tool call after the race reports already finished rather than queuing.
+      assert {:ok, late_replay} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "steer_subchat",
+                 %{"subchat_id" => subchat_ref, "message" => "Stay concise"},
+                 ctx
+               )
+
+      assert late_replay.raw["steered"] == false
+      assert late_replay.text =~ "already finished — steer not sent"
+
+      # 3. Enqueuing with fallback_to_follow_up?: false directly on a terminal generation
+      #    rejects cleanly and creates no follow-up queue entry.
+      assert {:error, :generation_not_active} =
+               QueuedMessages.enqueue_steer(child_msg.id, "Too late", actor,
+                 fallback_to_follow_up?: false
+               )
+
+      assert {:ok, []} = QueuedMessages.list_for_chat(child.id, actor)
+    end
+
+    test "replaying a canceled steer_subchat returns the original target generation instead of a later turn" do
+      %{user: actor} = user_fixture()
+      parent = spawn_parent!(actor, "Steer replay", "Initial")
+      child = create_subchat!(actor, parent.chat, :spawn, parent_tool_instance_id: parent.tool_instance.id)
+      subchat_ref = TaskRef.format_subchat(child.id)
+
+      first_turn =
+        create_generating_message!(actor, child, user_text: "First", step: :waiting_provider)
+
+      [first_step] = Ash.load!(first_turn, [:steps], actor: actor).steps
+      answer_item = create_item!(actor, first_step, sequence: 1, type: :answer)
+      create_content!(actor, answer_item, kind: :text, content_text: "Original first turn answer")
+
+      steer_step = create_step!(actor, parent.message, sequence: 2, status: :waiting_tools)
+      steer_call_item = create_item!(actor, steer_step, sequence: 1, type: :tool_call)
+
+      ctx = %ExecutionContext{
+        owner_id: actor.id,
+        chat_id: parent.chat.id,
+        message_id: parent.message.id,
+        assistant_message_id: parent.message.id,
+        step_id: steer_step.id,
+        tool_call_item_id: steer_call_item.id
+      }
+
+      assert {:ok, initial_steer} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "steer_subchat",
+                 %{"subchat_id" => subchat_ref, "message" => "Be brief"},
+                 ctx
+               )
+
+      assert initial_steer.raw["steered"] == true
+      assert initial_steer.raw["generation_message_id"] == first_turn.id
+
+      # First turn finishes before steering is delivered, canceling the steer entry.
+      set_message_status!(actor, first_turn, :done)
+      assert {:ok, _settled} = QueueCoordinator.settle_generation(first_turn.id, :done)
+
+      # Later, a completely separate turn is added to the same subchat.
+      {:ok, _later_user} = Threads.add_message_to_end(child, :user, "Next topic", actor: actor)
+
+      {:ok, second_turn} =
+        Threads.add_message_to_end(child, :assistant, "Later second turn answer", actor: actor)
+
+      refute second_turn.id == first_turn.id
+
+      # Replaying the original tool call must still return the original target turn's output.
+      assert {:ok, replayed} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "steer_subchat",
+                 %{"subchat_id" => subchat_ref, "message" => "Be brief"},
+                 ctx
+               )
+
+      assert replayed.raw["steered"] == false
+      assert replayed.raw["generation_message_id"] == first_turn.id
+      assert replayed.text =~ "already finished — steer not sent"
+      assert replayed.text =~ "Original first turn answer"
+      refute replayed.text =~ "Later second turn answer"
+    end
+
+    test "replaying an already-finished steer_subchat never enqueues steering onto a later active generation" do
+      %{user: actor} = user_fixture()
+      parent = spawn_parent!(actor, "Steer already done", "Initial")
+      child = create_subchat!(actor, parent.chat, :spawn, parent_tool_instance_id: parent.tool_instance.id)
+      subchat_ref = TaskRef.format_subchat(child.id)
+
+      {:ok, first_turn} =
+        Threads.add_message_to_end(child, :assistant, "Completed turn one", actor: actor)
+
+      assert first_turn.status == :done
+
+      steer_step = create_step!(actor, parent.message, sequence: 2, status: :waiting_tools)
+      steer_call_item = create_item!(actor, steer_step, sequence: 1, type: :tool_call)
+
+      ctx = %ExecutionContext{
+        owner_id: actor.id,
+        chat_id: parent.chat.id,
+        message_id: parent.message.id,
+        assistant_message_id: parent.message.id,
+        step_id: steer_step.id,
+        tool_call_item_id: steer_call_item.id
+      }
+
+      # First steer call observes the already-completed turn and returns it with steered: false.
+      assert {:ok, first_result} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "steer_subchat",
+                 %{"subchat_id" => subchat_ref, "message" => "Old instruction"},
+                 ctx
+               )
+
+      assert first_result.raw["steered"] == false
+      assert first_result.raw["generation_message_id"] == first_turn.id
+      assert first_result.text =~ "already finished — steer not sent"
+      assert first_result.text =~ "Completed turn one"
+      assert {:ok, []} = QueuedMessages.list_for_chat(child.id, actor)
+
+      # A brand-new active generation starts in the same subchat.
+      second_turn =
+        create_generating_message!(actor, child,
+          parent_id: first_turn.id,
+          user_text: "Second turn prompt",
+          step: :waiting_provider
+        )
+
+      refute second_turn.id == first_turn.id
+
+      # Replaying the original steer tool call (e.g. parent recovery before receipt persistence)
+      # must still return the original finished turn and must NOT queue steering onto second_turn.
+      assert {:ok, replayed} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "steer_subchat",
+                 %{"subchat_id" => subchat_ref, "message" => "Old instruction"},
+                 ctx
+               )
+
+      assert replayed.raw["steered"] == false
+      assert replayed.raw["generation_message_id"] == first_turn.id
+      assert replayed.text =~ "already finished — steer not sent"
+      assert replayed.text =~ "Completed turn one"
+      assert {:ok, []} = QueuedMessages.list_for_chat(child.id, actor)
+    end
+
+    test "followup_subchat refuses to overtake queued user messages in the subchat" do
+      %{user: actor} = user_fixture()
+      parent = spawn_parent!(actor, "Queued child", "Initial")
+
+      assert {:ok, initial} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "spawn",
+                 %{"brief" => "Queued child", "prompt" => "Initial"},
+                 tool_call_context(parent, actor)
+               )
+
+      child_chat_id = initial.raw["spawn"]["chat_id"]
+      subchat_ref = TaskRef.format_subchat(child_chat_id)
+      count_before = count_messages!(child_chat_id, actor)
+
+      assert {:ok, queued_user_msg} =
+               QueuedMessages.enqueue_follow_up(child_chat_id, %{content: "User queued prompt"}, actor)
+
+      step = create_step!(actor, parent.message, sequence: 2, status: :waiting_tools)
+      call_item = create_item!(actor, step, sequence: 1, type: :tool_call)
+
+      ctx = %ExecutionContext{
+        owner_id: actor.id,
+        chat_id: parent.chat.id,
+        message_id: parent.message.id,
+        assistant_message_id: parent.message.id,
+        step_id: step.id,
+        tool_call_item_id: call_item.id
+      }
+
+      assert {:error, err} =
+               NativeAgentManagement.execute(
+                 parent.tool_instance,
+                 "followup_subchat",
+                 %{"subchat_id" => subchat_ref, "prompt" => "Should not overtake"},
+                 ctx
+               )
+
+      assert err =~ "queued user messages"
+      assert count_messages!(child_chat_id, actor) == count_before
+      assert {:ok, reloaded_queued} = QueuedMessages.get(queued_user_msg.id, actor)
+      assert reloaded_queued.status == :pending
+    end
+
+    test "followup_subchat and steer_subchat enforce nested_subchats_limit inside subchats" do
+      %{user: actor} = user_fixture()
+      root = create_empty_chat!(actor, subagent: false)
+
+      tool =
+        create_tool_instance!(actor,
+          type: "native-agent-management",
+          name: unique_name("Nested Policy Tool"),
+          alias: "nested_policy_tool",
+          config: %{"nested_subchats_limit" => 1}
+        )
+
+      level1 = create_subchat!(actor, root, :spawn, parent_tool_instance_id: tool.id)
+      level2 = create_subchat!(actor, level1, :spawn, parent_tool_instance_id: tool.id)
+      _level2_msg = create_generating_message!(actor, level2, user_text: "Work", step: :waiting_provider)
+
+      level1_msg = create_generating_message!(actor, level1, user_text: "Parent", step: :waiting_tools)
+      step = create_step!(actor, level1_msg, sequence: 2, status: :waiting_tools)
+      call_item = create_item!(actor, step, sequence: 1, type: :tool_call)
+
+      # Reduce nested_subchats_limit to 0 so level1 is now disallowed from managing nested subchats.
+      tool =
+        tool
+        |> Ash.Changeset.for_update(:update, %{config: %{"nested_subchats_limit" => 0}}, actor: actor)
+        |> Ash.update!(actor: actor)
+
+      ctx = %ExecutionContext{
+        owner_id: actor.id,
+        chat_id: level1.id,
+        message_id: level1_msg.id,
+        assistant_message_id: level1_msg.id,
+        step_id: step.id,
+        tool_call_item_id: call_item.id
+      }
+
+      subchat_ref = TaskRef.format_subchat(level2.id)
+
+      for {fn_name, args} <- [
+            {"followup_subchat", %{"subchat_id" => subchat_ref, "prompt" => "More"}},
+            {"followup_subchat_background", %{"subchat_id" => subchat_ref, "prompt" => "More"}},
+            {"steer_subchat", %{"subchat_id" => subchat_ref, "message" => "Adjust"}}
+          ] do
+        assert {:error, err} = NativeAgentManagement.execute(tool, fn_name, args, ctx)
+        assert err =~ "Nested subchat creation is unavailable"
+      end
     end
   end
 
@@ -1364,5 +2345,9 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
     :sys.get_state(worker_pid)
   catch
     :exit, _reason -> nil
+  end
+
+  defp bg_tools do
+    %{BackgroundTasksTool.alias_name() => BackgroundTasksTool.builtin_marker()}
   end
 end

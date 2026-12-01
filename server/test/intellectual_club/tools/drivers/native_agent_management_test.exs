@@ -9,15 +9,16 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
   alias IntellectualClub.Chat.Threads
   alias IntellectualClub.BackgroundTasks
   alias IntellectualClub.BackgroundTasks.BackgroundTask
+  alias IntellectualClub.BackgroundTasks.TaskRef
   alias IntellectualClub.Generation.Lease
   alias IntellectualClub.Generation.Persistence
   alias IntellectualClub.Generation.QueueCoordinator
   alias IntellectualClub.Generation.Supervisor, as: GenerationSupervisor
+  alias IntellectualClub.Tools.BackgroundTasksTool
   alias IntellectualClub.Tools.Drivers.NativeAgentManagement
   alias IntellectualClub.Tools.ExecutionContext
   alias IntellectualClub.Tools.ExecutionResult
   alias IntellectualClub.Tools.Executor
-  alias IntellectualClub.Tools.ToolInstance
 
   require Ash.Query
 
@@ -34,9 +35,9 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
                "fork_background",
                "spawn",
                "spawn_background",
-               "check_background_task_status",
-               "wait_backround_tasks",
-               "cancel_background_task",
+               "followup_subchat",
+               "followup_subchat_background",
+               "steer_subchat",
                "sleep"
              ]
 
@@ -67,18 +68,19 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
                "the only task"
              )
 
-      background_functions =
+      optional_functions =
         Enum.filter(functions, fn function ->
           function["name"] in [
             "fork_background",
-            "check_background_task_status",
-            "wait_backround_tasks",
-            "cancel_background_task"
+            "spawn_background",
+            "followup_subchat",
+            "followup_subchat_background",
+            "steer_subchat"
           ]
         end)
 
-      assert Enum.all?(background_functions, &(&1["enabled"] == false))
-      assert Enum.all?(background_functions, &(&1["enabled_by_default"] == false))
+      assert Enum.all?(optional_functions, &(&1["enabled"] == false))
+      assert Enum.all?(optional_functions, &(&1["enabled_by_default"] == false))
 
       fork_background = Enum.find(functions, &(&1["name"] == "fork_background"))
       assert fork_background["is_background_function"] == true
@@ -87,7 +89,7 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
       assert String.contains?(fork_background["description"], "copied model becomes the subagent")
       assert String.contains?(fork_background["description"], "discard every pending intention")
       assert String.contains?(fork_background["description"], "must not continue")
-      assert String.contains?(fork_background["description"], "background task id")
+      assert String.contains?(fork_background["description"], "chat:<id>")
 
       for name <- ["spawn", "spawn_background"] do
         function = Enum.find(functions, &(&1["name"] == name))
@@ -98,29 +100,19 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
         assert function["schema"]["additionalProperties"] == false
       end
 
-      check_background =
-        Enum.find(functions, &(&1["name"] == "check_background_task_status"))
+      for name <- ["followup_subchat", "followup_subchat_background"] do
+        function = Enum.find(functions, &(&1["name"] == name))
+        assert function["schema"]["required"] == ["subchat_id", "prompt"]
+        assert function["schema"]["additionalProperties"] == false
 
-      assert check_background["provides_background_task_status"] == true
-      refute Map.get(check_background, "is_background_function", false)
-      assert check_background["schema"]["required"] == ["background_task_id"]
-      assert check_background["schema"]["properties"]["background_task_id"]["format"] == "uuid"
-      assert check_background["schema"]["properties"]["cursor"]["type"] == "string"
+        assert Map.get(function, "is_background_function", false) ==
+                 (name == "followup_subchat_background")
+      end
 
-      wait_background = Enum.find(functions, &(&1["name"] == "wait_backround_tasks"))
-      assert wait_background["schema"]["required"] == ["background_task_ids"]
-
-      assert wait_background["schema"]["properties"]["background_task_ids"]["items"] ==
-               %{"type" => "string", "format" => "uuid"}
-
-      assert wait_background["schema"]["properties"]["timeout_seconds"]["minimum"] == 0
-      assert wait_background["schema"]["properties"]["wait_mode"]["enum"] == ["all", "any"]
-      assert wait_background["schema"]["properties"]["wait_mode"]["default"] == "all"
-      refute Map.get(wait_background, "is_background_function", false)
-      refute Map.get(wait_background, "provides_background_task_status", false)
-
-      cancel_background = Enum.find(functions, &(&1["name"] == "cancel_background_task"))
-      assert cancel_background["schema"]["required"] == ["background_task_id"]
+      steer = Enum.find(functions, &(&1["name"] == "steer_subchat"))
+      assert steer["schema"]["required"] == ["subchat_id", "message"]
+      assert steer["schema"]["additionalProperties"] == false
+      assert steer["requires_background_on_instance"] == true
 
       assert %{"schema" => sleep_schema} =
                Enum.find(functions, &(&1["name"] == "sleep"))
@@ -153,9 +145,9 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
           {"fork_background", %{"brief" => "Research", "prompt" => "Check one thing."}},
           {"spawn", %{"brief" => "Research", "prompt" => "Check one thing."}},
           {"spawn_background", %{"brief" => "Research", "prompt" => "Check one thing."}},
-          {"check_background_task_status", %{"background_task_id" => Ash.UUID.generate()}},
-          {"wait_backround_tasks", %{"background_task_ids" => [Ash.UUID.generate()]}},
-          {"cancel_background_task", %{"background_task_id" => Ash.UUID.generate()}}
+          {"followup_subchat", %{"subchat_id" => "chat:1", "prompt" => "More details."}},
+          {"followup_subchat_background", %{"subchat_id" => "chat:1", "prompt" => "More details."}},
+          {"steer_subchat", %{"subchat_id" => "chat:1", "message" => "Focus on X."}}
         ] do
       test "#{name} is rejected by the executor while disabled by default" do
         %{user: actor} = user_fixture()
@@ -248,46 +240,19 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
     end
   end
 
-  describe "background task status" do
-    test "legacy subagent results grant file access without publishing their artifacts" do
+  describe "background_tasks status and virtual cursor" do
+    test "checking or canceling a legacy outlet result never publishes its files and avoids duplicate output" do
       %{user: actor} = user_fixture()
-      reference = %{file_external_id: Ash.UUID.generate(), filename: "result.txt"}
-
-      for kind <- ["spawn", "fork"] do
-        task = create_background_task!(actor, %{kind: kind, adapter: "test", status: :running})
-
-        assert {:ok, _task} =
-                 BackgroundTasks.mark_completed(task, %{
-                   "text" => "Done",
-                   "artifacts" => [reference],
-                   "media" => []
-                 })
-
-        assert {:ok, result} =
-                 NativeAgentManagement.execute(
-                   create_tool_instance!(actor, type: "native-agent-management"),
-                   "check_background_task_status",
-                   %{"background_task_id" => task.id},
-                   %ExecutionContext{owner_id: actor.id}
-                 )
-
-        assert result.artifacts == []
-        assert result.media == []
-        assert result.file_references == [reference]
-      end
-    end
-
-    test "checking or canceling a legacy outlet result never publishes its files" do
-      %{user: actor} = user_fixture()
-      tool = create_tool_instance!(actor, type: "native-agent-management")
-      context = %ExecutionContext{owner_id: actor.id}
+      chat = create_empty_chat!(actor)
+      context = %ExecutionContext{owner_id: actor.id, chat_id: chat.id}
       file = %{file_id: 42, file_external_id: Ash.UUID.generate(), filename: "out.txt"}
 
       task =
         create_background_task!(actor, %{
           kind: "outlet_function",
           adapter: "outlet",
-          status: :running
+          status: :running,
+          source_chat_id: chat.id
         })
 
       assert {:ok, _} =
@@ -298,255 +263,633 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
                  artifacts: [file]
                })
 
-      for {operation, args} <- [
-            {"check_background_task_status", %{}},
-            {"check_background_task_status", %{"cursor" => "0"}},
-            {"cancel_background_task", %{}}
-          ] do
-        assert {:ok, result} =
-                 NativeAgentManagement.execute(
-                   tool,
-                   operation,
-                   Map.put(args, "background_task_id", task.id),
-                   context
-                 )
+      ref_id = TaskRef.format_task(task.id)
 
-        assert result.media == []
-        assert result.artifacts == []
-        assert result.file_references == []
+      first =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [ref_id], "timeout_seconds" => 0},
+          context
+        )
 
-        assert decode_background_snapshot!(result.text)["result"] == %{
-                 "text" => "done",
-                 "raw" => %{"exit_code" => 0},
-                 "media" => [],
-                 "artifacts" => []
-               }
-      end
+      assert first.media == []
+      assert first.artifacts == []
+      assert first.file_references == []
+      assert first.text =~ "[#{ref_id} | completed | exit 0 |"
+      assert first.text =~ "done"
+
+      repeated =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [ref_id], "timeout_seconds" => 0},
+          context
+        )
+
+      assert repeated.text =~ "final output"
+      assert repeated.text =~ "done"
+
+      canceled =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__cancel",
+          %{"id" => ref_id},
+          context
+        )
+
+      assert canceled.media == []
+      assert canceled.artifacts == []
+      assert canceled.file_references == []
     end
 
-    test "background status check preserves terminal media and artifacts" do
+    test "virtual cursor streams unread task output while running and emits only remaining output on completion" do
       %{user: actor} = user_fixture()
-
-      task =
-        create_background_task!(actor, %{
-          kind: "test",
-          adapter: "test",
-          status: :running,
-          function_name: "test",
-          arguments: %{},
-          execution_context: %{}
-        })
-
-      media = [
-        %{
-          file_id: 41,
-          file_external_id: "media-file",
-          filename: "image.png",
-          mime_type: "image/png",
-          size_bytes: 128,
-          sha256: "media-digest"
-        }
-      ]
-
-      artifacts = [
-        %{
-          file_id: 42,
-          file_external_id: "artifact-file",
-          filename: "result.txt",
-          mime_type: "text/plain",
-          size_bytes: 4,
-          sha256: "artifact-digest"
-        }
-      ]
-
-      assert {:ok, event} = BackgroundTasks.append_event(task, :stdout, "partial output")
-
-      assert {:ok, _task} =
-               BackgroundTasks.mark_completed(task, %ExecutionResult{
-                 text: "Finished",
-                 raw: %{"ok" => true},
-                 media: media,
-                 artifacts: artifacts
-               })
-
-      assert {:ok, %ExecutionResult{} = result} =
-               NativeAgentManagement.execute(
-                 create_tool_instance!(actor, type: "native-agent-management"),
-                 "check_background_task_status",
-                 %{"background_task_id" => task.id},
-                 %ExecutionContext{owner_id: actor.id}
-               )
-
-      assert result.media == media
-      assert result.artifacts == artifacts
-      assert result.text =~ "completed"
-      assert get_in(result.raw, ["background_task", "result", "text"]) == "Finished"
-
-      snapshot = decode_background_snapshot!(result.text)
-
-      assert snapshot["background_task_id"] == task.id
-      assert snapshot["kind"] == "test"
-      assert snapshot["status"] == "completed"
-      assert snapshot["status_detail"] == nil
-      assert is_binary(snapshot["created_at"])
-      assert Map.has_key?(snapshot, "started_at")
-      assert is_binary(snapshot["finished_at"])
-      assert is_binary(snapshot["updated_at"])
-
-      assert snapshot["progress"] == [
-               %{
-                 "cursor" => Integer.to_string(event.id),
-                 "type" => "stdout",
-                 "text" => "partial output"
-               }
-             ]
-
-      assert snapshot["result"]["text"] == "Finished"
-      assert snapshot["error"] == nil
-      assert result.raw["background_task_request"] == %{"operation" => "check", "cursor" => nil}
-    end
-
-    test "background cancellation exposes a complete structured snapshot in text" do
-      %{user: actor} = user_fixture()
-
-      task =
-        create_background_task!(actor, %{
-          kind: "test",
-          adapter: "test",
-          status: :queued,
-          function_name: "test",
-          arguments: %{},
-          execution_context: %{}
-        })
-
-      assert {:ok, %ExecutionResult{} = result} =
-               NativeAgentManagement.execute(
-                 create_tool_instance!(actor, type: "native-agent-management"),
-                 "cancel_background_task",
-                 %{"background_task_id" => task.id},
-                 %ExecutionContext{owner_id: actor.id}
-               )
-
-      snapshot = decode_background_snapshot!(result.text)
-
-      assert snapshot["background_task_id"] == task.id
-      assert snapshot["status"] == "canceled"
-      assert snapshot["cancel_requested"] == true
-      assert snapshot["progress"] == []
-      assert snapshot["result"] == nil
-      assert snapshot["error"] == nil
-      assert Map.has_key?(snapshot, "status_detail")
-      assert Map.has_key?(snapshot, "created_at")
-      assert Map.has_key?(snapshot, "finished_at")
-      assert result.raw["background_task_request"] == %{"operation" => "cancel", "cursor" => nil}
-    end
-
-    test "background status text preserves a structured terminal error" do
-      %{user: actor} = user_fixture()
+      chat = create_empty_chat!(actor)
+      context = %ExecutionContext{owner_id: actor.id, chat_id: chat.id}
 
       task =
         create_background_task!(actor, %{
           kind: "ssh_command",
           adapter: "test",
           status: :running,
+          source_chat_id: chat.id,
           function_name: "run_command",
           arguments: %{},
           execution_context: %{}
         })
 
+      ref_id = TaskRef.format_task(task.id)
+      assert {:ok, _} = BackgroundTasks.append_event(task, :stdout, "line 1\n")
+
+      first =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [ref_id], "timeout_seconds" => 0},
+          context
+        )
+
+      assert first.text =~ "[#{ref_id} | running | elapsed"
+      assert first.text =~ "line 1"
+
+      # Checking again with no new output reports no new output.
+      idle =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [ref_id], "timeout_seconds" => 0},
+          context
+        )
+
+      assert idle.text =~ "(no new output)"
+      refute idle.text =~ "line 1"
+
+      # Appending more output and completing emits only the unread tail, never duplicating line 1.
+      assert {:ok, _} = BackgroundTasks.append_event(task, :stdout, "line 2\n")
+
+      assert {:ok, _} =
+               BackgroundTasks.mark_completed(task, %ExecutionResult{
+                 text: "line 1\nline 2\n",
+                 raw: %{"exit_code" => 0}
+               })
+
+      final =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [ref_id], "timeout_seconds" => 0},
+          context
+        )
+
+      assert final.text =~ "[#{ref_id} | completed | exit 0 |"
+      assert final.text =~ "line 2"
+      refute final.text =~ "line 1"
+    end
+
+    test "background cancellation returns canceled status and structured failure errors are formatted concisely" do
+      %{user: actor} = user_fixture()
+      chat = create_empty_chat!(actor)
+      context = %ExecutionContext{owner_id: actor.id, chat_id: chat.id}
+
+      queued =
+        create_background_task!(actor, %{
+          kind: "test",
+          adapter: "test",
+          status: :queued,
+          source_chat_id: chat.id,
+          function_name: "test",
+          arguments: %{},
+          execution_context: %{}
+        })
+
+      cancel_res =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__cancel",
+          %{"id" => TaskRef.format_task(queued.id)},
+          context
+        )
+
+      assert cancel_res.raw["status"] == "canceled"
+      assert cancel_res.text =~ "[task:#{queued.id} | canceled"
+
+      failed =
+        create_background_task!(actor, %{
+          kind: "ssh_command",
+          adapter: "test",
+          status: :running,
+          source_chat_id: chat.id,
+          function_name: "run_command",
+          arguments: %{},
+          execution_context: %{}
+        })
+
+      assert {:ok, _} = BackgroundTasks.append_event(failed, :stderr, "diagnostic before crash\n")
+
       assert {:ok, _task} =
                BackgroundTasks.mark_failed(
-                 task,
+                 failed,
                  "execution_lost",
                  %{"message" => "SSH channel disconnected", "transport" => "ssh"},
                  "unknown"
                )
 
-      assert {:ok, %ExecutionResult{} = result} =
-               NativeAgentManagement.execute(
-                 create_tool_instance!(actor, type: "native-agent-management"),
-                 "check_background_task_status",
-                 %{"background_task_id" => task.id, "cursor" => "17"},
-                 %ExecutionContext{owner_id: actor.id}
-               )
+      fail_res =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [TaskRef.format_task(failed.id)], "timeout_seconds" => 0},
+          context
+        )
 
-      snapshot = decode_background_snapshot!(result.text)
-
-      assert snapshot["status"] == "failed"
-      assert snapshot["result"] == nil
-      assert snapshot["error"]["code"] == "execution_lost"
-      assert snapshot["error"]["outcome"] == "unknown"
-      assert snapshot["error"]["message"] == "SSH channel disconnected"
-
-      assert result.raw["background_task_request"] == %{"operation" => "check", "cursor" => "17"}
+      assert fail_res.text =~ "[task:#{failed.id} | failed"
+      assert fail_res.text =~ "diagnostic before crash"
+      assert fail_res.text =~ "SSH channel disconnected"
     end
 
-    test "repeated checks of oversized terminal results do not request the same cursor forever" do
+    test "oversized terminal output paginates losslessly via the virtual read cursor" do
       %{user: actor} = user_fixture()
-      tool_instance = create_tool_instance!(actor, type: "native-agent-management")
+      chat = create_empty_chat!(actor)
+      tool =
+        create_tool_instance!(actor,
+          type: "ssh",
+          config: %{"host" => "127.0.0.1", "username" => "test"},
+          max_output_tokens: 200
+        )
+      context = %ExecutionContext{owner_id: actor.id, chat_id: chat.id}
 
-      for kind <- ["fork", "ssh_command", "outlet_function"] do
-        task =
-          create_background_task!(actor, %{
-            kind: kind,
-            adapter: "test",
-            status: :running,
-            function_name: "test",
-            arguments: %{},
-            execution_context: %{}
-          })
+      task =
+        create_background_task!(actor, %{
+          kind: "ssh_command",
+          adapter: "test",
+          status: :running,
+          source_chat_id: chat.id,
+          tool_instance_id: tool.id,
+          function_name: "run_command",
+          arguments: %{},
+          execution_context: %{}
+        })
 
-        assert {:ok, _task} =
-                 BackgroundTasks.mark_completed(task, %ExecutionResult{
-                   text: String.duplicate("terminal answer ", 2_000),
-                   raw: %{
-                     "exit_code" => 0,
-                     "stdout" => String.duplicate("command output ", 2_000)
-                   }
-                 })
+      payload = "START_" <> String.duplicate("chunk ", 250) <> "_END"
+      assert {:ok, _} = BackgroundTasks.mark_completed(task, %ExecutionResult{text: payload})
 
-        assert {:ok, %ExecutionResult{} = first_check} =
-                 NativeAgentManagement.execute(
-                   tool_instance,
-                   "check_background_task_status",
-                   %{"background_task_id" => task.id},
-                   %ExecutionContext{owner_id: actor.id}
-                 )
+      first =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [TaskRef.format_task(task.id)], "timeout_seconds" => 0},
+          context
+        )
 
-        first_limited = Executor.limit_execution_result(first_check, 600)
-        first_snapshot = first_limited.raw["background_task"]
+      assert first.text =~ "START_"
+      assert first.text =~ "output truncated"
+      refute first.text =~ "Truncated because length limit"
+      refute first.text =~ "_END"
 
-        assert first_snapshot["status"] == "completed"
-        assert first_snapshot["page_consumed"] == true
-        assert first_snapshot["result"]["truncated"] == true
-        refute Map.has_key?(first_snapshot, "retry")
-        refute first_limited.text =~ "RETRY THE STATUS CHECK"
+      # Subsequent calls advance the virtual cursor until the remaining tail is read.
+      tail =
+        Enum.reduce_while(1..10, "", fn _, acc ->
+          next =
+            Executor.execute_llm_tool(
+              bg_tools(),
+              "background_tasks__wait",
+              %{"ids" => [TaskRef.format_task(task.id)], "timeout_seconds" => 0},
+              context
+            )
 
-        assert {:ok, %ExecutionResult{} = repeated_check} =
-                 NativeAgentManagement.execute(
-                   tool_instance,
-                   "check_background_task_status",
-                   %{
-                     "background_task_id" => task.id,
-                     "cursor" => first_snapshot["next_cursor"]
-                   },
-                   %ExecutionContext{owner_id: actor.id}
-                 )
+          refute next.text =~ "Truncated because length limit"
+          combined = acc <> next.text
 
-        repeated_limited = Executor.limit_execution_result(repeated_check, 600)
-        repeated_snapshot = repeated_limited.raw["background_task"]
+          if String.contains?(next.text, "_END") do
+            {:halt, combined}
+          else
+            {:cont, combined}
+          end
+        end)
 
-        assert repeated_snapshot["status"] == "completed"
-        assert repeated_snapshot["page_consumed"] == true
-        assert repeated_snapshot["next_cursor"] == first_snapshot["next_cursor"]
-        refute Map.has_key?(repeated_snapshot, "retry")
-        refute repeated_limited.text =~ "RETRY THE STATUS CHECK"
+      assert tail =~ "_END"
+    end
 
-        assert repeated_limited.raw["background_task_request"] == %{
-                 "operation" => "check",
-                 "cursor" => first_snapshot["next_cursor"]
-               }
+    test "multi-page failed task diagnostics and tight multi-ID budgets paginate losslessly without executor truncation" do
+      %{user: actor} = user_fixture()
+      chat = create_empty_chat!(actor)
+
+      tool =
+        create_tool_instance!(actor,
+          type: "ssh",
+          config: %{"host" => "127.0.0.1", "username" => "test"},
+          max_output_tokens: 220
+        )
+
+      context = %ExecutionContext{owner_id: actor.id, chat_id: chat.id}
+
+      # 1. Failed task with > 50 persisted events (spanning multiple DB pages).
+      paged_task =
+        create_background_task!(actor, %{
+          kind: "ssh_command",
+          adapter: "test",
+          status: :running,
+          source_chat_id: chat.id,
+          function_name: "run_command",
+          arguments: %{},
+          execution_context: %{}
+        })
+
+      for i <- 1..115 do
+        assert {:ok, _} = BackgroundTasks.append_event(paged_task, :stderr, "ev-#{i}\n")
       end
+
+      assert {:ok, _} =
+               BackgroundTasks.mark_failed(
+                 paged_task,
+                 "nonzero_exit",
+                 %{"message" => "Command exited 1"},
+                 "known"
+               )
+
+      paged_ref = TaskRef.format_task(paged_task.id)
+
+      all_pages =
+        Enum.reduce_while(1..10, "", fn _, acc ->
+          res =
+            Executor.execute_llm_tool(
+              bg_tools(),
+              "background_tasks__wait",
+              %{"ids" => [paged_ref], "timeout_seconds" => 0},
+              context
+            )
+
+          combined = acc <> "\n" <> res.text
+
+          if get_in(res.raw, ["items", Access.at(0), "truncated"]) do
+            {:cont, combined}
+          else
+            {:halt, combined}
+          end
+        end)
+
+      assert all_pages =~ "ev-1\n"
+      assert all_pages =~ "ev-60\n"
+      assert all_pages =~ "ev-115\n"
+
+      # 2. Three completed tasks waited together under a tight max_output_tokens limit:
+      # Executor must never cut text after ReadCursor has already advanced.
+      expected_bodies =
+        for idx <- 1..3, into: %{} do
+          t =
+            create_background_task!(actor, %{
+              kind: "ssh_command",
+              adapter: "test",
+              status: :running,
+              source_chat_id: chat.id,
+              tool_instance_id: tool.id,
+              function_name: "run_command",
+              arguments: %{},
+              execution_context: %{}
+            })
+
+          body = "TASK#{idx}_BEGIN_" <> String.duplicate("x", 300) <> "_TASK#{idx}_END"
+          assert {:ok, _} = BackgroundTasks.mark_completed(t, %ExecutionResult{text: body})
+          {TaskRef.format_task(t.id), body}
+        end
+
+      multi_tasks = Map.keys(expected_bodies)
+
+      # Only poll IDs that still have unread data so completed tasks don't switch into final_output re-read.
+      collected_by_id =
+        Enum.reduce_while(1..20, {multi_tasks, Map.new(multi_tasks, &{&1, ""})}, fn _, {remaining, acc} ->
+          if remaining == [] do
+            {:halt, acc}
+          else
+            res =
+              Executor.execute_llm_tool(
+                bg_tools(),
+                "background_tasks__wait",
+                %{"ids" => remaining, "timeout_seconds" => 0},
+                context
+              )
+
+            refute res.text =~ "Truncated because length limit"
+
+            blocks = String.split(res.text, "\n\n")
+
+            {next_remaining, next_acc} =
+              res.raw["items"]
+              |> Enum.zip(blocks)
+              |> Enum.reduce({[], acc}, fn {item, block}, {rem_acc, map_acc} ->
+                id = item["id"]
+
+                chunk =
+                  block
+                  |> String.split("\n")
+                  |> Enum.drop(1)
+                  |> Enum.reject(&String.starts_with?(&1, "[output truncated"))
+                  |> Enum.join("\n")
+
+                updated_map = Map.update!(map_acc, id, &(&1 <> chunk))
+                updated_rem = if item["truncated"], do: rem_acc ++ [id], else: rem_acc
+                {updated_rem, updated_map}
+              end)
+
+            {:cont, {next_remaining, next_acc}}
+          end
+        end)
+
+      assert collected_by_id == expected_bodies
+    end
+
+    test "short task output fits within tight max_output_tokens budgets without reserving unused truncation hints" do
+      %{user: actor} = user_fixture()
+      chat = create_empty_chat!(actor)
+
+      tool =
+        create_tool_instance!(actor,
+          type: "ssh",
+          config: %{"host" => "127.0.0.1", "username" => "test"},
+          max_output_tokens: 40
+        )
+
+      context = %ExecutionContext{owner_id: actor.id, chat_id: chat.id}
+
+      short_task =
+        create_background_task!(actor, %{
+          kind: "ssh_command",
+          adapter: "test",
+          status: :running,
+          source_chat_id: chat.id,
+          tool_instance_id: tool.id,
+          function_name: "run_command",
+          arguments: %{},
+          execution_context: %{}
+        })
+
+      assert {:ok, _} = BackgroundTasks.mark_completed(short_task, %ExecutionResult{text: "OK"})
+      short_ref = TaskRef.format_task(short_task.id)
+
+      first =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [short_ref], "timeout_seconds" => 0},
+          context
+        )
+
+      assert first.text =~ "\nOK"
+      assert get_in(first.raw, ["items", Access.at(0), "truncated"]) == false
+      assert get_in(first.raw, ["items", Access.at(0), "read_mode"]) == "unread"
+      refute first.text =~ "output truncated"
+      refute first.text =~ "Truncated because length limit"
+
+      # Re-reading the completed output under the same 40-token budget also fits cleanly.
+      reread =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [short_ref], "timeout_seconds" => 0},
+          context
+        )
+
+      assert reread.text =~ "final output"
+      assert reread.text =~ "\nOK"
+      assert get_in(reread.raw, ["items", Access.at(0), "truncated"]) == false
+      refute reread.text =~ "Truncated because length limit"
+
+      # 175-byte output under the same 40-token (140-byte) budget must paginate forward on every
+      # call (using compact truncation hint instead of stalling with 0 bytes of payload room).
+      long_task =
+        create_background_task!(actor, %{
+          kind: "ssh_command",
+          adapter: "test",
+          status: :running,
+          source_chat_id: chat.id,
+          tool_instance_id: tool.id,
+          function_name: "run_command",
+          arguments: %{},
+          execution_context: %{}
+        })
+
+      long_payload =
+        "BEGIN_" <>
+          Enum.map_join(1..23, "_", fn i -> "P#{String.pad_leading(Integer.to_string(i), 2, "0")}xxx" end) <>
+          "_END_175!"
+
+      assert byte_size(long_payload) == 175
+      assert {:ok, _} = BackgroundTasks.mark_completed(long_task, %ExecutionResult{text: long_payload})
+      long_ref = TaskRef.format_task(long_task.id)
+
+      {reassembled, calls} =
+        Enum.reduce_while(1..10, {"", 0}, fn step, {acc, _} ->
+          res =
+            Executor.execute_llm_tool(
+              bg_tools(),
+              "background_tasks__wait",
+              %{"ids" => [long_ref], "timeout_seconds" => 0},
+              context
+            )
+
+          refute res.text =~ "Truncated because length limit"
+
+          chunk =
+            res.text
+            |> String.split("\n")
+            |> Enum.drop(1)
+            |> Enum.reject(&(&1 == "[truncated]" or String.starts_with?(&1, "[output truncated")))
+            |> Enum.join("\n")
+
+          assert byte_size(chunk) > 0, "Expected forward progress on call #{step}, got: #{inspect(res.text)}"
+
+          next_acc = acc <> chunk
+
+          if get_in(res.raw, ["items", Access.at(0), "truncated"]) do
+            {:cont, {next_acc, step}}
+          else
+            {:halt, {next_acc, step}}
+          end
+        end)
+
+      assert reassembled == long_payload
+      assert calls >= 2
+      assert calls <= 5
+    end
+
+    test "background_tasks__cancel emits only unread task output after prior wait reads" do
+      %{user: actor} = user_fixture()
+      chat = create_empty_chat!(actor)
+      context = %ExecutionContext{owner_id: actor.id, chat_id: chat.id}
+
+      task =
+        create_background_task!(actor, %{
+          kind: "ssh_command",
+          adapter: "test",
+          status: :running,
+          source_chat_id: chat.id,
+          function_name: "run_command",
+          arguments: %{},
+          execution_context: %{}
+        })
+
+      ref_id = TaskRef.format_task(task.id)
+
+      assert {:ok, _} = BackgroundTasks.append_event(task, :stdout, "line 1\n")
+
+      first =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [ref_id], "timeout_seconds" => 0},
+          context
+        )
+
+      assert first.text =~ "line 1\n"
+
+      assert {:ok, _} = BackgroundTasks.append_event(task, :stdout, "line 2\n")
+
+      canceled =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__cancel",
+          %{"id" => ref_id},
+          context
+        )
+
+      assert canceled.raw["status"] == "canceled"
+      assert canceled.text =~ "line 2\n"
+      assert canceled.text =~ "Task was canceled."
+      refute canceled.text =~ "line 1"
+    end
+
+    test "background_tasks__cancel does not repeat already-read completed output while explicit wait still allows reread" do
+      %{user: actor} = user_fixture()
+      chat = create_empty_chat!(actor)
+      context = %ExecutionContext{owner_id: actor.id, chat_id: chat.id}
+
+      # 1. Completed background task already fully read via wait:
+      task =
+        create_background_task!(actor, %{
+          kind: "ssh_command",
+          adapter: "test",
+          status: :running,
+          source_chat_id: chat.id,
+          function_name: "run_command",
+          arguments: %{},
+          execution_context: %{}
+        })
+
+      assert {:ok, _} =
+               BackgroundTasks.mark_completed(task, %ExecutionResult{
+                 text: "Final completed task payload"
+               })
+
+      task_ref = TaskRef.format_task(task.id)
+
+      first_wait =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [task_ref], "timeout_seconds" => 0},
+          context
+        )
+
+      assert first_wait.text =~ "Final completed task payload"
+
+      canceled_task =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__cancel",
+          %{"id" => task_ref},
+          context
+        )
+
+      assert canceled_task.raw["status"] == "completed"
+      assert canceled_task.raw["read_mode"] == "empty"
+      assert canceled_task.text =~ "(no new output)"
+      refute canceled_task.text =~ "Final completed task payload"
+      refute canceled_task.text =~ "final output"
+
+      # Explicit subsequent wait still returns the final output for reread.
+      reread_wait =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [task_ref], "timeout_seconds" => 0},
+          context
+        )
+
+      assert get_in(reread_wait.raw, ["items", Access.at(0), "read_mode"]) == "final_answer"
+      assert reread_wait.text =~ "final output"
+      assert reread_wait.text =~ "Final completed task payload"
+
+      # 2. Completed subchat already fully read via wait:
+      subchat =
+        create_empty_chat!(actor,
+          subagent: true,
+          parent_chat_id: chat.id,
+          parent_relation_kind: :spawn
+        )
+
+      {:ok, _answer} =
+        Threads.add_message_to_end(subchat, :assistant, "Final completed subchat answer",
+          actor: actor
+        )
+
+      subchat_ref = TaskRef.format_subchat(subchat.id)
+
+      first_subchat_wait =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [subchat_ref], "timeout_seconds" => 0},
+          context
+        )
+
+      assert first_subchat_wait.text =~ "Final completed subchat answer"
+
+      canceled_subchat =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__cancel",
+          %{"id" => subchat_ref},
+          context
+        )
+
+      assert canceled_subchat.raw["status"] == "completed"
+      assert canceled_subchat.raw["read_mode"] == "empty"
+      assert canceled_subchat.text =~ "(no new messages)"
+      refute canceled_subchat.text =~ "Final completed subchat answer"
+      refute canceled_subchat.text =~ "final answer"
+
+      reread_subchat_wait =
+        Executor.execute_llm_tool(
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => [subchat_ref], "timeout_seconds" => 0},
+          context
+        )
+
+      assert get_in(reread_subchat_wait.raw, ["items", Access.at(0), "read_mode"]) == "final_answer"
+      assert reread_subchat_wait.text =~ "final answer"
+      assert reread_subchat_wait.text =~ "Final completed subchat answer"
     end
   end
 
@@ -755,43 +1098,40 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
     end
   end
 
-  describe "wait_backround_tasks" do
-    test "background wait returns all terminal statuses in requested order without output" do
+  describe "background_tasks__wait" do
+    test "background wait returns terminal results directly in requested unique order" do
       %{user: actor} = user_fixture()
-      tool = create_tool_instance!(actor, type: "native-agent-management")
-      create_tool_function!(actor, tool, name: "wait_backround_tasks", parameters_schema: %{})
-      tasks = Enum.map([:failed, :completed, :canceled], &create_test_task!(actor, &1))
-      ids = Enum.map(tasks, & &1.id)
+      chat = create_empty_chat!(actor)
+      failed = create_test_task!(actor, :failed, chat.id)
+      completed = create_test_task!(actor, :running, chat.id)
+      assert {:ok, _} = BackgroundTasks.mark_completed(completed, %ExecutionResult{text: "All green"})
+      canceled = create_test_task!(actor, :canceled, chat.id)
+      tasks = [failed, completed, canceled]
+      ids = Enum.map(tasks, &TaskRef.format_task(&1.id))
 
       result =
         Executor.execute_llm_tool(
-          %{"agent_management" => tool},
-          "agent_management__wait_backround_tasks",
-          %{"background_task_ids" => ids ++ [hd(ids)]},
-          %ExecutionContext{owner_id: actor.id}
+          bg_tools(),
+          "background_tasks__wait",
+          %{"ids" => ids ++ [hd(ids)]},
+          %ExecutionContext{owner_id: actor.id, chat_id: chat.id}
         )
 
-      expected = %{
-        "background_tasks" =>
-          Enum.map(
-            tasks,
-            &%{"background_task_id" => &1.id, "status" => Atom.to_string(&1.status)}
-          ),
-        "timed_out" => false
-      }
-
-      assert Jason.decode!(result.text) == expected
-      assert result.raw == expected
+      assert result.raw["timed_out"] == false
+      assert Enum.map(result.raw["items"], & &1["id"]) == ids
+      assert Enum.map(result.raw["items"], & &1["status"]) == ["failed", "completed", "canceled"]
+      assert result.text =~ "All green"
     end
 
     test "background wait without timeout waits for every task, including failures and cancellations" do
       %{user: actor} = user_fixture()
-      tool = create_tool_instance!(actor, type: "native-agent-management")
-      first = create_test_task!(actor, :running)
-      second = create_test_task!(actor, :queued)
-      third = create_test_task!(actor, :running)
+      chat = create_empty_chat!(actor)
+      first = create_test_task!(actor, :running, chat.id)
+      second = create_test_task!(actor, :queued, chat.id)
+      third = create_test_task!(actor, :running, chat.id)
+      ids = Enum.map([first, second, third], &TaskRef.format_task(&1.id))
 
-      waiter = start_background_wait(tool, [first.id, second.id, third.id], actor)
+      waiter = start_background_wait(ids, actor, chat.id)
       acknowledge_wait_phase(waiter, :protected)
 
       assert_receive {:"$gen_call", from, {:tool_execution_phase, pid, :interruptible}}, 1_000
@@ -807,27 +1147,28 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
       GenServer.reply(from, :ok)
       acknowledge_wait_phase(waiter, :protected)
 
-      assert {:completed, {:ok, result}} = Task.await(waiter, 1_000)
+      assert {:completed, {:ok, result, _max_tokens}} = Task.await(waiter, 1_000)
       assert result.raw["timed_out"] == false
+      assert result.text =~ "Done"
 
-      assert Enum.map(result.raw["background_tasks"], & &1["status"]) ==
+      assert Enum.map(result.raw["items"], & &1["status"]) ==
                ["completed", "failed", "canceled"]
     end
 
     for terminal_status <- [:completed, :failed, :canceled] do
       @tag terminal_status: terminal_status
-      test "any mode returns when a task becomes #{terminal_status} while other tasks remain active",
+      test "any mode returns immediately with results when a task becomes #{terminal_status} while others remain active",
            %{
              terminal_status: terminal_status
            } do
         %{user: actor} = user_fixture()
-        tool = create_tool_instance!(actor, type: "native-agent-management")
-        first = create_test_task!(actor, :running)
-        second = create_test_task!(actor, :running)
-        third = create_test_task!(actor, :queued)
-        ids = [first.id, second.id, third.id]
+        chat = create_empty_chat!(actor)
+        first = create_test_task!(actor, :running, chat.id)
+        second = create_test_task!(actor, :running, chat.id)
+        third = create_test_task!(actor, :queued, chat.id)
+        ids = Enum.map([first, second, third], &TaskRef.format_task(&1.id))
 
-        waiter = start_background_wait(tool, ids, actor, %{"wait_mode" => "any"})
+        waiter = start_background_wait(ids, actor, chat.id, %{"wait_mode" => "any"})
         acknowledge_wait_phase(waiter, :protected)
 
         assert_receive {:"$gen_call", from, {:tool_execution_phase, pid, :interruptible}}, 1_000
@@ -845,11 +1186,11 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
         GenServer.reply(from, :ok)
         acknowledge_wait_phase(waiter, :protected)
 
-        assert {:completed, {:ok, result}} = Task.await(waiter, 1_000)
+        assert {:completed, {:ok, result, _max_tokens}} = Task.await(waiter, 1_000)
         assert result.raw["timed_out"] == false
-        assert Enum.map(result.raw["background_tasks"], & &1["background_task_id"]) == ids
+        assert Enum.map(result.raw["items"], & &1["id"]) == ids
 
-        assert Enum.map(result.raw["background_tasks"], & &1["status"]) ==
+        assert Enum.map(result.raw["items"], & &1["status"]) ==
                  ["running", Atom.to_string(terminal_status), "queued"]
 
         for task <- [first, third] do
@@ -860,56 +1201,54 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
       end
     end
 
-    test "any mode recognizes already finished tasks before timeout and returns unique ordered statuses" do
+    test "any mode recognizes already finished tasks before timeout and returns unique ordered items" do
       %{user: actor} = user_fixture()
-      tool = create_tool_instance!(actor, type: "native-agent-management")
-      active = create_test_task!(actor, :running)
+      chat = create_empty_chat!(actor)
+      active = create_test_task!(actor, :running, chat.id)
 
       for status <- [:completed, :failed, :canceled] do
-        finished = create_test_task!(actor, status)
+        finished = create_test_task!(actor, status, chat.id)
+        active_ref = TaskRef.format_task(active.id)
+        finished_ref = TaskRef.format_task(finished.id)
 
-        assert {:ok, result} =
-                 NativeAgentManagement.execute(
-                   tool,
-                   "wait_backround_tasks",
+        assert {:ok, result, _max_tokens} =
+                 BackgroundTasksTool.execute(
+                   "wait",
                    %{
-                     "background_task_ids" => [active.id, finished.id, active.id],
+                     "ids" => [active_ref, finished_ref, active_ref],
                      "wait_mode" => "any",
                      "timeout_seconds" => 0
                    },
-                   %ExecutionContext{owner_id: actor.id}
+                   %ExecutionContext{owner_id: actor.id, chat_id: chat.id}
                  )
 
-        assert result.raw == %{
-                 "background_tasks" => [
-                   %{"background_task_id" => active.id, "status" => "running"},
-                   %{"background_task_id" => finished.id, "status" => Atom.to_string(status)}
-                 ],
-                 "timed_out" => false
-               }
+        assert result.raw["timed_out"] == false
+        assert Enum.map(result.raw["items"], &{&1["id"], &1["status"]}) == [
+                 {active_ref, "running"},
+                 {finished_ref, Atom.to_string(status)}
+               ]
       end
     end
 
     test "background wait returns current statuses at a fractional timeout without canceling tasks" do
       %{user: actor} = user_fixture()
-      tool = create_tool_instance!(actor, type: "native-agent-management")
-      active_tasks = Enum.map([:queued, :running], &create_test_task!(actor, &1))
-      completed = create_test_task!(actor, :completed)
+      chat = create_empty_chat!(actor)
+      active_tasks = Enum.map([:queued, :running], &create_test_task!(actor, &1, chat.id))
+      completed = create_test_task!(actor, :completed, chat.id)
 
       for wait_mode <- [nil, "all", "any"] do
         tasks = if wait_mode == "any", do: active_tasks, else: active_tasks ++ [completed]
         started_at = System.monotonic_time(:millisecond)
 
-        assert {:ok, result} =
-                 NativeAgentManagement.execute(
-                   tool,
-                   "wait_backround_tasks",
+        assert {:ok, result, _max_tokens} =
+                 BackgroundTasksTool.execute(
+                   "wait",
                    %{
-                     "background_task_ids" => Enum.map(tasks, & &1.id),
+                     "ids" => Enum.map(tasks, &TaskRef.format_task(&1.id)),
                      "wait_mode" => wait_mode,
                      "timeout_seconds" => 0.03
                    },
-                   %ExecutionContext{owner_id: actor.id}
+                   %ExecutionContext{owner_id: actor.id, chat_id: chat.id}
                  )
 
         elapsed_ms = System.monotonic_time(:millisecond) - started_at
@@ -917,7 +1256,7 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
         assert elapsed_ms < 1_000
         assert result.raw["timed_out"] == true
 
-        assert Enum.map(result.raw["background_tasks"], & &1["status"]) ==
+        assert Enum.map(result.raw["items"], & &1["status"]) ==
                  Enum.map(tasks, &Atom.to_string(&1.status))
       end
 
@@ -930,110 +1269,103 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
 
     test "background wait returns immediately for zero or already elapsed timeouts" do
       %{user: actor} = user_fixture()
-      tool = create_tool_instance!(actor, type: "native-agent-management")
-      task = create_test_task!(actor, :running)
+      chat = create_empty_chat!(actor)
+      task = create_test_task!(actor, :running, chat.id)
+      ref_id = TaskRef.format_task(task.id)
 
       for {timeout, created_at} <- [
             {0, nil},
             {10, DateTime.add(DateTime.utc_now(), -20, :second)}
           ] do
-        assert {:ok, result} =
-                 NativeAgentManagement.execute(
-                   tool,
-                   "wait_backround_tasks",
-                   %{"background_task_ids" => [task.id], "timeout_seconds" => timeout},
-                   %ExecutionContext{owner_id: actor.id, tool_call_created_at: created_at}
+        assert {:ok, result, _max_tokens} =
+                 BackgroundTasksTool.execute(
+                   "wait",
+                   %{"ids" => [ref_id], "timeout_seconds" => timeout},
+                   %ExecutionContext{
+                     owner_id: actor.id,
+                     chat_id: chat.id,
+                     tool_call_created_at: created_at
+                   }
                  )
 
-        assert result.raw == %{
-                 "background_tasks" => [%{"background_task_id" => task.id, "status" => "running"}],
-                 "timed_out" => true
-               }
+        assert result.raw["timed_out"] == true
+        assert Enum.map(result.raw["items"], &{&1["id"], &1["status"]}) == [{ref_id, "running"}]
       end
     end
 
-    test "background wait rejects missing and foreign tasks before waiting" do
+    test "background wait rejects missing, foreign, and cross-chat tasks and subchats before waiting" do
       %{user: actor} = user_fixture()
       %{user: other} = user_fixture()
-      tool = create_tool_instance!(actor, type: "native-agent-management")
-      own = create_test_task!(actor, :completed)
+      chat = create_empty_chat!(actor)
+      other_chat = create_empty_chat!(actor)
+      own = create_test_task!(actor, :completed, chat.id)
+      cross_chat = create_test_task!(actor, :completed, other_chat.id)
       foreign = create_test_task!(other, :completed)
 
-      for task_id <- [Ash.UUID.generate(), foreign.id], wait_mode <- ["all", "any"] do
-        assert {:error, "not_found"} =
-                 NativeAgentManagement.execute(
-                   tool,
-                   "wait_backround_tasks",
-                   %{"background_task_ids" => [own.id, task_id], "wait_mode" => wait_mode},
-                   %ExecutionContext{owner_id: actor.id}
+      for bad_id <- [
+            TaskRef.format_task(Ash.UUID.generate()),
+            TaskRef.format_task(foreign.id),
+            TaskRef.format_task(cross_chat.id),
+            "chat:#{other_chat.id}"
+          ],
+          wait_mode <- ["all", "any"] do
+        assert {:error, message} =
+                 BackgroundTasksTool.execute(
+                   "wait",
+                   %{"ids" => [TaskRef.format_task(own.id), bad_id], "wait_mode" => wait_mode},
+                   %ExecutionContext{owner_id: actor.id, chat_id: chat.id}
                  )
+
+        assert message =~ "not found"
       end
     end
 
     test "background wait can be canceled at its interruption boundary" do
       %{user: actor} = user_fixture()
-      task = create_test_task!(actor, :running)
+      chat = create_empty_chat!(actor)
+      task = create_test_task!(actor, :running, chat.id)
 
-      waiter =
-        start_background_wait(
-          create_tool_instance!(actor, type: "native-agent-management"),
-          [task.id],
-          actor
-        )
+      waiter = start_background_wait([TaskRef.format_task(task.id)], actor, chat.id)
 
       acknowledge_wait_phase(waiter, :protected)
       acknowledge_wait_phase(waiter, :interruptible, :canceled)
       assert Task.await(waiter, 1_000) == :canceled
     end
 
-    test "background wait validates task ids, wait mode, timeout and owner context" do
-      tool = %ToolInstance{type: "native-agent-management"}
-      context = %ExecutionContext{owner_id: 1}
+    test "background wait validates typed ids, wait mode, timeout and execution context" do
+      context = %ExecutionContext{owner_id: 1, chat_id: 10}
 
-      for value <- [nil, [], "invalid", [123], [nil], [%{}], ["invalid"], ["warehouse worker"]] do
+      for value <- [nil, [], "invalid", [123], [nil], [%{}], ["invalid"], ["chat:0"], ["chat:-1"], ["task:nope"]] do
         assert {:error, message} =
-                 NativeAgentManagement.execute(
-                   tool,
-                   "wait_backround_tasks",
-                   %{"background_task_ids" => value},
-                   context
-                 )
+                 BackgroundTasksTool.execute("wait", %{"ids" => value}, context)
 
-        assert message =~ "background_task_ids"
+        assert message =~ "ids"
       end
 
       for value <- [-1, "1", true, [], %{}] do
         assert {:error, "timeout_seconds must be a non-negative number"} =
-                 NativeAgentManagement.execute(
-                   tool,
-                   "wait_backround_tasks",
-                   %{"background_task_ids" => [Ash.UUID.generate()], "timeout_seconds" => value},
+                 BackgroundTasksTool.execute(
+                   "wait",
+                   %{"ids" => ["chat:1"], "timeout_seconds" => value},
                    context
                  )
       end
 
-      args = %{"background_task_ids" => [Ash.UUID.generate()]}
+      args = %{"ids" => ["chat:1"]}
 
       for value <- ["invalid", "ALL", "", true, false, 1, [], %{}] do
-        assert {:error, "wait_mode must be all or any"} =
-                 NativeAgentManagement.execute(
-                   tool,
-                   "wait_backround_tasks",
-                   Map.put(args, "wait_mode", value),
-                   context
-                 )
+        assert {:error, "wait_mode must be \"all\" or \"any\""} =
+                 BackgroundTasksTool.execute("wait", Map.put(args, "wait_mode", value), context)
       end
 
       assert {:error, "owner_id is required"} =
-               NativeAgentManagement.execute(
-                 tool,
-                 "wait_backround_tasks",
-                 args,
-                 %ExecutionContext{}
-               )
+               BackgroundTasksTool.execute("wait", args, %ExecutionContext{chat_id: 10})
+
+      assert {:error, "chat_id is required"} =
+               BackgroundTasksTool.execute("wait", args, %ExecutionContext{owner_id: 1})
 
       assert {:error, "Waiting for background tasks requires generation execution context."} =
-               NativeAgentManagement.execute(tool, "wait_backround_tasks", args, nil)
+               BackgroundTasksTool.execute("wait", args, nil)
     end
   end
 
@@ -1094,28 +1426,34 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
     end
   end
 
-  defp create_test_task!(actor, status) do
-    create_background_task!(actor,
+  defp create_test_task!(actor, status, source_chat_id \\ nil) do
+    attrs = [
       kind: "test",
       adapter: "test",
       status: status,
       function_name: "test",
       arguments: %{},
       execution_context: %{}
-    )
+    ]
+
+    attrs =
+      if is_integer(source_chat_id),
+        do: Keyword.put(attrs, :source_chat_id, source_chat_id),
+        else: attrs
+
+    create_background_task!(actor, attrs)
   end
 
-  defp start_background_wait(tool, ids, actor, args \\ %{}) do
+  defp start_background_wait(ids, actor, chat_id, args \\ %{}) do
     owner = self()
     supervisor = start_supervised!(Task.Supervisor)
 
     Task.Supervisor.async_nolink(supervisor, fn ->
       IntellectualClub.Generation.ToolExecution.run(owner, fn ->
-        NativeAgentManagement.execute(
-          tool,
-          "wait_backround_tasks",
-          Map.put(args, "background_task_ids", ids),
-          %ExecutionContext{owner_id: actor.id}
+        BackgroundTasksTool.execute(
+          "wait",
+          Map.put(args, "ids", ids),
+          %ExecutionContext{owner_id: actor.id, chat_id: chat_id}
         )
       end)
     end)
@@ -1160,8 +1498,7 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
     |> Ash.create!(actor: actor)
   end
 
-  defp decode_background_snapshot!(text) do
-    [json] = String.split(text, "Background task snapshot:\n", parts: 2, trim: true) |> tl()
-    Jason.decode!(json)
+  defp bg_tools do
+    %{BackgroundTasksTool.alias_name() => BackgroundTasksTool.builtin_marker()}
   end
 end

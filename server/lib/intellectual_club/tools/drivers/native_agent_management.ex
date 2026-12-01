@@ -12,7 +12,6 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagement do
   def interruptible?, do: false
 
   alias IntellectualClub.Accounts.User
-  alias IntellectualClub.BackgroundTasks
   alias IntellectualClub.Chat.Fork, as: AgentFork
   alias IntellectualClub.Chat.Spawn, as: AgentSpawn
   alias IntellectualClub.Chat.Subagent
@@ -87,8 +86,9 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagement do
           "Call this tool by itself to compact context and continue work in the same chat and " <>
             "generation, especially when context is approaching its limit. The summary must " <>
             "be sufficient to continue without the old context. Near the beginning, list " <>
-            "every active background_task_id together with its purpose, latest cursor, " <>
-            "and current status; active background tasks remain attached to this generation.",
+            "every active background id (\"chat:<id>\", \"task:<uuid>\") and any subchat id " <>
+            "you may need for follow-ups together with its purpose and current status; active " <>
+            "background subchats and tasks remain attached to this generation.",
         "schema" => %{
           "type" => "object",
           "properties" => %{
@@ -128,9 +128,10 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagement do
             "and full conversation are copied into a new branch, where the copied model becomes " <>
             "the subagent. In that branch it must discard every pending intention from the " <>
             "parent turn, including plans and tool calls before or after this fork; perform " <>
-            "only the prompt argument; write one final answer; and stop. It must not continue the " <>
-            "parent agent's task. The parent alone continues the original work. This call " <>
-            "returns a background task id; check it to retrieve the subagent's final answer.",
+            "only the prompt argument; write one final answer; and stop. It must not continue " <>
+            "the parent agent's task. The parent alone continues the original work. This call " <>
+            "returns a \"chat:<id>\" handle; use background_tasks__wait to wait for or check " <>
+            "progress and retrieve the subagent's answer.",
         "schema" => fork_schema(),
         "is_background_function" => true,
         "enabled" => false,
@@ -149,116 +150,39 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagement do
         "name" => "spawn_background",
         "description" =>
           "Start a linked subagent chat with an empty conversation without waiting for it to " <>
-            "finish. Save the returned background task id and check it explicitly.",
+            "finish. Save the returned \"chat:<id>\" handle and use background_tasks__wait to " <>
+            "check progress and retrieve the answer.",
         "schema" => spawn_schema(),
         "is_background_function" => true,
         "enabled" => false,
         "enabled_by_default" => false
-      },
-      %{
-        "name" => "check_background_task_status",
-        "description" =>
-          "Check a background task and return only new progress since the optional cursor.",
-        "schema" => %{
-          "type" => "object",
-          "properties" => %{
-            "background_task_id" => %{
-              "type" => "string",
-              "format" => "uuid",
-              "description" => "Background task id returned by a background tool."
-            },
-            "cursor" => %{
-              "type" => "string",
-              "description" => "Opaque cursor returned by the previous status check."
-            }
-          },
-          "required" => ["background_task_id"],
-          "additionalProperties" => false
-        },
-        "provides_background_task_status" => true,
-        "enabled" => false,
-        "enabled_by_default" => false
-      },
-      %{
-        "name" => "wait_backround_tasks",
-        "safe_to_interrupt" => true,
-        "description" =>
-          "Wait until all listed background tasks finish (default), or any one finishes with " <>
-            "wait_mode=any, or the optional timeout expires, then return all their current " <>
-            "statuses. Completed, failed, and canceled tasks are " <>
-            "finished. Use check_background_task_status to retrieve results and progress.",
-        "schema" => %{
-          "type" => "object",
-          "properties" => %{
-            "background_task_ids" => %{
-              "type" => "array",
-              "items" => %{"type" => "string", "format" => "uuid"},
-              "minItems" => 1,
-              "description" => "Background task ids returned by background tools."
-            },
-            "wait_mode" => %{
-              "type" => "string",
-              "enum" => ["all", "any"],
-              "default" => "all",
-              "description" =>
-                "Wait for all tasks (default) or any one task to finish. An already " <>
-                  "finished task satisfies any immediately. All task statuses are returned."
-            },
-            "timeout_seconds" => %{
-              "type" => "number",
-              "minimum" => 0,
-              "description" =>
-                "Maximum wait in seconds, including fractional seconds. Omit to wait " <>
-                  "without a time limit; 0 returns current statuses immediately."
-            }
-          },
-          "required" => ["background_task_ids"],
-          "additionalProperties" => false
-        },
-        "enabled" => false,
-        "enabled_by_default" => false
-      },
-      %{
-        "name" => "cancel_background_task",
-        "description" => "Cancel a background task owned by the current user.",
-        "schema" => %{
-          "type" => "object",
-          "properties" => %{
-            "background_task_id" => %{
-              "type" => "string",
-              "format" => "uuid",
-              "description" => "Background task id returned by a background tool."
-            }
-          },
-          "required" => ["background_task_id"],
-          "additionalProperties" => false
-        },
-        "enabled" => false,
-        "enabled_by_default" => false
-      },
-      %{
-        "name" => "sleep",
-        "safe_to_interrupt" => true,
-        "description" =>
-          "Pause agent execution for the requested number of seconds before continuing. " <>
-            "Use this when waiting for time to pass.",
-        "schema" => %{
-          "type" => "object",
-          "properties" => %{
-            "seconds" => %{
-              "type" => "number",
-              "description" =>
-                "Non-negative pause duration in seconds. Fractional seconds are allowed.",
-              "minimum" => 0
-            }
-          },
-          "required" => ["seconds"],
-          "additionalProperties" => false
-        },
-        "enabled" => true,
-        "enabled_by_default" => true
       }
-    ]
+    ] ++
+      SubagentArguments.management_fixed_functions() ++
+      [
+        %{
+          "name" => "sleep",
+          "safe_to_interrupt" => true,
+          "description" =>
+            "Pause agent execution for the requested number of seconds before continuing. " <>
+              "Use this when waiting for time to pass.",
+          "schema" => %{
+            "type" => "object",
+            "properties" => %{
+              "seconds" => %{
+                "type" => "number",
+                "description" =>
+                  "Non-negative pause duration in seconds. Fractional seconds are allowed.",
+                "minimum" => 0
+              }
+            },
+            "required" => ["seconds"],
+            "additionalProperties" => false
+          },
+          "enabled" => true,
+          "enabled_by_default" => true
+        }
+      ]
   end
 
   @impl true
@@ -329,7 +253,9 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagement do
       when is_map(args) do
     with {:ok, brief, prompt} <- SubagentArguments.parse(args, "fork"),
          :ok <- Subagent.preflight_creation_allowed(tool_instance, context),
-         {:ok, result} <- BackgroundTasks.start_fork(tool_instance, brief, prompt, context) do
+         {:ok, owner_id} <- required_integer(context.owner_id, "owner_id"),
+         actor = %User{id: owner_id},
+         {:ok, result} <- AgentFork.start_background(tool_instance, brief, prompt, context, actor) do
       {:ok, result}
     else
       {:error, reason} -> {:error, error_message(reason)}
@@ -365,7 +291,9 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagement do
       when is_map(args) do
     with {:ok, brief, prompt} <- SubagentArguments.parse(args, "spawn"),
          :ok <- Subagent.preflight_creation_allowed(tool_instance, context),
-         {:ok, result} <- BackgroundTasks.start_spawn(tool_instance, brief, prompt, context) do
+         {:ok, owner_id} <- required_integer(context.owner_id, "owner_id"),
+         actor = %User{id: owner_id},
+         {:ok, result} <- AgentSpawn.start_background(tool_instance, brief, prompt, context, actor) do
       {:ok, result}
     else
       {:error, reason} -> {:error, error_message(reason)}
@@ -377,77 +305,68 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagement do
   end
 
   def execute(
-        %ToolInstance{} = _tool_instance,
-        "check_background_task_status",
+        %ToolInstance{} = tool_instance,
+        "followup_subchat",
         args,
         %ExecutionContext{} = context
       )
       when is_map(args) do
-    with {:ok, task_id} <- required_background_task_id(args),
-         {:ok, cursor} <- optional_background_cursor(args),
+    with {:ok, subchat_id, prompt} <- SubagentArguments.parse_followup(args, "followup_subchat"),
          {:ok, owner_id} <- required_integer(context.owner_id, "owner_id"),
-         {:ok, snapshot} <- BackgroundTasks.snapshot(task_id, cursor, owner_id) do
-      {:ok, background_snapshot_result(snapshot, "check", cursor)}
+         actor = %User{id: owner_id},
+         {:ok, result} <- Subagent.followup(tool_instance, subchat_id, prompt, context, actor) do
+      {:ok, result}
     else
       {:error, reason} -> {:error, error_message(reason)}
     end
   end
 
-  def execute(
-        %ToolInstance{} = _tool_instance,
-        "check_background_task_status",
-        _args,
-        _context
-      ) do
-    {:error, "Background task status requires generation execution context."}
+  def execute(%ToolInstance{} = _tool_instance, "followup_subchat", _args, _context) do
+    {:error, "Subchat follow-up requires generation execution context."}
   end
 
   def execute(
-        %ToolInstance{} = _tool_instance,
-        "wait_backround_tasks",
+        %ToolInstance{} = tool_instance,
+        "followup_subchat_background",
         args,
         %ExecutionContext{} = context
       )
       when is_map(args) do
-    with {:ok, task_ids} <- required_background_task_ids(args),
-         {:ok, wait_mode} <- background_wait_mode(args),
-         {:ok, timeout_ms} <- background_wait_timeout(args, context),
+    with {:ok, subchat_id, prompt} <-
+           SubagentArguments.parse_followup(args, "followup_subchat_background"),
          {:ok, owner_id} <- required_integer(context.owner_id, "owner_id"),
-         {:ok, statuses} <- BackgroundTasks.wait(task_ids, owner_id, timeout_ms, wait_mode) do
-      {:ok,
-       %ExecutionResult{
-         text: Jason.encode!(statuses, pretty: true),
-         raw: statuses,
-         media: [],
-         artifacts: []
-       }}
+         actor = %User{id: owner_id},
+         {:ok, result} <-
+           Subagent.followup_background(tool_instance, subchat_id, prompt, context, actor) do
+      {:ok, result}
     else
       {:error, reason} -> {:error, error_message(reason)}
     end
   end
 
-  def execute(%ToolInstance{} = _tool_instance, "wait_backround_tasks", _args, _context) do
-    {:error, "Waiting for background tasks requires generation execution context."}
+  def execute(%ToolInstance{} = _tool_instance, "followup_subchat_background", _args, _context) do
+    {:error, "Background subchat follow-up requires generation execution context."}
   end
 
   def execute(
-        %ToolInstance{} = _tool_instance,
-        "cancel_background_task",
+        %ToolInstance{} = tool_instance,
+        "steer_subchat",
         args,
         %ExecutionContext{} = context
       )
       when is_map(args) do
-    with {:ok, task_id} <- required_background_task_id(args),
+    with {:ok, subchat_id, message} <- SubagentArguments.parse_steer(args),
          {:ok, owner_id} <- required_integer(context.owner_id, "owner_id"),
-         {:ok, snapshot} <- BackgroundTasks.cancel(task_id, owner_id) do
-      {:ok, background_snapshot_result(snapshot, "cancel", nil)}
+         actor = %User{id: owner_id},
+         {:ok, result} <- Subagent.steer(tool_instance, subchat_id, message, context, actor) do
+      {:ok, result}
     else
       {:error, reason} -> {:error, error_message(reason)}
     end
   end
 
-  def execute(%ToolInstance{} = _tool_instance, "cancel_background_task", _args, _context) do
-    {:error, "Background task cancellation requires generation execution context."}
+  def execute(%ToolInstance{} = _tool_instance, "steer_subchat", _args, _context) do
+    {:error, "Subchat steering requires generation execution context."}
   end
 
   def execute(%ToolInstance{} = _tool_instance, "sleep", args, context) when is_map(args) do
@@ -509,72 +428,6 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagement do
     SubagentArguments.schema("First user message sent to the spawned subagent.")
   end
 
-  defp required_background_task_id(args) when is_map(args) do
-    args
-    |> Map.get("background_task_id", "")
-    |> to_string()
-    |> String.trim()
-    |> case do
-      "" -> {:error, "background_task_id is required"}
-      task_id -> {:ok, task_id}
-    end
-  end
-
-  defp optional_background_cursor(args) when is_map(args) do
-    case Map.get(args, "cursor") do
-      nil -> {:ok, nil}
-      cursor when is_binary(cursor) -> {:ok, cursor}
-      _other -> {:error, "cursor must be a string"}
-    end
-  end
-
-  defp required_background_task_ids(args) do
-    case Map.get(args, "background_task_ids") do
-      [_ | _] = task_ids ->
-        Enum.reduce_while(task_ids, {:ok, []}, fn task_id, {:ok, ids} ->
-          cast =
-            if is_binary(task_id) and byte_size(task_id) == 36,
-              do: Ecto.UUID.cast(task_id),
-              else: :error
-
-          case cast do
-            {:ok, id} -> {:cont, {:ok, [id | ids]}}
-            :error -> {:halt, {:error, "background_task_ids must contain valid UUID strings"}}
-          end
-        end)
-        |> case do
-          {:ok, ids} -> {:ok, ids |> Enum.reverse() |> Enum.uniq()}
-          error -> error
-        end
-
-      _other ->
-        {:error, "background_task_ids must be a non-empty list of UUID strings"}
-    end
-  end
-
-  defp background_wait_mode(args) do
-    case Map.get(args, "wait_mode") do
-      value when value in [nil, "all"] -> {:ok, :all}
-      "any" -> {:ok, :any}
-      _other -> {:error, "wait_mode must be all or any"}
-    end
-  end
-
-  defp background_wait_timeout(args, context) do
-    case Map.get(args, "timeout_seconds") do
-      nil ->
-        {:ok, :infinity}
-
-      value when is_number(value) and value >= 0 ->
-        timeout_ms = ceil(value * 1000)
-        {_elapsed_ms, remaining_ms} = sleep_timing(timeout_ms, context)
-        {:ok, remaining_ms}
-
-      _other ->
-        {:error, "timeout_seconds must be a non-negative number"}
-    end
-  end
-
   defp required_integer(value, _field) when is_integer(value) and value > 0, do: {:ok, value}
 
   defp required_integer(_value, field), do: {:error, "#{field} is required"}
@@ -618,75 +471,6 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagement do
   defp format_seconds(seconds) when is_float(seconds) do
     "#{:erlang.float_to_binary(seconds, [:compact, decimals: 6])} seconds"
   end
-
-  defp background_snapshot_result(snapshot, operation, requested_cursor)
-       when is_map(snapshot) and operation in ["check", "cancel"] do
-    snapshot =
-      snapshot
-      |> stringify_json()
-      |> Map.put_new("status_detail", nil)
-      |> Map.put_new("progress", [])
-      |> Map.put_new("result", nil)
-      |> Map.put_new("error", nil)
-
-    media = get_in(snapshot, ["result", "media"]) || []
-    artifacts = get_in(snapshot, ["result", "artifacts"]) || []
-    file_references = get_in(snapshot, ["result", "file_references"]) || []
-
-    # Completed tasks persisted before file references used artifacts for access.
-    {media, artifacts, file_references} =
-      if snapshot["kind"] in ["fork", "spawn"] do
-        {[], [], file_references ++ artifacts}
-      else
-        {media, artifacts, file_references}
-      end
-
-    request = %{
-      "operation" => operation,
-      "cursor" => requested_cursor
-    }
-
-    model_snapshot =
-      Map.take(snapshot, [
-        "background_task_id",
-        "kind",
-        "status",
-        "cancel_requested",
-        "target_chat_id",
-        "status_detail",
-        "url",
-        "progress",
-        "next_cursor",
-        "result",
-        "error",
-        "created_at",
-        "started_at",
-        "finished_at",
-        "updated_at"
-      ])
-
-    text =
-      "If this response is truncated, do not advance `next_cursor`; repeat the status check " <>
-        "with the same cursor (or omit it again if it was omitted).\n\n" <>
-        "Background task snapshot:\n" <> Jason.encode!(model_snapshot, pretty: true)
-
-    ExecutionResult.normalize(%ExecutionResult{
-      text: text,
-      raw: %{"background_task" => snapshot, "background_task_request" => request},
-      media: List.wrap(media),
-      artifacts: List.wrap(artifacts),
-      file_references: List.wrap(file_references)
-    })
-  end
-
-  defp stringify_json(%{} = value) do
-    Map.new(value, fn {key, nested} -> {to_string(key), stringify_json(nested)} end)
-  end
-
-  defp stringify_json(value) when is_list(value), do: Enum.map(value, &stringify_json/1)
-  defp stringify_json(value) when is_boolean(value) or is_nil(value), do: value
-  defp stringify_json(value) when is_atom(value), do: Atom.to_string(value)
-  defp stringify_json(value), do: value
 
   defp error_message(reason) when is_binary(reason), do: reason
   defp error_message(reason) when is_atom(reason), do: Atom.to_string(reason)

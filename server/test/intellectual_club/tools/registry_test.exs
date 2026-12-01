@@ -146,39 +146,36 @@ defmodule IntellectualClub.Tools.RegistryTest do
 
       assert Enum.map(metadata["fixed_functions"], &{&1["name"], &1["enabled"]}) == [
                {"spawn", true},
-               {"spawn_background", false}
+               {"spawn_background", false},
+               {"followup_subchat", false},
+               {"followup_subchat_background", false},
+               {"steer_subchat", false}
              ]
 
-      assert %{"is_background_function" => true, "provides_background_task_status" => false} =
+      assert %{"is_background_function" => true} =
                Enum.find(metadata["fixed_functions"], &(&1["name"] == "spawn_background"))
     end
 
     test "background function capabilities are normalized" do
       ssh_functions = DriverMetadata.for_type("ssh")["fixed_functions"]
 
-      assert %{
-               "is_background_function" => false,
-               "provides_background_task_status" => false
-             } = Enum.find(ssh_functions, &(&1["name"] == "run_command"))
+      assert %{"is_background_function" => false} =
+               Enum.find(ssh_functions, &(&1["name"] == "run_command"))
 
-      assert %{
-               "is_background_function" => true,
-               "provides_background_task_status" => false
-             } = Enum.find(ssh_functions, &(&1["name"] == "run_command_background"))
+      assert %{"is_background_function" => true} =
+               Enum.find(ssh_functions, &(&1["name"] == "run_command_background"))
 
       agent_functions = DriverMetadata.for_type("native-agent-management")["fixed_functions"]
 
-      for name <- ["fork_background", "spawn_background"] do
-        assert %{
-                 "is_background_function" => true,
-                 "provides_background_task_status" => false
-               } = Enum.find(agent_functions, &(&1["name"] == name))
+      for name <- ["fork_background", "spawn_background", "followup_subchat_background"] do
+        assert %{"is_background_function" => true} =
+                 Enum.find(agent_functions, &(&1["name"] == name))
       end
 
-      assert %{
-               "is_background_function" => false,
-               "provides_background_task_status" => true
-             } = Enum.find(agent_functions, &(&1["name"] == "check_background_task_status"))
+      for name <- ["fork", "spawn", "followup_subchat", "steer_subchat", "handoff", "sleep"] do
+        assert %{"is_background_function" => false} =
+                 Enum.find(agent_functions, &(&1["name"] == name))
+      end
     end
   end
 end

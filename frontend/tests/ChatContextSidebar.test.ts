@@ -4,20 +4,13 @@ import ChatContextSidebar from '@/features/chat/components/ChatContextSidebar.vu
 import type { ActiveToolBinding } from '@/features/chat/types';
 import { setPreferredLocale } from '@/i18n';
 
-const binding = (
-  id: number,
-  name: string,
-  backgroundFunctionsUnavailable?: boolean
-): ActiveToolBinding => ({
+const binding = (id: number, name: string): ActiveToolBinding => ({
   id,
   source: 'chat',
   alias: `tool_${id}`,
   sequence: id,
   tool_instance_id: id,
   enabled: true,
-  ...(backgroundFunctionsUnavailable === undefined
-    ? {}
-    : { background_functions_unavailable: backgroundFunctionsUnavailable }),
   tool_instance: {
     id,
     name,
@@ -62,29 +55,18 @@ const mountSidebar = (activeToolBindings: ActiveToolBinding[]) =>
     },
   });
 
-describe('ChatContextSidebar tool warnings', () => {
+describe('ChatContextSidebar tool list', () => {
   afterEach(() => setPreferredLocale(null));
 
-  it('marks only bindings with unavailable background functions and keeps the row openable', async () => {
+  it('renders active tool bindings and keeps rows openable', async () => {
     setPreferredLocale('ru');
     const wrapper = mountSidebar([
-      binding(11, 'Unavailable background tool', true),
-      binding(12, 'Available background tool', false),
-      binding(13, 'Legacy tool'),
+      binding(11, 'Background tool'),
+      binding(12, 'Another tool'),
     ]);
 
     const rows = wrapper.findAll('.tool-binding-list-item');
-    expect(rows).toHaveLength(3);
-    expect(rows[0].find('.background-functions-warning').exists()).toBe(true);
-    expect(rows[1].find('.background-functions-warning').exists()).toBe(false);
-    expect(rows[2].find('.background-functions-warning').exists()).toBe(false);
-
-    const warning = rows[0].get('.background-functions-warning');
-    const label =
-      'Фоновые функции недоступны, потому что функция check_background_task_status отключена.';
-    expect(warning.text()).toBe('!');
-    expect(warning.attributes('title')).toBe(label);
-    expect(warning.attributes('aria-label')).toBe(label);
+    expect(rows).toHaveLength(2);
 
     await rows[0].get('.tool-binding-list-item__body').trigger('click');
     expect(wrapper.emitted('open-context-tool-editor')).toEqual([[11]]);

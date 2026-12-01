@@ -725,7 +725,8 @@ defmodule IntellectualClub.Generation.ContextTest do
           config: %{"nested_subchats_limit" => 0}
         )
 
-      for name <- ~w(fork fork_background spawn spawn_background check_background_task_status) do
+      for name <-
+            ~w(fork fork_background spawn spawn_background followup_subchat followup_subchat_background steer_subchat) do
         function_override!(actor, agent_tool, name: name)
       end
 
@@ -738,32 +739,34 @@ defmodule IntellectualClub.Generation.ContextTest do
 
         assert tool_payload_names(resolution) ==
                  Enum.map(
-                   ~w(handoff fork fork_background spawn spawn_background check_background_task_status sleep),
+                   ~w(handoff fork fork_background spawn spawn_background followup_subchat followup_subchat_background steer_subchat sleep),
                    &"agent__#{&1}"
-                 )
+                 ) ++ ["background_tasks__wait", "background_tasks__cancel"]
 
         assert resolution.tool_context =~ "`agent__spawn`"
+        assert resolution.tool_context =~ "`background_tasks__wait`"
       end
 
       resolution = BindingResolver.resolve_for_chat(spawn_child, actor)
 
-      assert tool_payload_names(resolution) == [
-               "agent__check_background_task_status",
-               "agent__sleep"
-             ]
+      assert tool_payload_names(resolution) == ["agent__sleep"]
 
       refute resolution.tool_context =~ "`agent__spawn`"
       refute resolution.tool_context =~ "`agent__handoff`"
+      refute resolution.tool_context =~ "`background_tasks__wait`"
 
       assert BindingResolver.unavailable_function_names(
                %{"agent" => agent_tool},
                fork_child,
                actor
              ) ==
-               Enum.map(~w(handoff fork fork_background spawn spawn_background), &"agent__#{&1}")
+               Enum.map(
+                 ~w(handoff fork fork_background spawn spawn_background followup_subchat followup_subchat_background steer_subchat),
+                 &"agent__#{&1}"
+               )
     end
 
-    test "fixed background functions require an enabled status provider" do
+    test "background_tasks quasi-alias is injected automatically whenever any background function is enabled" do
       %{user: actor} = user_fixture()
       chat = create_chat!(actor)
 
@@ -775,50 +778,59 @@ defmodule IntellectualClub.Generation.ContextTest do
           secrets: %{"password" => "secret"}
         )
 
-      agent = create_tool_instance!(actor, type: "native-agent-management", alias: "agent")
-      background_override = function_override!(actor, ssh, name: "run_command_background")
-
-      status_override =
-        function_override!(actor, agent, name: "check_background_task_status", enabled: false)
-
       create_chat_tool_binding!(actor, chat, ssh, sequence: 0)
-      create_chat_tool_binding!(actor, chat, agent, sequence: 1)
 
       resolution = BindingResolver.resolve_for_chat(chat, actor)
       names = tool_payload_names(resolution)
 
       assert "ssh__run_command" in names
       refute "ssh__run_command_background" in names
-      refute "agent__check_background_task_status" in names
-      assert resolution.tool_context =~ "`ssh__run_command`"
-      refute resolution.tool_context =~ "`ssh__run_command_background`"
+      refute "background_tasks__wait" in names
+      refute "background_tasks__cancel" in names
 
-      assert %{"ssh" => true, "agent" => false} ==
-               Map.new(
-                 resolution.effective_tool_bindings,
-                 &{&1.alias, &1.background_functions_unavailable}
-               )
+      background_override = function_override!(actor, ssh, name: "run_command_background")
 
-      assert Ash.get!(ToolFunction, background_override.id, actor: actor).enabled == true
-
-      set_function_enabled!(status_override, true, actor)
       resolution = BindingResolver.resolve_for_chat(chat, actor)
       names = tool_payload_names(resolution)
 
       assert "ssh__run_command_background" in names
-      assert "agent__check_background_task_status" in names
-      assert resolution.tool_context =~ "`ssh__run_command_background`"
-      refute Enum.any?(resolution.effective_tool_bindings, & &1.background_functions_unavailable)
+      assert "background_tasks__wait" in names
+      assert "background_tasks__cancel" in names
+      assert resolution.tool_context =~ "`background_tasks__wait`"
+      assert Ash.get!(ToolFunction, background_override.id, actor: actor).enabled == true
     end
 
-    test "stored background classification does not depend on function names" do
+    test "steer_subchat is hidden when its tool instance has no enabled background functions" do
       %{user: actor} = user_fixture()
       chat = create_chat!(actor)
+      agent = create_tool_instance!(actor, type: "native-agent-management", alias: "agent")
+      function_override!(actor, agent, name: "fork")
+      function_override!(actor, agent, name: "followup_subchat")
+      function_override!(actor, agent, name: "steer_subchat")
+      create_chat_tool_binding!(actor, chat, agent, sequence: 0)
 
-      shadowed_status_provider =
-        create_tool_instance!(actor, type: "native-agent-management", alias: "ops")
+      resolution = BindingResolver.resolve_for_chat(chat, actor)
+      names = tool_payload_names(resolution)
 
-      function_override!(actor, shadowed_status_provider, name: "check_background_task_status")
+      assert "agent__fork" in names
+      assert "agent__followup_subchat" in names
+      refute "agent__steer_subchat" in names
+      refute "background_tasks__wait" in names
+
+      function_override!(actor, agent, name: "fork_background")
+
+      resolution = BindingResolver.resolve_for_chat(chat, actor)
+      names = tool_payload_names(resolution)
+
+      assert "agent__fork_background" in names
+      assert "agent__steer_subchat" in names
+      assert "background_tasks__wait" in names
+      assert "background_tasks__cancel" in names
+    end
+
+    test "stored background classification does not depend on function names and injects background_tasks once" do
+      %{user: actor} = user_fixture()
+      chat = create_chat!(actor)
 
       outlet =
         create_tool_instance!(actor,
@@ -827,11 +839,18 @@ defmodule IntellectualClub.Generation.ContextTest do
           secrets: %{"token" => "stored-background-token"}
         )
 
-      direct_function =
-        function_override!(actor, outlet,
-          name: "ordinary_background",
-          description: "A direct function whose name ends in _background."
-        )
+      function_override!(actor, outlet,
+        name: "ordinary_background",
+        description: "A direct function whose name ends in _background."
+      )
+
+      create_chat_tool_binding!(actor, chat, outlet, sequence: 0)
+
+      resolution = BindingResolver.resolve_for_chat(chat, actor)
+      names = tool_payload_names(resolution)
+
+      assert names == ["ops__ordinary_background"]
+      refute "background_tasks__wait" in names
 
       background_function =
         function_override!(actor, outlet,
@@ -841,56 +860,15 @@ defmodule IntellectualClub.Generation.ContextTest do
           target_function_name: "ordinary_background"
         )
 
-      name_only_status_function =
-        function_override!(actor, outlet,
-          name: "check_background_task_status",
-          description: "A regular stored function with a provider-like name."
-        )
-
-      create_chat_tool_binding!(actor, chat, shadowed_status_provider, sequence: 0)
-      create_chat_tool_binding!(actor, chat, outlet, sequence: 10)
-
       resolution = BindingResolver.resolve_for_chat(chat, actor)
       names = tool_payload_names(resolution)
 
       assert "ops__ordinary_background" in names
-      assert "ops__check_background_task_status" in names
-      refute "ops__enqueue_work" in names
-      assert resolution.tool_context =~ "`ops__ordinary_background`"
-      refute resolution.tool_context =~ "`ops__enqueue_work`"
-
-      assert [%{alias: "ops", background_functions_unavailable: true}] =
-               Enum.map(
-                 resolution.effective_tool_bindings,
-                 &Map.take(&1, [:alias, :background_functions_unavailable])
-               )
-
-      assert Ash.get!(ToolFunction, background_function.id, actor: actor).enabled == true
-
-      for function <- [direct_function, name_only_status_function] do
-        set_function_enabled!(function, false, actor)
-      end
-
-      resolution = BindingResolver.resolve_for_chat(chat, actor)
-
-      assert resolution.tools_payload == []
-      assert resolution.tool_context == ""
-      assert resolution.artifact_tools_available == false
-
-      active_status_provider =
-        create_tool_instance!(actor, type: "native-agent-management", alias: "agent")
-
-      function_override!(actor, active_status_provider, name: "check_background_task_status")
-      create_chat_tool_binding!(actor, chat, active_status_provider, sequence: 20)
-
-      resolution = BindingResolver.resolve_for_chat(chat, actor)
-      names = tool_payload_names(resolution)
-
       assert "ops__enqueue_work" in names
-      assert "agent__check_background_task_status" in names
-      assert resolution.tool_context =~ "`ops__enqueue_work`"
+      assert "background_tasks__wait" in names
+      assert "background_tasks__cancel" in names
       assert resolution.artifact_tools_available == true
-      refute Enum.any?(resolution.effective_tool_bindings, & &1.background_functions_unavailable)
+      assert Ash.get!(ToolFunction, background_function.id, actor: actor).enabled == true
     end
 
     test "unavailable discovered background wrappers are not model-visible" do
@@ -1378,12 +1356,6 @@ defmodule IntellectualClub.Generation.ContextTest do
     defaults = %{parameters_schema: %{"type" => "object", "properties" => %{}}}
 
     create_tool_function!(actor, tool, merge_attrs(defaults, attrs))
-  end
-
-  defp set_function_enabled!(function, enabled, actor) do
-    function
-    |> Ash.Changeset.for_update(:update, %{enabled: enabled}, actor: actor)
-    |> Ash.update!(actor: actor)
   end
 
   defp tool_payload_names(%{tools_payload: tools_payload}) when is_list(tools_payload) do

@@ -1,3 +1,10 @@
+unless Code.ensure_loaded?(IntellectualClub.Repo.Migrations.RenameReservedBackgroundTasksAliases) do
+  Code.require_file(
+    "../../../priv/repo/migrations/20261201064905_rename_reserved_background_tasks_aliases.exs",
+    __DIR__
+  )
+end
+
 defmodule IntellectualClub.Tools.ToolInstanceTest do
   use IntellectualClub.DataCase, async: false
 
@@ -56,6 +63,32 @@ defmodule IntellectualClub.Tools.ToolInstanceTest do
                  actor: owner
                )
                |> Ash.create()
+
+      assert {:error, _error} =
+               ToolInstance
+               |> Ash.Changeset.for_create(
+                 :create,
+                 %{
+                   type: "mcp-http",
+                   name: "Reserved",
+                   alias: "background_tasks",
+                   config: mcp_config(),
+                   secrets: %{}
+                 },
+                 actor: owner
+               )
+               |> Ash.create()
+
+      generated_from_reserved =
+        ToolInstance
+        |> Ash.Changeset.for_create(
+          :create,
+          %{type: "mcp-http", name: "Background Tasks", config: mcp_config(), secrets: %{}},
+          actor: owner
+        )
+        |> Ash.create!()
+
+      assert generated_from_reserved.alias == "background_tasks_tool"
 
       duplicate =
         ToolInstance
@@ -292,6 +325,50 @@ defmodule IntellectualClub.Tools.ToolInstanceTest do
 
       assert duplicated.type == "outlet"
       assert duplicated.secrets == %{}
+    end
+  end
+
+  describe "reserved alias migration" do
+    test "renames pre-existing background_tasks aliases without colliding with existing suffixes" do
+      %{user: owner} = user_fixture()
+
+      existing_suffix =
+        create_tool_instance!(owner,
+          type: "mcp-http",
+          name: "Existing Suffix",
+          alias: "background_tasks_tool",
+          config: mcp_config()
+        )
+
+      legacy =
+        create_tool_instance!(owner,
+          type: "mcp-http",
+          name: "Legacy BG",
+          alias: "temp_legacy_bg",
+          config: mcp_config()
+        )
+
+      IntellectualClub.Repo.query!(
+        "UPDATE tool_instances SET alias = 'background_tasks' WHERE id = $1",
+        [legacy.id]
+      )
+
+      assert :ok =
+               Ecto.Migration.Runner.run(
+                 IntellectualClub.Repo,
+                 [],
+                 20_261_201_064_905,
+                 IntellectualClub.Repo.Migrations.RenameReservedBackgroundTasksAliases,
+                 :forward,
+                 :up,
+                 :up,
+                 log: false
+               )
+
+      assert Ash.get!(ToolInstance, existing_suffix.id, actor: owner).alias ==
+               "background_tasks_tool"
+
+      assert Ash.get!(ToolInstance, legacy.id, actor: owner).alias == "background_tasks_tool_2"
     end
   end
 

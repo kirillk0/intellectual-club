@@ -536,7 +536,7 @@ defmodule IntellectualClub.Generation.Context do
       parent_id =
         create_pending_user!(preparation.chat_id, preparation.parent_id, preparation.opts, actor)
 
-      persist_initial_generation!(preparation.context, parent_id, actor)
+      persist_initial_generation!(preparation.context, parent_id, actor, preparation.opts)
     end)
   end
 
@@ -547,7 +547,9 @@ defmodule IntellectualClub.Generation.Context do
       :pending_user_contents,
       :tools_payload_override,
       :completion_effect,
-      :chunk_delay_ms
+      :chunk_delay_ms,
+      :lifecycle_parent_message_id,
+      :source_tool_call_item_id
     ])
     |> Map.new()
   end
@@ -606,7 +608,7 @@ defmodule IntellectualClub.Generation.Context do
       draft_opts =
         opts |> Keyword.delete(:pending_user_contents) |> Keyword.put(:parent_id, parent_id)
 
-      persist_initial_generation!(build_draft!(chat_id, draft_opts), parent_id, actor)
+      persist_initial_generation!(build_draft!(chat_id, draft_opts), parent_id, actor, opts)
     end)
   end
 
@@ -698,6 +700,12 @@ defmodule IntellectualClub.Generation.Context do
           ]
     end
   end
+
+  defp maybe_put_private_id(attrs, key, value) when is_integer(value) and value > 0 do
+    Map.put(attrs, key, value)
+  end
+
+  defp maybe_put_private_id(attrs, _key, _value), do: attrs
 
   defp create_pending_user!(chat_id, parent_id, opts, actor) do
     case Keyword.fetch(opts, :pending_user_contents) do
@@ -944,7 +952,12 @@ defmodule IntellectualClub.Generation.Context do
     }
   end
 
-  defp persist_initial_generation!(%__MODULE__{} = draft, parent_id, actor) do
+  defp persist_initial_generation!(%__MODULE__{} = draft, parent_id, actor, opts) do
+    private_attrs =
+      %{}
+      |> maybe_put_private_id(:lifecycle_parent_message_id, Keyword.get(opts, :lifecycle_parent_message_id))
+      |> maybe_put_private_id(:source_tool_call_item_id, Keyword.get(opts, :source_tool_call_item_id))
+
     generating_message =
       ChatMessage
       |> Ash.Changeset.for_create(
@@ -957,6 +970,11 @@ defmodule IntellectualClub.Generation.Context do
         },
         actor: actor
       )
+      |> then(fn changeset ->
+        if map_size(private_attrs) == 0,
+          do: changeset,
+          else: Ash.Changeset.force_change_attributes(changeset, private_attrs)
+      end)
       |> Ash.create!(actor: actor)
 
     request_context = %{draft | message_id: generating_message.id, parent_message_id: parent_id}

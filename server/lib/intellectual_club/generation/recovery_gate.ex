@@ -28,7 +28,8 @@ defmodule IntellectualClub.Generation.RecoveryGate do
     :role,
     :status,
     :generation_recovery,
-    :generation_fence_token
+    :generation_fence_token,
+    :lifecycle_cancel_requested
   ]
 
   @doc "Registers a persistence failure without consuming another recovery attempt."
@@ -80,6 +81,9 @@ defmodule IntellectualClub.Generation.RecoveryGate do
           message.status in @terminal_statuses ->
             {:ok, {:finished, message.status}}
 
+          message.lifecycle_cancel_requested == true ->
+            {:ok, {:finish, :canceled}}
+
           is_nil(message.generation_recovery) and policy.mode == :start ->
             {:ok, :fresh}
 
@@ -98,32 +102,16 @@ defmodule IntellectualClub.Generation.RecoveryGate do
           message.status in @terminal_statuses ->
             {:ok, message.status}
 
+          message.lifecycle_cancel_requested == true ->
+            finalize_terminal_message!(message, :canceled, nil, actor)
+
           status = terminal_intent(recovery_state(message.generation_recovery)) ->
-            now = DateTime.utc_now()
-            step = latest_step(message.id, actor, true)
-
-            if step && step.status not in @terminal_statuses do
-              step
-              |> Ash.Changeset.for_update(:update, %{status: status, finished_at: now},
-                actor: actor
-              )
-              |> Ash.update!(actor: actor)
-            end
-
-            message
-            |> Ash.Changeset.for_update(
-              :set_generation_state,
-              %{
-                status: status,
-                error_detail: recovery_error(message.generation_recovery),
-                finished_at: now,
-                generation_fence_token: nil
-              },
-              actor: actor
+            finalize_terminal_message!(
+              message,
+              status,
+              recovery_error(message.generation_recovery),
+              actor
             )
-            |> Ash.update!(actor: actor)
-
-            {:ok, status}
 
           true ->
             {:error, :recovery_terminal_intent_missing}
@@ -141,6 +129,32 @@ defmodule IntellectualClub.Generation.RecoveryGate do
     end
 
     result
+  end
+
+  defp finalize_terminal_message!(message, status, error_detail, actor) do
+    now = DateTime.utc_now()
+    step = latest_step(message.id, actor, true)
+
+    if step && step.status not in @terminal_statuses do
+      step
+      |> Ash.Changeset.for_update(:update, %{status: status, finished_at: now}, actor: actor)
+      |> Ash.update!(actor: actor)
+    end
+
+    message
+    |> Ash.Changeset.for_update(
+      :set_generation_state,
+      %{
+        status: status,
+        error_detail: error_detail,
+        finished_at: now,
+        generation_fence_token: nil
+      },
+      actor: actor
+    )
+    |> Ash.update!(actor: actor)
+
+    {:ok, status}
   end
 
   defp finish_aftermath(message_id, status) do

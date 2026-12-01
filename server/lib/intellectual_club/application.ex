@@ -34,6 +34,7 @@ defmodule IntellectualClub.Application do
       {IntellectualClub.Notifications.ActiveWebPushClients, []},
       {IntellectualClub.Notifications.Dispatcher, []},
       {Registry, keys: :unique, name: IntellectualClub.BackgroundTasks.ProcessRegistry},
+      {IntellectualClub.BackgroundTasks.ReadCursor, []},
       {Task.Supervisor, name: IntellectualClub.BackgroundTasks.ExecutionSupervisor},
       {IntellectualClub.BackgroundTasks.Supervisor, []},
       {IntellectualClub.BackgroundTasks.Reaper, []},

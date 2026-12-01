@@ -30,12 +30,16 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
   alias IntellectualClub.Chat.LinkedForkCleanup.TransactionOutcome
   alias IntellectualClub.Chat.LinkedForkCleanupLocksHelper, as: LocksHelper
   alias IntellectualClub.Chat.LinkedForkCleanupLocksUsageFixture
+  alias IntellectualClub.Chat.Subagent
   alias IntellectualClub.Chat.Threads
   alias IntellectualClub.Files.{FilesystemStorage, GarbageCollector, UploadStaging}
+  alias IntellectualClub.Generation.Context, as: GenerationContext
   alias IntellectualClub.Generation.Lease
   alias IntellectualClub.Generation.Persistence
+  alias IntellectualClub.Generation.Supervisor, as: GenerationSupervisor
   alias IntellectualClub.Llm.LlmUsageRecord
   alias IntellectualClub.Repo
+  alias IntellectualClub.TestSupport.Subagents.GatedProvider
 
   require Ash.Query
 
@@ -229,6 +233,240 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
       assert pid == worker.pid
       assert finish!(worker) == :canceled
       await_cleanup_jobs!()
+    end
+
+    test "deleting a parent message cancels retained child follow-up generations in DB even without a live worker",
+         f do
+      {parent_followup_msg, child_followup_msg} =
+        Sandbox.unboxed_run(Repo, fn ->
+          # Create an earlier spawn subchat (retained when a later parent message is deleted).
+          spawn_child =
+            create_empty_chat!(f.actor,
+              subagent: true,
+              parent_chat_id: f.source.chat.id,
+              parent_message_id: f.source.message.id,
+              parent_relation_kind: :spawn
+            )
+
+          later_parent_msg =
+            create_message!(f.actor, f.source.chat, parent_id: f.source.message.id)
+
+          child_gen =
+            create_generating_message!(f.actor, spawn_child,
+              user_text: "Background follow-up",
+              step: :waiting_provider,
+              lifecycle_parent_message_id: later_parent_msg.id
+            )
+
+          {later_parent_msg, child_gen}
+        end)
+
+      Sandbox.unboxed_run(Repo, fn ->
+        Ash.destroy!(parent_followup_msg, actor: f.actor)
+      end)
+
+      await_cleanup_jobs!()
+
+      Sandbox.unboxed_run(Repo, fn ->
+        reloaded = Ash.get!(ChatMessage, child_followup_msg.id, actor: f.actor)
+        assert reloaded.status == :canceled
+        assert reloaded.lifecycle_parent_message_id == nil
+      end)
+    end
+
+    test "deleting a parent message durably requests follow-up cancellation even if the post-commit cleanup task is killed",
+         f do
+      {parent_followup_msg, reconcile_child_msg, resume_child_msg} =
+        Sandbox.unboxed_run(Repo, fn ->
+          spawn_a =
+            create_empty_chat!(f.actor,
+              subagent: true,
+              parent_chat_id: f.source.chat.id,
+              parent_message_id: f.source.message.id,
+              parent_relation_kind: :spawn
+            )
+
+          spawn_b =
+            create_empty_chat!(f.actor,
+              subagent: true,
+              parent_chat_id: f.source.chat.id,
+              parent_message_id: f.source.message.id,
+              parent_relation_kind: :spawn
+            )
+
+          later_parent_msg =
+            create_message!(f.actor, f.source.chat, parent_id: f.source.message.id)
+
+          child_a =
+            create_generating_message!(f.actor, spawn_a,
+              user_text: "Follow-up A",
+              step: :waiting_provider,
+              lifecycle_parent_message_id: later_parent_msg.id
+            )
+
+          child_b =
+            create_generating_message!(f.actor, spawn_b,
+              user_text: "Follow-up B",
+              step: :waiting_provider,
+              lifecycle_parent_message_id: later_parent_msg.id
+            )
+
+          {later_parent_msg, child_a, child_b}
+        end)
+
+      held =
+        hold_delete!(
+          fn ->
+            Ash.destroy!(parent_followup_msg, actor: f.actor, return_notifications?: true)
+          end,
+          f.actor
+        )
+
+      # Before commit, neither retained follow-up is modified outside the deletion transaction.
+      Sandbox.unboxed_run(Repo, fn ->
+        for msg <- [reconcile_child_msg, resume_child_msg] do
+          current = Ash.get!(ChatMessage, msg.id, actor: f.actor)
+          assert current.status == :generating
+          assert current.lifecycle_parent_message_id == parent_followup_msg.id
+          refute current.lifecycle_cancel_requested
+        end
+      end)
+
+      # Kill the post-commit cleanup task before committing the parent deletion.
+      %{job: job, monitor: monitor} = held
+      assert :ok = Task.Supervisor.terminate_child(@cleanup_supervisor, job)
+      assert_receive {:DOWN, ^monitor, :process, ^job, _reason}, @timeout
+
+      send(held.holder.pid, :commit)
+      assert finish!(held.holder) == {:ok, :deleted}
+
+      # Both retained follow-ups durably carry lifecycle_cancel_requested with detached FKs.
+      Sandbox.unboxed_run(Repo, fn ->
+        for msg <- [reconcile_child_msg, resume_child_msg] do
+          committed = Ash.get!(ChatMessage, msg.id, actor: f.actor)
+          assert committed.status == :generating
+          assert committed.lifecycle_parent_message_id == nil
+          assert committed.lifecycle_cancel_requested == true
+        end
+
+        # Orphan recovery refuses to resume a message marked lifecycle_cancel_requested and cancels it.
+        assert {:ok, %{status: :canceled, recovery_finished?: true}} =
+                 GenerationSupervisor.resume_orphaned_message(resume_child_msg.id, actor: f.actor)
+
+        reloaded_resume = Ash.get!(ChatMessage, resume_child_msg.id, actor: f.actor)
+        assert reloaded_resume.status == :canceled
+        assert reloaded_resume.error_detail == nil
+        refute reloaded_resume.lifecycle_cancel_requested
+
+        # Periodic reconciliation cancels the remaining detached follow-up even with nil FKs.
+        assert :ok = Subagent.reconcile_inactive_lifecycle_subchats()
+
+        reloaded_reconcile = Ash.get!(ChatMessage, reconcile_child_msg.id, actor: f.actor)
+        assert reloaded_reconcile.status == :canceled
+        refute reloaded_reconcile.lifecycle_cancel_requested
+      end)
+    end
+
+    test "live subchat worker cancels instead of completing when parent deletion commits lifecycle_cancel_requested while cleanup task is killed",
+         f do
+      GatedProvider.gate_generations!()
+
+      {gated_config, later_parent_msg, child_ctx} =
+        Sandbox.unboxed_run(Repo, fn ->
+          config = GatedProvider.create_gated_configuration!(f.actor)
+
+          spawn_child =
+            create_empty_chat!(f.actor,
+              subagent: true,
+              parent_chat_id: f.source.chat.id,
+              parent_message_id: f.source.message.id,
+              parent_relation_kind: :spawn,
+              llm_configuration_id: config.id
+            )
+
+          later_parent_msg =
+            create_message!(f.actor, f.source.chat, parent_id: f.source.message.id)
+
+          {:ok, prompt_msg} =
+            Threads.add_message_to_end(spawn_child, :user, "Follow-up prompt",
+              actor: f.actor,
+              llm_configuration_id: config.id
+            )
+
+          ctx =
+            GenerationContext.build!(spawn_child.id,
+              actor: f.actor,
+              parent_id: prompt_msg.id,
+              lifecycle_parent_message_id: later_parent_msg.id
+            )
+
+          {config, later_parent_msg, ctx}
+        end)
+
+      on_exit(fn ->
+        Sandbox.unboxed_run(Repo, fn ->
+          case Ash.get(IntellectualClub.Llm.LlmConfiguration, gated_config.id, actor: f.actor) do
+            {:ok, cfg} -> Ash.destroy(cfg, actor: f.actor)
+            _other -> :ok
+          end
+
+          case Ash.get(IntellectualClub.Llm.LlmProvider, gated_config.provider_id, actor: f.actor) do
+            {:ok, prov} -> Ash.destroy(prov, actor: f.actor)
+            _other -> :ok
+          end
+        end)
+      end)
+
+      assert {:ok, _started} =
+               GenerationSupervisor.start_prepared_generation(
+                 child_ctx.chat_id,
+                 child_ctx.message_id,
+                 child_ctx.step_id,
+                 child_ctx.request_payload || %{},
+                 actor: f.actor
+               )
+
+      gate = GatedProvider.await_gated_generation!()
+      worker_pid = GenerationSupervisor.generation_worker_pid(child_ctx.message_id)
+      assert is_pid(worker_pid)
+      worker_monitor = Process.monitor(worker_pid)
+
+      try do
+        held =
+          hold_delete!(
+            fn ->
+              Ash.destroy!(later_parent_msg, actor: f.actor, return_notifications?: true)
+            end,
+            f.actor
+          )
+
+        %{job: job, monitor: job_monitor} = held
+        assert :ok = Task.Supervisor.terminate_child(@cleanup_supervisor, job)
+        assert_receive {:DOWN, ^job_monitor, :process, ^job, _reason}, @timeout
+
+        send(held.holder.pid, :commit)
+        assert finish!(held.holder) == {:ok, :deleted}
+
+        Sandbox.unboxed_run(Repo, fn ->
+          committed = Ash.get!(ChatMessage, child_ctx.message_id, actor: f.actor)
+          assert committed.status == :generating
+          assert committed.lifecycle_parent_message_id == nil
+          assert committed.lifecycle_cancel_requested == true
+        end)
+      after
+        GatedProvider.release_gated_generation(gate)
+      end
+
+      assert_receive {:DOWN, ^worker_monitor, :process, ^worker_pid, _reason}, @timeout
+
+      Sandbox.unboxed_run(Repo, fn ->
+        finished = Ash.get!(ChatMessage, child_ctx.message_id, actor: f.actor)
+        assert finished.status == :canceled
+        refute finished.lifecycle_cancel_requested
+
+        assert :ok = Subagent.reconcile_inactive_lifecycle_subchats()
+        assert Ash.get!(ChatMessage, child_ctx.message_id, actor: f.actor).status == :canceled
+      end)
     end
 
     test "nested runtime work is aggregated once and waits for a real outer commit", f do

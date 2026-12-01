@@ -625,12 +625,15 @@ defmodule IntellectualClub.Tools.Drivers.Outlet do
       if length(selected) < length(progress) do
         raw
         |> Map.put("progress", selected)
+        |> Map.put("has_more_progress", true)
         |> Map.put(
           "next_cursor",
           Integer.to_string(cursor_index + length(selected))
         )
       else
-        Map.put(raw, "progress", selected)
+        raw
+        |> Map.put("progress", selected)
+        |> Map.put_new("has_more_progress", false)
       end
     else
       raw

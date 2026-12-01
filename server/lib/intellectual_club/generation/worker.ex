@@ -484,7 +484,11 @@ defmodule IntellectualClub.Generation.Worker do
        begin_persistence(state, :provider_completed, fn ->
          result =
            safe_persist_value(state, :provider_completed, fn ->
-             Persistence.persist_provider_completed!(state.context.message_id, runtime_step)
+             if Persistence.lifecycle_cancel_requested?(state.context.message_id) do
+               :lifecycle_canceled
+             else
+               Persistence.persist_provider_completed!(state.context.message_id, runtime_step)
+             end
            end)
 
          record_accepted_images(state, accepted, result)
@@ -1205,12 +1209,20 @@ defmodule IntellectualClub.Generation.Worker do
     {:noreply,
      begin_persistence(state, {:done, step_id}, fn ->
        safe_chat_persist_value(state, :done, fn ->
-         effect = durable_completion_effect!(state)
-         Persistence.persist_completed_from_step!(state.context.message_id, step_id)
-         _ = BackgroundTasks.request_cancel_for_lifecycle_message!(state.context.message_id)
-         result = if effect == :ok, do: {:queue_boundary, settle_done_queue!(state)}, else: effect
-         record_terminal_event!(state, :done, completion_suppressed?(result))
-         result
+         if Persistence.lifecycle_cancel_requested?(state.context.message_id) do
+           Persistence.persist_canceled_from_step!(state.context.message_id, step_id)
+           _ = settle_terminal_queue!(state, :canceled)
+           _ = BackgroundTasks.request_cancel_for_lifecycle_message!(state.context.message_id)
+           record_terminal_event!(state, :canceled, false)
+           :lifecycle_canceled
+         else
+           effect = durable_completion_effect!(state)
+           Persistence.persist_completed_from_step!(state.context.message_id, step_id)
+           _ = BackgroundTasks.request_cancel_for_lifecycle_message!(state.context.message_id)
+           result = if effect == :ok, do: {:queue_boundary, settle_done_queue!(state)}, else: effect
+           record_terminal_event!(state, :done, completion_suppressed?(result))
+           result
+         end
        end)
      end)}
   end
@@ -1358,20 +1370,36 @@ defmodule IntellectualClub.Generation.Worker do
                 terminal_status: :error
               ) do
          safe_chat_persist_value(state, :error, fn ->
-           if durable_waiting_tools_step?(runtime_step) do
-             Persistence.persist_error_from_step!(
-               state.context.message_id,
-               runtime_step.id,
-               error_text
-             )
-           else
-             Persistence.persist_error!(state.context.message_id, runtime_step, error_text)
-           end
+           if Persistence.lifecycle_cancel_requested?(state.context.message_id) do
+             if durable_waiting_tools_step?(runtime_step) do
+               Persistence.persist_canceled_from_step!(
+                 state.context.message_id,
+                 runtime_step.id
+               )
+             else
+               Persistence.persist_canceled!(state.context.message_id, runtime_step)
+             end
 
-           _ = settle_terminal_queue!(state, :error)
-           _ = BackgroundTasks.request_cancel_for_lifecycle_message!(state.context.message_id)
-           record_terminal_event!(state, :error, false)
-           :ok
+             _ = settle_terminal_queue!(state, :canceled)
+             _ = BackgroundTasks.request_cancel_for_lifecycle_message!(state.context.message_id)
+             record_terminal_event!(state, :canceled, false)
+             :lifecycle_canceled
+           else
+             if durable_waiting_tools_step?(runtime_step) do
+               Persistence.persist_error_from_step!(
+                 state.context.message_id,
+                 runtime_step.id,
+                 error_text
+               )
+             else
+               Persistence.persist_error!(state.context.message_id, runtime_step, error_text)
+             end
+
+             _ = settle_terminal_queue!(state, :error)
+             _ = BackgroundTasks.request_cancel_for_lifecycle_message!(state.context.message_id)
+             record_terminal_event!(state, :error, false)
+             :ok
+           end
          end)
        end
      end)}
@@ -2414,16 +2442,20 @@ defmodule IntellectualClub.Generation.Worker do
   defp handle_tool_results(state, results, opts) when is_list(results) and is_list(opts) do
     {:noreply,
      begin_step_transition(state, {:tool_followup, opts}, :followup, fn ->
-       with {:ok, persisted} <-
+       with {:ok, persisted} when is_map(persisted) <-
               safe_persist_value(state, :tool_results, fn ->
-                Persistence.finish_tool_interruptions!(
-                  state.context.message_id,
-                  state.runtime_step.id
-                )
+                if Persistence.lifecycle_cancel_requested?(state.context.message_id) do
+                  :lifecycle_canceled
+                else
+                  Persistence.finish_tool_interruptions!(
+                    state.context.message_id,
+                    state.runtime_step.id
+                  )
 
-                Persistence.load_step_for_followup!(state.runtime_step.id,
-                  raw_request: state.runtime_step.raw_request
-                )
+                  Persistence.load_step_for_followup!(state.runtime_step.id,
+                    raw_request: state.runtime_step.raw_request
+                  )
+                end
               end) do
          case compaction_result(state, persisted.results) do
            %{} = result ->
@@ -2755,6 +2787,10 @@ defmodule IntellectualClub.Generation.Worker do
     advance(state, {:continue, continue})
   end
 
+  defp persistence_finished(state, :provider_completed, {:ok, :lifecycle_canceled}) do
+    advance(%{state | cancel_requested?: true}, :idle)
+  end
+
   defp persistence_finished(
          state,
          :provider_completed,
@@ -2819,6 +2855,10 @@ defmodule IntellectualClub.Generation.Worker do
       else: finalize_error(state, error_text, meta)
   end
 
+  defp persistence_finished(state, {:tool_followup, _opts}, {:ok, :lifecycle_canceled}) do
+    advance(%{state | cancel_requested?: true}, :idle)
+  end
+
   defp persistence_finished(state, {:tool_followup, opts}, {:ok, {:next_step, next_step}}) do
     continue_after_tool_step(state, next_step, opts)
   end
@@ -2858,6 +2898,13 @@ defmodule IntellectualClub.Generation.Worker do
     finish_provider_steering(state, action, persisted)
   end
 
+  defp persistence_finished(state, {:done, _step_id}, {:ok, :lifecycle_canceled}) do
+    BackgroundTasks.cancel_for_lifecycle_message_async(state.context.message_id)
+    maybe_finish_canceled_queue(state, :ok)
+    broadcast(state, {:canceled, state.context.message_id})
+    finish_terminal(state, :canceled)
+  end
+
   defp persistence_finished(state, {:done, _step_id}, {:ok, effect}) do
     BackgroundTasks.cancel_for_lifecycle_message_async(state.context.message_id)
 
@@ -2868,6 +2915,13 @@ defmodule IntellectualClub.Generation.Worker do
 
     broadcast(state, {:done, state.context.message_id})
     finish_terminal(state, :done)
+  end
+
+  defp persistence_finished(state, {:error, _error_text}, {:ok, :lifecycle_canceled}) do
+    BackgroundTasks.cancel_for_lifecycle_message_async(state.context.message_id)
+    maybe_finish_canceled_queue(state, :ok)
+    broadcast(state, {:canceled, state.context.message_id})
+    finish_terminal(state, :canceled)
   end
 
   defp persistence_finished(state, {:error, error_text}, {:ok, :ok}) do

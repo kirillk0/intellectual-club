@@ -10,6 +10,7 @@ defmodule IntellectualClub.Generation.Supervisor do
   alias IntellectualClub.Accounts.User
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatMessage
+  alias IntellectualClub.Chat.ChatMessageItem
   alias IntellectualClub.Chat.ChatMessageStep
   alias IntellectualClub.Generation.Context
   alias IntellectualClub.Generation.Lease
@@ -372,26 +373,40 @@ defmodule IntellectualClub.Generation.Supervisor do
 
   def cancel_generation(message_id, opts)
       when is_integer(message_id) and is_list(opts) do
-    # Cancel persistence can remove a tool call that is the child's only anchor.
-    child_chat_ids = subagent_root_chat_ids_for_message(message_id, opts)
+    visited = Keyword.get(opts, :visited_message_ids, MapSet.new())
 
-    case durable_cancel_and_signal(message_id) do
-      {result, worker_pid}
-      when result in [:ok, :not_found] and (is_nil(worker_pid) or is_pid(worker_pid)) ->
-        if is_pid(worker_pid), do: await_worker_stopped(worker_pid)
+    if MapSet.member?(visited, message_id) do
+      :ok
+    else
+      # Cancel persistence can remove a tool call that is the child's only anchor.
+      child_chat_ids = subagent_root_chat_ids_for_message(message_id, opts)
+      followup_message_ids = followup_subagent_message_ids_for_message(message_id, opts)
 
-        case cancel_descendant_generations_for_message(message_id, opts, child_chat_ids) do
-          :ok -> result
-          {:error, _reason} = error -> error
-        end
+      case durable_cancel_and_signal(message_id) do
+        {result, worker_pid}
+        when result in [:ok, :not_found] and (is_nil(worker_pid) or is_pid(worker_pid)) ->
+          if is_pid(worker_pid), do: await_worker_stopped(worker_pid)
 
-      {{:error, _reason} = error, worker_pid}
-      when is_nil(worker_pid) or is_pid(worker_pid) ->
-        if is_pid(worker_pid), do: await_worker_stopped(worker_pid)
-        error
+          next_opts = Keyword.put(opts, :visited_message_ids, MapSet.put(visited, message_id))
 
-      {:error, _reason} = error ->
-        error
+          case cancel_descendant_generations_for_message(
+                 message_id,
+                 next_opts,
+                 child_chat_ids,
+                 followup_message_ids
+               ) do
+            :ok -> result
+            {:error, _reason} = error -> error
+          end
+
+        {{:error, _reason} = error, worker_pid}
+        when is_nil(worker_pid) or is_pid(worker_pid) ->
+          if is_pid(worker_pid), do: await_worker_stopped(worker_pid)
+          error
+
+        {:error, _reason} = error ->
+          error
+      end
     end
   end
 
@@ -708,18 +723,63 @@ defmodule IntellectualClub.Generation.Supervisor do
     end)
   end
 
-  defp cancel_descendant_generations_for_message(message_id, opts, known_child_ids) do
+  defp cancel_descendant_generations_for_message(
+         message_id,
+         opts,
+         known_child_ids,
+         known_followup_message_ids
+       ) do
     # Include children created while cancellation was waiting for the worker.
     child_ids =
       Enum.uniq(known_child_ids ++ subagent_root_chat_ids_for_message(message_id, opts))
 
-    child_ids
-    |> do_subagent_descendant_chat_ids(
-      MapSet.new(),
-      child_ids,
-      Keyword.get(opts, :include_background_tasks?, false)
-    )
-    |> cancel_generations_for_descendant_chats()
+    descendant_chat_ids =
+      do_subagent_descendant_chat_ids(
+        child_ids,
+        MapSet.new(),
+        child_ids,
+        Keyword.get(opts, :include_background_tasks?, false)
+      )
+
+    followup_message_ids =
+      Enum.uniq(
+        known_followup_message_ids ++
+          followup_subagent_message_ids_for_message(message_id, opts)
+      )
+
+    with :ok <- cancel_generations_for_descendant_chats(descendant_chat_ids) do
+      cancel_followup_subagent_messages(followup_message_ids, descendant_chat_ids, opts)
+    end
+  end
+
+  defp cancel_followup_subagent_messages([], _already_canceled_chat_ids, _opts), do: :ok
+
+  defp cancel_followup_subagent_messages(followup_message_ids, already_canceled_chat_ids, opts) do
+    canceled_chat_set = MapSet.new(already_canceled_chat_ids)
+    visited = Keyword.get(opts, :visited_message_ids, MapSet.new())
+
+    targets =
+      followup_message_ids
+      |> Enum.reject(&MapSet.member?(visited, &1))
+      |> then(fn ids ->
+        if ids == [] do
+          []
+        else
+          ChatMessage
+          |> Ash.Query.filter(id in ^ids)
+          |> Ash.Query.select([:id, :chat_id])
+          |> Ash.read!(authorize?: false)
+          |> Enum.reject(&MapSet.member?(canceled_chat_set, &1.chat_id))
+          |> Enum.map(& &1.id)
+        end
+      end)
+
+    Enum.reduce_while(targets, :ok, fn target_message_id, :ok ->
+      case cancel_generation(target_message_id, opts) do
+        result when result in [:ok, :not_found] -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
   end
 
   defp subagent_root_chat_ids_for_message(message_id, opts) do
@@ -735,6 +795,92 @@ defmodule IntellectualClub.Generation.Supervisor do
         |> Ash.read!(authorize?: false)
         |> Enum.map(& &1.id)
         |> exclude_background_subagent_roots([chat_id], opts)
+
+      _other ->
+        []
+    end
+  end
+
+  defp followup_subagent_message_ids_for_message(message_id, opts)
+       when is_integer(message_id) and is_list(opts) do
+    include_background? = Keyword.get(opts, :include_background_tasks?, false)
+
+    case message_chat_id(message_id) do
+      parent_chat_id when is_integer(parent_chat_id) ->
+        step_ids =
+          ChatMessageStep
+          |> Ash.Query.filter(chat_message_id == ^message_id)
+          |> Ash.Query.select([:id])
+          |> Ash.read!(authorize?: false)
+          |> Enum.map(& &1.id)
+
+        tool_call_item_ids =
+          if step_ids == [] do
+            []
+          else
+            ChatMessageItem
+            |> Ash.Query.filter(type == :tool_call and chat_message_step_id in ^step_ids)
+            |> Ash.Query.select([:id])
+            |> Ash.read!(authorize?: false)
+            |> Enum.map(& &1.id)
+          end
+
+        candidates =
+          cond do
+            include_background? and tool_call_item_ids == [] ->
+              ChatMessage
+              |> Ash.Query.filter(
+                status == :generating and lifecycle_parent_message_id == ^message_id
+              )
+              |> Ash.Query.select([:id, :chat_id])
+              |> Ash.read!(authorize?: false)
+
+            include_background? ->
+              ChatMessage
+              |> Ash.Query.filter(
+                status == :generating and
+                  (lifecycle_parent_message_id == ^message_id or
+                     source_tool_call_item_id in ^tool_call_item_ids)
+              )
+              |> Ash.Query.select([:id, :chat_id])
+              |> Ash.read!(authorize?: false)
+
+            tool_call_item_ids == [] ->
+              []
+
+            true ->
+              ChatMessage
+              |> Ash.Query.filter(
+                status == :generating and is_nil(lifecycle_parent_message_id) and
+                  source_tool_call_item_id in ^tool_call_item_ids
+              )
+              |> Ash.Query.select([:id, :chat_id])
+              |> Ash.read!(authorize?: false)
+          end
+
+        candidate_chat_ids =
+          candidates
+          |> Enum.map(& &1.chat_id)
+          |> Enum.filter(&is_integer/1)
+          |> Enum.uniq()
+
+        if candidate_chat_ids == [] do
+          []
+        else
+          allowed_chat_ids =
+            Chat
+            |> Ash.Query.filter(
+              id in ^candidate_chat_ids and parent_chat_id == ^parent_chat_id and subagent == true
+            )
+            |> Ash.Query.select([:id])
+            |> Ash.read!(authorize?: false)
+            |> MapSet.new(& &1.id)
+
+          candidates
+          |> Enum.filter(&MapSet.member?(allowed_chat_ids, &1.chat_id))
+          |> Enum.map(& &1.id)
+          |> Enum.uniq()
+        end
 
       _other ->
         []

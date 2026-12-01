@@ -146,7 +146,7 @@ defmodule IntellectualClub.ChatFixtures do
       end)
 
     message =
-      create!(
+      create_forcing!(
         ChatMessage,
         :create_generating_assistant,
         merge_attrs(%{chat_id: id_of(chat), parent_id: parent_id}, attrs),

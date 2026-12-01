@@ -62,10 +62,10 @@ defmodule IntellectualClub.Chat.QueuedMessages do
   end
 
   @doc "Enqueues steering for an active assistant generation."
-  @spec enqueue_steer(integer(), map() | String.t(), map()) ::
+  @spec enqueue_steer(integer(), map() | String.t(), map(), keyword()) ::
           {:ok, QueuedMessage.t()} | {:error, term()}
-  def enqueue_steer(message_id, content_or_attrs, actor)
-      when is_integer(message_id) and is_map(actor) do
+  def enqueue_steer(message_id, content_or_attrs, actor, opts \\ [])
+      when is_integer(message_id) and is_map(actor) and is_list(opts) do
     attrs =
       case content_or_attrs do
         %{} = attrs -> attrs
@@ -73,30 +73,70 @@ defmodule IntellectualClub.Chat.QueuedMessages do
         _other -> %{}
       end
 
-    with {:ok, content, file_ids} <- normalize_contents(attrs),
-         :ok <- validate_nonempty(content, file_ids),
-         {:ok, %ChatMessage{} = preliminary} <- fetch_owned_generation(message_id, actor),
-         :ok <- validate_steering_target_state(preliminary) do
-      transact(fn ->
-        with {:ok, %Chat{} = chat} <- lock_owned_chat(preliminary.chat_id, actor),
-             {:ok, %ChatMessage{} = message} <- lock_owned_generation(message_id, actor),
-             :ok <- ensure_message_chat(message, chat),
-             :ok <- validate_steering_target_state(message) do
-          queued = enqueue_steer_for_generation_state!(message, content, file_ids, actor)
+    fallback_to_follow_up? = Keyword.get(opts, :fallback_to_follow_up?, true)
+    source_tool_call_item_id = positive_integer(Keyword.get(opts, :source_tool_call_item_id))
 
-          ChatDraft.consume(
-            chat.id,
-            content,
-            Map.get(attrs, :draft_revision),
-            actor,
-            Map.get(attrs, :draft_attachments, [])
-          )
+    record_canceled_on_terminal? =
+      Keyword.get(opts, :record_canceled_on_terminal?, false) and
+        is_integer(source_tool_call_item_id)
 
-          queued
+    allow_terminal? = fallback_to_follow_up? or record_canceled_on_terminal?
+
+    case find_by_source_tool_call_item(source_tool_call_item_id, actor) do
+      %QueuedMessage{} = existing ->
+        {:ok, existing}
+
+      nil ->
+        with {:ok, content, file_ids} <- normalize_contents(attrs),
+             :ok <- validate_nonempty(content, file_ids),
+             {:ok, %ChatMessage{} = preliminary} <- fetch_owned_generation(message_id, actor),
+             :ok <- validate_steering_target_state(preliminary, allow_terminal?) do
+          transact(fn ->
+            with {:ok, %Chat{} = chat} <- lock_owned_chat(preliminary.chat_id, actor),
+                 {:ok, %ChatMessage{} = message} <- lock_owned_generation(message_id, actor),
+                 :ok <- ensure_message_chat(message, chat) do
+              case find_by_source_tool_call_item(source_tool_call_item_id, actor) do
+                %QueuedMessage{} = existing ->
+                  existing
+
+                nil ->
+                  with :ok <- validate_steering_target_state(message, allow_terminal?) do
+                    queued =
+                      enqueue_steer_for_generation_state!(
+                        message,
+                        content,
+                        file_ids,
+                        actor,
+                        fallback_to_follow_up?: fallback_to_follow_up?,
+                        source_tool_call_item_id: source_tool_call_item_id,
+                        record_canceled_on_terminal?: record_canceled_on_terminal?
+                      )
+
+                    if match?(%QueuedMessage{status: status} when status != :canceled, queued) do
+                      ChatDraft.consume(
+                        chat.id,
+                        content,
+                        Map.get(attrs, :draft_revision),
+                        actor,
+                        Map.get(attrs, :draft_attachments, [])
+                      )
+                    end
+
+                    queued
+                  end
+              end
+            end
+          end)
+          |> recover_duplicate_steer_tool_call(source_tool_call_item_id, actor)
+          |> publish_draft_after_accept(preliminary.chat_id, actor, attrs)
         end
-      end)
-      |> publish_draft_after_accept(preliminary.chat_id, actor, attrs)
     end
+  end
+
+  @doc "Finds an owned queued steering entry previously created for `source_tool_call_item_id`."
+  @spec get_by_source_tool_call_item(integer() | nil, map()) :: QueuedMessage.t() | nil
+  def get_by_source_tool_call_item(source_tool_call_item_id, actor) when is_map(actor) do
+    find_by_source_tool_call_item(positive_integer(source_tool_call_item_id), actor)
   end
 
   defp publish_draft_after_accept({:ok, _queued} = result, chat_id, actor, attrs) do
@@ -471,18 +511,26 @@ defmodule IntellectualClub.Chat.QueuedMessages do
   end
 
   defp retry_queued_message(%QueuedMessage{kind: :steer} = preliminary, actor) do
+    fallback_to_follow_up? = preliminary.fallback_to_follow_up != false
+
     with :ok <- ensure_quarantined_steer(preliminary),
          {:ok, generation} <-
            fetch_owned_generation(preliminary.target_generation_message_id, actor),
-         :ok <- validate_steering_target_state(generation) do
+         :ok <- validate_steering_target_state(generation, fallback_to_follow_up?) do
       transact(fn ->
         with {:ok, chat} <- lock_owned_chat(preliminary.chat_id, actor),
              {:ok, message} <- lock_owned_generation(generation.id, actor),
              :ok <- ensure_message_chat(message, chat),
-             {:ok, attrs} <- steering_retry_attrs(message, chat, actor),
              {:ok, requested} <- lock_one(preliminary.id, actor),
              :ok <- ensure_quarantined_steer(requested),
-             :ok <- ensure_steering_retry_target(requested, message) do
+             :ok <- ensure_steering_retry_target(requested, message),
+             {:ok, attrs} <-
+               steering_retry_attrs(
+                 message,
+                 chat,
+                 actor,
+                 requested.fallback_to_follow_up != false
+               ) do
           requested
           |> update_steer_state!(attrs, actor)
           |> load_queue!(actor)
@@ -546,14 +594,20 @@ defmodule IntellectualClub.Chat.QueuedMessages do
     end
   end
 
-  defp steering_retry_attrs(%ChatMessage{role: :assistant, status: :generating}, _chat, _actor) do
+  defp steering_retry_attrs(
+         %ChatMessage{role: :assistant, status: :generating},
+         _chat,
+         _actor,
+         _fallback?
+       ) do
     {:ok, %{status: :pending, blocked_reason: nil, finished_at: nil}}
   end
 
   defp steering_retry_attrs(
          %ChatMessage{role: :assistant, status: status} = message,
          chat,
-         actor
+         actor,
+         true
        )
        when status in [:done, :error, :canceled] do
     destination = late_follow_up_destination(message, actor)
@@ -568,7 +622,7 @@ defmodule IntellectualClub.Chat.QueuedMessages do
     end
   end
 
-  defp steering_retry_attrs(%ChatMessage{}, _chat, _actor),
+  defp steering_retry_attrs(%ChatMessage{}, _chat, _actor, _fallback?),
     do: {:error, :generation_not_active}
 
   defp lock_retry_anchor(nil, _message, _chat, _actor), do: :ok
@@ -594,11 +648,19 @@ defmodule IntellectualClub.Chat.QueuedMessages do
     |> Ash.update!(actor: actor)
   end
 
-  defp create_queued_message!(queue_attrs, content, file_ids, actor) do
-    queued_message =
+  defp create_queued_message!(queue_attrs, content, file_ids, actor, private_attrs \\ %{}) do
+    changeset =
       QueuedMessage
       |> Ash.Changeset.for_create(:enqueue, queue_attrs, actor: actor)
-      |> Ash.create!(actor: actor)
+
+    changeset =
+      if map_size(private_attrs) == 0 do
+        changeset
+      else
+        Ash.Changeset.force_change_attributes(changeset, private_attrs)
+      end
+
+    queued_message = Ash.create!(changeset, actor: actor)
 
     content_specs(content, file_ids)
     |> Enum.with_index(1)
@@ -857,18 +919,27 @@ defmodule IntellectualClub.Chat.QueuedMessages do
     end
   end
 
-  defp validate_steering_target_state(%ChatMessage{role: :assistant, status: status})
-       when status in [:generating, :done, :error, :canceled],
+  defp validate_steering_target_state(%ChatMessage{role: :assistant, status: :generating}, _fallback?),
+    do: :ok
+
+  defp validate_steering_target_state(%ChatMessage{role: :assistant, status: status}, true)
+       when status in [:done, :error, :canceled],
        do: :ok
 
-  defp validate_steering_target_state(%ChatMessage{}), do: {:error, :generation_not_active}
+  defp validate_steering_target_state(%ChatMessage{}, _fallback?),
+    do: {:error, :generation_not_active}
 
   defp enqueue_steer_for_generation_state!(
          %ChatMessage{role: :assistant, status: :generating} = message,
          content,
          file_ids,
-         actor
+         actor,
+         opts
        ) do
+    private_attrs =
+      %{fallback_to_follow_up: Keyword.get(opts, :fallback_to_follow_up?, true)}
+      |> maybe_put_source_tool_call_item_id(Keyword.get(opts, :source_tool_call_item_id))
+
     create_queued_message!(
       %{
         chat_id: message.chat_id,
@@ -877,7 +948,8 @@ defmodule IntellectualClub.Chat.QueuedMessages do
       },
       content,
       file_ids,
-      actor
+      actor,
+      private_attrs
     )
   end
 
@@ -885,39 +957,112 @@ defmodule IntellectualClub.Chat.QueuedMessages do
          %ChatMessage{role: :assistant, status: status} = message,
          content,
          file_ids,
-         actor
+         actor,
+         opts
        )
        when status in [:done, :error, :canceled] do
-    destination = late_follow_up_destination(message, actor)
+    cond do
+      Keyword.get(opts, :fallback_to_follow_up?, true) ->
+        destination = late_follow_up_destination(message, actor)
 
-    queued_message =
-      create_queued_message!(
-        %{
-          chat_id: destination.chat_id,
-          kind: :follow_up,
-          anchor_message_id: destination.anchor_message_id
-        },
-        content,
-        file_ids,
-        actor
-      )
+        queued_message =
+          create_queued_message!(
+            %{
+              chat_id: destination.chat_id,
+              kind: :follow_up,
+              anchor_message_id: destination.anchor_message_id
+            },
+            content,
+            file_ids,
+            actor
+          )
 
-    case destination.status do
-      :pending ->
-        queued_message
+        case destination.status do
+          :pending ->
+            queued_message
 
-      :blocked ->
-        queued_message
-        |> update_state!(
-          %{status: :blocked, blocked_reason: destination.blocked_reason, finished_at: nil},
-          actor
+          :blocked ->
+            queued_message
+            |> update_state!(
+              %{status: :blocked, blocked_reason: destination.blocked_reason, finished_at: nil},
+              actor
+            )
+            |> load_queue!(actor)
+        end
+
+      Keyword.get(opts, :record_canceled_on_terminal?, false) and
+          is_integer(Keyword.get(opts, :source_tool_call_item_id)) ->
+        private_attrs = %{
+          status: :canceled,
+          finished_at: DateTime.utc_now(),
+          fallback_to_follow_up: false,
+          source_tool_call_item_id: Keyword.get(opts, :source_tool_call_item_id)
+        }
+
+        create_queued_message!(
+          %{
+            chat_id: message.chat_id,
+            kind: :steer,
+            target_generation_message_id: message.id
+          },
+          content,
+          file_ids,
+          actor,
+          private_attrs
         )
-        |> load_queue!(actor)
+
+      true ->
+        {:error, :generation_not_active}
     end
   end
 
-  defp enqueue_steer_for_generation_state!(%ChatMessage{}, _content, _file_ids, _actor),
+  defp enqueue_steer_for_generation_state!(%ChatMessage{}, _content, _file_ids, _actor, _opts),
     do: {:error, :generation_not_active}
+
+  defp maybe_put_source_tool_call_item_id(map, id) when is_integer(id) and id > 0,
+    do: Map.put(map, :source_tool_call_item_id, id)
+
+  defp maybe_put_source_tool_call_item_id(map, _other), do: map
+
+  defp positive_integer(value) when is_integer(value) and value > 0, do: value
+  defp positive_integer(_value), do: nil
+
+  defp find_by_source_tool_call_item(nil, _actor), do: nil
+
+  defp find_by_source_tool_call_item(source_tool_call_item_id, actor)
+       when is_integer(source_tool_call_item_id) and source_tool_call_item_id > 0 do
+    QueuedMessage
+    |> Ash.Query.filter(source_tool_call_item_id == ^source_tool_call_item_id)
+    |> Ash.Query.limit(1)
+    |> Ash.Query.load(contents: [:file])
+    |> Ash.read_one(actor: actor)
+    |> case do
+      {:ok, %QueuedMessage{} = queued} -> queued
+      _other -> nil
+    end
+  end
+
+  defp recover_duplicate_steer_tool_call({:ok, _queued} = ok, _id, _actor), do: ok
+
+  defp recover_duplicate_steer_tool_call({:error, error}, source_tool_call_item_id, actor)
+       when is_integer(source_tool_call_item_id) and source_tool_call_item_id > 0 do
+    if duplicate_steer_constraint_error?(error) do
+      case find_by_source_tool_call_item(source_tool_call_item_id, actor) do
+        %QueuedMessage{} = existing -> {:ok, existing}
+        nil -> {:error, error}
+      end
+    else
+      {:error, error}
+    end
+  end
+
+  defp recover_duplicate_steer_tool_call(other, _id, _actor), do: other
+
+  defp duplicate_steer_constraint_error?(error) do
+    error
+    |> inspect()
+    |> String.contains?("chat_queued_messages_unique_source_tool_call_item_id_index")
+  end
 
   defp late_follow_up_destination(%ChatMessage{status: :done} = message, actor) do
     checkpoint =

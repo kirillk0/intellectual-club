@@ -1397,10 +1397,10 @@ defmodule IntellectualClubWeb.Bff.ChatStateTest do
       assert tool_payload["id"] == chat_tool.id
       assert tool_payload["name"] == "Chat Tool"
       assert tool_payload["type"] == "native-web-search"
-      assert hd(payload["active_tool_bindings"])["background_functions_unavailable"] == false
+      refute Map.has_key?(hd(payload["active_tool_bindings"]), "background_functions_unavailable")
     end
 
-    test "marks bindings with gated background functions", %{
+    test "does not mark bindings with background functions unavailable without Agent Management", %{
       conn: conn
     } do
       %{user: actor, password: password} = user_fixture()
@@ -1472,61 +1472,12 @@ defmodule IntellectualClubWeb.Bff.ChatStateTest do
       assert [
                %{
                  "alias" => "outlet",
-                 "background_functions_unavailable" => true,
                  "tool_instance" => %{"id" => outlet_id}
                }
              ] = payload["active_tool_bindings"]
 
       assert outlet_id == outlet.id
-
-      status_provider =
-        ToolInstance
-        |> Ash.Changeset.for_create(
-          :create,
-          %{
-            type: "native-agent-management",
-            name: "Background status provider",
-            alias: "agent",
-            config: %{},
-            secrets: %{}
-          },
-          actor: actor
-        )
-        |> Ash.create!()
-
-      ToolFunction
-      |> Ash.Changeset.for_create(
-        :create,
-        %{
-          tool_instance_id: status_provider.id,
-          name: "check_background_task_status",
-          description: "Check a background task.",
-          parameters_schema: %{"type" => "object", "properties" => %{}},
-          enabled: true
-        },
-        actor: actor
-      )
-      |> Ash.create!()
-
-      ChatToolBinding
-      |> Ash.Changeset.for_create(
-        :create,
-        %{chat_id: chat.id, tool_instance_id: status_provider.id, enabled: true, sequence: 1},
-        actor: actor
-      )
-      |> Ash.create!()
-
-      refreshed_payload =
-        conn
-        |> recycle()
-        |> sign_in_conn(actor.username, password)
-        |> get(~p"/api/bff/chat-state/#{chat.id}/settings")
-        |> json_response(200)
-
-      refute Enum.any?(
-               refreshed_payload["active_tool_bindings"],
-               & &1["background_functions_unavailable"]
-             )
+      refute Map.has_key?(hd(payload["active_tool_bindings"]), "background_functions_unavailable")
     end
   end
 

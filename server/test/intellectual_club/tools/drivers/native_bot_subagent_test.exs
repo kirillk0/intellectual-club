@@ -11,19 +11,30 @@ defmodule IntellectualClub.Tools.Drivers.NativeBotSubagentTest do
   require Ash.Query
 
   describe "function catalog" do
-    test "exposes spawn enabled and spawn_background disabled by default" do
+    test "exposes spawn enabled and background/follow-up/steer functions disabled by default" do
       %{user: actor} = user_fixture()
       tool_instance = create_bot_subagent_tool!(actor, create_bot!(actor))
 
       functions = NativeBotSubagent.fixed_functions(tool_instance)
-      assert Enum.map(functions, & &1["name"]) == ["spawn", "spawn_background"]
+
+      assert Enum.map(functions, & &1["name"]) == [
+               "spawn",
+               "spawn_background",
+               "followup_subchat",
+               "followup_subchat_background",
+               "steer_subchat"
+             ]
 
       assert Enum.map(functions, &{&1["enabled"], &1["enabled_by_default"]}) == [
                {true, true},
+               {false, false},
+               {false, false},
+               {false, false},
                {false, false}
              ]
 
-      for function <- functions do
+      for name <- ["spawn", "spawn_background"] do
+        function = Enum.find(functions, &(&1["name"] == name))
         assert function["schema"]["required"] == ["brief", "prompt"]
         assert function["schema"]["additionalProperties"] == false
         assert function["schema"]["properties"]["prompt"]["type"] == "string"
@@ -35,13 +46,26 @@ defmodule IntellectualClub.Tools.Drivers.NativeBotSubagentTest do
 
       spawn_background = Enum.find(functions, &(&1["name"] == "spawn_background"))
       assert spawn_background["is_background_function"] == true
-      assert String.contains?(spawn_background["description"], "background task id")
+      assert String.contains?(spawn_background["description"], "chat:<id>")
+
+      followup_bg = Enum.find(functions, &(&1["name"] == "followup_subchat_background"))
+      assert followup_bg["is_background_function"] == true
+
+      steer = Enum.find(functions, &(&1["name"] == "steer_subchat"))
+      assert steer["requires_background_on_instance"] == true
 
       metadata = DriverMetadata.for_type("native-bot-subagent")
       assert metadata["title"] == "Bot Subagent"
       assert metadata["functions_mode"] == "fixed"
       assert metadata["supports_handoff"] == false
-      assert Enum.map(metadata["fixed_functions"], & &1["enabled"]) == [true, false]
+
+      assert Enum.map(metadata["fixed_functions"], & &1["enabled"]) == [
+               true,
+               false,
+               false,
+               false,
+               false
+             ]
     end
 
     test "config schema requires a bot and shares the subchat policy keys" do
@@ -241,6 +265,9 @@ defmodule IntellectualClub.Tools.Drivers.NativeBotSubagentTest do
       unavailable = NativeBotSubagent.unavailable_functions(exhausted, child, actor)
       assert "spawn" in unavailable
       assert "spawn_background" in unavailable
+      assert "followup_subchat" in unavailable
+      assert "followup_subchat_background" in unavailable
+      assert "steer_subchat" in unavailable
 
       one_level = create_bot_subagent_tool!(actor, bot, %{"nested_subchats_limit" => 1})
       assert NativeBotSubagent.unavailable_functions(one_level, child, actor) == []

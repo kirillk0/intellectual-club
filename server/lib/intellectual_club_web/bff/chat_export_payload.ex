@@ -594,9 +594,7 @@ defmodule IntellectualClubWeb.Bff.ChatExportPayload do
               alias: to_string(Map.get(binding, :alias) || ""),
               source: atom_string(Map.get(binding, :source)),
               sequence: Map.get(binding, :sequence) || 0,
-              enabled: true,
-              background_functions_unavailable:
-                Map.get(binding, :background_functions_unavailable) == true
+              enabled: true
             }
           ]
 

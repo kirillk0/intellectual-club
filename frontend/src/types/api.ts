@@ -285,7 +285,6 @@ export type ActiveToolBinding = {
   alias: string;
   sequence: number;
   tool_instance_id: number;
-  background_functions_unavailable?: boolean;
   tool_instance?: ToolInstanceOption | null;
 };
 
@@ -443,7 +442,6 @@ export type ChatExportResourceRef = {
   sequence: number;
   order?: number;
   enabled: boolean;
-  background_functions_unavailable?: boolean;
 };
 
 export type ChatExportContentItem = {

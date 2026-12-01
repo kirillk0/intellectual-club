@@ -4,8 +4,6 @@ defmodule IntellectualClub.Chat.SubagentAttachmentsTest do
   import IntellectualClub.SubagentFixtures, only: [persist_receipt: 5, tool_result_items: 2]
 
   alias IntellectualClub.BackgroundTasks
-  alias IntellectualClub.BackgroundTasks.BackgroundTask
-
   alias IntellectualClub.Chat.{ChatMessage, ChatMessageContent, ChatMessageItem, ChatMessageStep}
 
   alias IntellectualClub.Chat.{ContentFiles, Subagent, Threads}
@@ -13,8 +11,8 @@ defmodule IntellectualClub.Chat.SubagentAttachmentsTest do
   alias IntellectualClub.Generation.{Lease, Persistence, ToolResult}
   alias IntellectualClub.Llm.Providers.Common.ChatHistory
   alias IntellectualClub.Llm.Providers.Responses.HistoryInput
-  alias IntellectualClub.Tools.Drivers.{NativeAgentManagement, NativeArtifactReader}
-  alias IntellectualClub.Tools.{ExecutionContext, Executor}
+  alias IntellectualClub.Tools.Drivers.NativeArtifactReader
+  alias IntellectualClub.Tools.{BackgroundTasksTool, ExecutionContext, ExecutionResult, Executor}
 
   @payload "The control word is amber-orbit."
 
@@ -171,46 +169,25 @@ defmodule IntellectualClub.Chat.SubagentAttachmentsTest do
       assert child.id == message.chat_id
     end
 
-    test "#{primitive} background results retain file access without publishing attachments on repeated checks" do
+    test "#{primitive} background results retain file access without publishing attachments on repeated waits" do
       primitive = unquote(primitive)
       %{user: actor} = user_fixture()
-      {parent, context} = parent_call!(actor, :check_background_task_status)
-      {_child, _message, step, reference} = child_answer!(actor, parent, primitive)
+      {parent, context} = parent_call!(actor, :wait)
+      {child, _message, step, _reference} = child_answer!(actor, parent, primitive)
       file = file!("background.txt", "text/plain", @payload)
       attach!(actor, step, file, 2)
+      file_id = file.external_id
+      subchat_ref = "chat:#{child.id}"
 
-      task =
-        create!(
-          BackgroundTask,
-          :create,
-          %{
-            kind: to_string(primitive),
-            adapter: to_string(primitive),
-            status: :running,
-            function_name: to_string(primitive),
-            execution_context: %{},
-            arguments: %{}
-          },
-          actor
+      bg_tools = %{BackgroundTasksTool.alias_name() => BackgroundTasksTool.builtin_marker()}
+
+      result =
+        Executor.execute_llm_tool(
+          bg_tools,
+          "background_tasks__wait",
+          %{"ids" => [subchat_ref], "timeout_seconds" => 0},
+          context
         )
-
-      assert {:ok, task} = BackgroundTasks.set_subagent_reference(task, reference)
-      assert {:ok, first} = BackgroundTasks.snapshot(task.id, nil, actor.id)
-      assert first["status"] == "completed"
-      assert [%{"file_external_id" => file_id}] = first["result"]["file_references"]
-      assert file_id == file.external_id
-
-      assert {:ok, repeated} = BackgroundTasks.snapshot(task.id, first["next_cursor"], actor.id)
-      assert repeated["progress"] == []
-      assert repeated["result"]["file_references"] == first["result"]["file_references"]
-
-      assert {:ok, result} =
-               NativeAgentManagement.execute(
-                 tool!(actor, "native-agent-management"),
-                 "check_background_task_status",
-                 %{"background_task_id" => task.id, "cursor" => first["next_cursor"]},
-                 context
-               )
 
       assert [%{file_external_id: ^file_id}] = result.file_references
       assert result.artifacts == []
@@ -222,7 +199,6 @@ defmodule IntellectualClub.Chat.SubagentAttachmentsTest do
                ContentFiles.load_payload_for_execution(file.external_id, context)
 
       assert [call] = Persistence.list_missing_tool_calls!(context.step_id)
-      assert call.name == "agent_management__check_background_task_status"
       receipt = persist_parent_receipt!(context, call, result)
       replay = persist_parent_receipt!(context, call, result)
       assert replay.item_id == receipt.item_id
@@ -253,24 +229,79 @@ defmodule IntellectualClub.Chat.SubagentAttachmentsTest do
       next_call =
         opaque_item!(actor, next_step, :tool_call, 1, %{
           "call_id" => "repeat-status",
-          "name" => "agent_management__check_background_task_status"
+          "name" => "background_tasks__wait"
         })
 
       next_context = %{context | step_id: next_step.id, tool_call_item_id: next_call.id}
 
-      assert {:ok, repeated_result} =
-               NativeAgentManagement.execute(
-                 tool!(actor, "native-agent-management"),
-                 "check_background_task_status",
-                 %{"background_task_id" => task.id, "cursor" => first["next_cursor"]},
-                 next_context
-               )
+      repeated_result =
+        Executor.execute_llm_tool(
+          bg_tools,
+          "background_tasks__wait",
+          %{"ids" => [subchat_ref], "timeout_seconds" => 0},
+          next_context
+        )
 
+      assert repeated_result.text =~ "final answer"
       assert [call] = Persistence.list_missing_tool_calls!(next_step.id)
       repeated_receipt = persist_parent_receipt!(next_context, call, repeated_result)
       assert repeated_receipt.file_references == [file.external_id]
       assert artifact_file_ids(load_message!(context.message_id, actor)) == []
     end
+  end
+
+  test "legacy background fork and spawn tasks preserve file_references and legacy artifacts on wait" do
+    %{user: actor} = user_fixture()
+    {parent, context} = parent_call!(actor, :wait)
+    ref_file = file!("ref.txt", "text/plain", @payload)
+    legacy_artifact = file!("legacy.txt", "text/plain", "Legacy payload")
+
+    task =
+      create_background_task!(actor, %{
+        kind: "spawn",
+        adapter: "test",
+        status: :running,
+        source_chat_id: parent.id,
+        function_name: "spawn",
+        arguments: %{},
+        execution_context: %{}
+      })
+
+    assert {:ok, _} =
+             BackgroundTasks.mark_completed(task, %ExecutionResult{
+               text: "Legacy spawn completed.",
+               file_references: [
+                 %{
+                   "file_external_id" => ref_file.external_id,
+                   "filename" => ref_file.filename,
+                   "mime_type" => ref_file.mime_type,
+                   "size_bytes" => ref_file.size_bytes
+                 }
+               ],
+               artifacts: [
+                 %{
+                   "file_external_id" => legacy_artifact.external_id,
+                   "filename" => legacy_artifact.filename,
+                   "mime_type" => legacy_artifact.mime_type,
+                   "size_bytes" => legacy_artifact.size_bytes
+                 }
+               ]
+             })
+
+    bg_tools = %{BackgroundTasksTool.alias_name() => BackgroundTasksTool.builtin_marker()}
+
+    result =
+      Executor.execute_llm_tool(
+        bg_tools,
+        "background_tasks__wait",
+        %{"ids" => ["task:#{task.id}"], "timeout_seconds" => 0},
+        context
+      )
+
+    ref_ids = Enum.map(result.file_references, & &1.file_external_id)
+    assert ref_file.external_id in ref_ids
+    assert legacy_artifact.external_id in ref_ids
+    assert result.artifacts == []
   end
 
   test "truncated results retain durable file access without publishing attachments" do

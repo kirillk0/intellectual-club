@@ -1,6 +1,8 @@
 defmodule IntellectualClub.Chat.SubagentTest do
   use IntellectualClub.DataCase, async: false
 
+  alias IntellectualClub.BackgroundTasks.ReadCursor
+  alias IntellectualClub.BackgroundTasks.TaskRef
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatMessage
   alias IntellectualClub.Chat.Subagent
@@ -220,7 +222,15 @@ defmodule IntellectualClub.Chat.SubagentTest do
       spawn_child =
         create_subchat!(actor, root, :spawn)
 
-      creation = ["fork", "fork_background", "spawn", "spawn_background"]
+      creation = [
+        "fork",
+        "fork_background",
+        "spawn",
+        "spawn_background",
+        "followup_subchat",
+        "followup_subchat_background",
+        "steer_subchat"
+      ]
 
       disabled =
         create_agent_tool!(actor, %{"nested_subchats_limit" => 0})
@@ -400,6 +410,193 @@ defmodule IntellectualClub.Chat.SubagentTest do
                last_message_status: :done,
                message_id: ^root_message_id
              } = Subagent.lifecycle_states([root], actor)[root.id]
+    end
+  end
+
+  describe "typed references and virtual read cursor" do
+    test "TaskRef formats and parses typed subchat and task identifiers strictly" do
+      uuid = Ash.UUID.generate()
+      assert TaskRef.format_subchat(6621) == "chat:6621"
+      assert TaskRef.format_task(uuid) == "task:#{uuid}"
+      assert TaskRef.parse("chat:6621") == {:ok, {:subchat, 6621}}
+      assert TaskRef.parse("  task:#{uuid}  ") == {:ok, {:task, uuid}}
+      assert TaskRef.parse_subchat("chat:6621") == {:ok, 6621}
+      assert TaskRef.parse_subchat("task:#{uuid}") == :error
+      assert TaskRef.parse("6621") == :error
+      assert TaskRef.parse("chat:0") == :error
+      assert TaskRef.parse("chat:abc") == :error
+      assert TaskRef.parse("task:not-a-uuid") == :error
+      assert TaskRef.parse("") == :error
+    end
+
+    test "virtual subchat cursor streams unread steps without duplication, returns final answer on re-read, and resets on retry" do
+      parent_chat_id = 1001
+      child_message_id = 2002
+
+      # Step 1 intermediate answer while running.
+      assert {"Step 1 note", :unread, false} =
+               ReadCursor.read_subchat(
+                 parent_chat_id,
+                 child_message_id,
+                 "Step 1 note",
+                 "Step 1 note",
+                 :running
+               )
+
+      # Second running poll with no new output returns empty.
+      assert {"", :empty, false} =
+               ReadCursor.read_subchat(
+                 parent_chat_id,
+                 child_message_id,
+                 "Step 1 note",
+                 "Step 1 note",
+                 :running
+               )
+
+      # Completion adds step 2; only the unread delta is returned.
+      full = "Step 1 note\n\nFinal synthesis"
+
+      assert {"\n\nFinal synthesis", :unread, false} =
+               ReadCursor.read_subchat(
+                 parent_chat_id,
+                 child_message_id,
+                 full,
+                 "Final synthesis",
+                 :completed
+               )
+
+      # Re-reading after completion (e.g. after parent compaction) returns only the final step.
+      assert {"Final synthesis", :final_answer, false} =
+               ReadCursor.read_subchat(
+                 parent_chat_id,
+                 child_message_id,
+                 full,
+                 "Final synthesis",
+                 :completed
+               )
+
+      # If the prefix diverges (e.g. step auto-retry replaced text), the cursor resets safely.
+      assert {"Retried output", :unread, false} =
+               ReadCursor.read_subchat(
+                 parent_chat_id,
+                 child_message_id,
+                 "Retried output",
+                 "Retried output",
+                 :running
+               )
+    end
+
+    test "virtual cursor paginates long final re-reads without looping for both subchats and tasks" do
+      parent_chat_id = 3001
+      child_message_id = 4002
+      task_id = Ash.UUID.generate()
+
+      # Subchat: read once completely, then re-read with a 4-byte limit.
+      assert {"12345678", :unread, false} =
+               ReadCursor.read_subchat(parent_chat_id, child_message_id, "12345678", "12345678", :completed)
+
+      assert {"1234", :final_answer, true} =
+               ReadCursor.read_subchat(
+                 parent_chat_id,
+                 child_message_id,
+                 "12345678",
+                 "12345678",
+                 :completed,
+                 max_bytes: 4
+               )
+
+      assert {"5678", :final_answer, false} =
+               ReadCursor.read_subchat(
+                 parent_chat_id,
+                 child_message_id,
+                 "12345678",
+                 "12345678",
+                 :completed,
+                 max_bytes: 4
+               )
+
+      # Background task: read once completely, then re-read with a 4-byte limit.
+      snapshot = %{"status" => "completed", "result" => %{"text" => "ABCDEFGH"}}
+      assert {"ABCDEFGH", :unread, false} = ReadCursor.read_task(parent_chat_id, task_id, snapshot)
+
+      assert {"ABCD", :final_answer, true} =
+               ReadCursor.read_task(parent_chat_id, task_id, snapshot, max_bytes: 4)
+
+      assert {"EFGH", :final_answer, false} =
+               ReadCursor.read_task(parent_chat_id, task_id, snapshot, max_bytes: 4)
+    end
+
+    test "virtual task cursor drains persisted progress across pages on first read after failure" do
+      parent_chat_id = 3002
+      task_id = Ash.UUID.generate()
+
+      page1 = %{
+        "status" => "failed",
+        "progress" => [%{"text" => "stderr page 1\n"}],
+        "next_cursor" => "10",
+        "has_more_progress" => true,
+        "result" => nil
+      }
+
+      page2 = %{
+        "status" => "failed",
+        "progress" => [%{"text" => "stderr page 2\n"}],
+        "next_cursor" => "20",
+        "has_more_progress" => true,
+        "result" => nil
+      }
+
+      page3 = %{
+        "status" => "failed",
+        "progress" => [%{"text" => "stderr page 3\n"}],
+        "next_cursor" => "30",
+        "has_more_progress" => false,
+        "result" => nil
+      }
+
+      assert {"stderr page 1\n", :unread, true} = ReadCursor.read_task(parent_chat_id, task_id, page1)
+      assert ReadCursor.task_backend_cursor(parent_chat_id, task_id) == "10"
+
+      assert {"stderr page 2\n", :unread, true} = ReadCursor.read_task(parent_chat_id, task_id, page2)
+      assert ReadCursor.task_backend_cursor(parent_chat_id, task_id) == "20"
+
+      assert {"stderr page 3\n", :unread, false} = ReadCursor.read_task(parent_chat_id, task_id, page3)
+      assert ReadCursor.task_backend_cursor(parent_chat_id, task_id) == "30"
+    end
+
+    test "reconcile_inactive_lifecycle_subchats cancels generating children whose parent message is terminal" do
+      %{user: actor} = user_fixture()
+      parent_chat = create_empty_chat!(actor, subagent: false)
+
+      done_parent =
+        create_generating_message!(actor, parent_chat, user_text: "Finished", step: :waiting_provider)
+
+      set_message_status!(actor, done_parent, :done)
+
+      active_parent =
+        create_generating_message!(actor, parent_chat, user_text: "Running", step: :waiting_provider)
+
+      orphan_child_chat = create_subchat!(actor, parent_chat, :spawn)
+      live_child_chat = create_subchat!(actor, parent_chat, :spawn)
+
+      orphan_child_msg =
+        create_generating_message!(actor, orphan_child_chat,
+          user_text: "Orphan work",
+          step: :waiting_provider,
+          lifecycle_parent_message_id: done_parent.id
+        )
+
+      live_child_msg =
+        create_generating_message!(actor, live_child_chat,
+          user_text: "Live work",
+          step: :waiting_provider,
+          lifecycle_parent_message_id: active_parent.id
+        )
+
+      assert :ok = Subagent.reconcile_inactive_lifecycle_subchats()
+
+      assert Ash.get!(ChatMessage, orphan_child_msg.id, actor: actor).status == :canceled
+      assert Ash.get!(ChatMessage, live_child_msg.id, actor: actor).status == :generating
     end
   end
 

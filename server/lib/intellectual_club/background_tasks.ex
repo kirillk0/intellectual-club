@@ -15,8 +15,10 @@ defmodule IntellectualClub.BackgroundTasks do
   alias IntellectualClub.BackgroundTasks.BackgroundTaskEvent
   alias IntellectualClub.BackgroundTasks.Registry, as: AdapterRegistry
   alias IntellectualClub.BackgroundTasks.Supervisor, as: TaskSupervisor
+  alias IntellectualClub.BackgroundTasks.TaskRef
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatMessage
+  alias IntellectualClub.Chat.Subagent
   alias IntellectualClub.Generation.Lease
   alias IntellectualClub.Outlets.Runtime, as: OutletRuntime
   alias IntellectualClub.Repo
@@ -94,9 +96,9 @@ defmodule IntellectualClub.BackgroundTasks do
     actor = actor(owner_id)
 
     with {:ok, %BackgroundTask{} = task} <- fetch_owned(task_id, actor),
-         {:ok, events} <- list_events(task.id, cursor, actor) do
+         {:ok, events, has_more_progress?} <- list_events(task.id, cursor, actor) do
       {task, adapter_snapshot} = reconcile_adapter_snapshot(task, cursor)
-      base = snapshot_map(task, cursor, events)
+      base = snapshot_map(task, cursor, events, has_more_progress?)
       {:ok, merge_adapter_snapshot(base, adapter_snapshot)}
     end
   end
@@ -162,23 +164,26 @@ defmodule IntellectualClub.BackgroundTasks do
     end
   end
 
-  @spec cancel(Ecto.UUID.t(), pos_integer()) :: {:ok, map()} | {:error, :not_found | term()}
-  def cancel(task_id, owner_id)
+  @spec cancel(Ecto.UUID.t(), pos_integer(), String.t() | integer() | nil) ::
+          {:ok, map()} | {:error, :not_found | term()}
+  def cancel(task_id, owner_id, cursor \\ nil)
+
+  def cancel(task_id, owner_id, cursor)
       when is_binary(task_id) and is_integer(owner_id) and owner_id > 0 do
     actor = actor(owner_id)
 
     with {:ok, %BackgroundTask{} = task} <- fetch_owned(task_id, actor) do
       if task.status in @terminal_statuses do
-        snapshot(task.id, nil, owner_id)
+        snapshot(task.id, cursor, owner_id)
       else
         with :ok <- cancel_active_task(task) do
-          snapshot(task.id, nil, owner_id)
+          snapshot(task.id, cursor, owner_id)
         end
       end
     end
   end
 
-  def cancel(_task_id, _owner_id), do: {:error, :not_found}
+  def cancel(_task_id, _owner_id, _cursor), do: {:error, :not_found}
 
   @doc false
   @spec request_cancel_for_lifecycle_message!(pos_integer()) :: [Ecto.UUID.t()]
@@ -499,7 +504,8 @@ defmodule IntellectualClub.BackgroundTasks do
           |> Enum.map(& &1.id)
         end
 
-      MapSet.new(direct_ids ++ fallback_ids)
+      legacy_ids = MapSet.new(direct_ids ++ fallback_ids)
+      MapSet.union(legacy_ids, Subagent.active_background_root_chat_ids(parent_chat_ids))
     end
   end
 
@@ -929,6 +935,7 @@ defmodule IntellectualClub.BackgroundTasks do
   @doc "Recovers queued work and reconciles running work after backend startup."
   @spec recover() :: :ok
   def recover do
+    _ = Subagent.reconcile_inactive_lifecycle_subchats()
     tasks = active_tasks()
     lifecycle_messages = lifecycle_messages_by_id(tasks)
 
@@ -946,6 +953,7 @@ defmodule IntellectualClub.BackgroundTasks do
   @doc "Reaps active durable tasks whose local worker disappeared."
   @spec reap_lost_workers() :: :ok | {:error, term()}
   def reap_lost_workers do
+    _ = Subagent.reconcile_inactive_lifecycle_subchats()
     tasks = active_tasks()
     lifecycle_messages = lifecycle_messages_by_id(tasks)
 
@@ -1078,10 +1086,12 @@ defmodule IntellectualClub.BackgroundTasks do
 
   defp launch_result(task, _owner_id) do
     status = Atom.to_string(task.status)
+    ref_id = TaskRef.format_task(task.id)
 
     %ExecutionResult{
-      text: "Background task #{task.id} is #{status}.",
+      text: "Started #{ref_id}.",
       raw: %{
+        "task_id" => ref_id,
         "background_task_id" => task.id,
         "kind" => task.kind,
         "status" => status
@@ -1101,35 +1111,43 @@ defmodule IntellectualClub.BackgroundTasks do
   defp list_events(task_id, cursor, actor) do
     cursor_id = cursor_id(cursor)
 
-    events =
+    fetched =
       BackgroundTaskEvent
       |> Ash.Query.filter(background_task_id == ^task_id and id > ^cursor_id)
       |> Ash.Query.sort(id: :asc)
-      |> Ash.Query.limit(@event_page_size)
+      |> Ash.Query.limit(@event_page_size + 1)
       |> Ash.read!(actor: actor)
-      |> take_event_page()
 
-    {:ok, events}
+    {events, has_more?} = take_event_page(fetched)
+
+    {:ok, events, has_more?}
   rescue
     exception -> {:error, exception}
   end
 
   defp take_event_page(events) when is_list(events) do
-    events
-    |> Enum.reduce_while({[], 0}, fn event, {selected, bytes} ->
-      event_bytes = Kernel.max(event.byte_size || byte_size(event.data || ""), 0)
+    page_candidates = Enum.take(events, @event_page_size)
+    extra_beyond_limit? = length(events) > @event_page_size
 
-      if selected != [] and bytes + event_bytes > @event_page_max_bytes do
-        {:halt, {selected, bytes}}
-      else
-        {:cont, {[event | selected], bytes + event_bytes}}
-      end
-    end)
-    |> elem(0)
-    |> Enum.reverse()
+    selected =
+      page_candidates
+      |> Enum.reduce_while({[], 0}, fn event, {selected, bytes} ->
+        event_bytes = Kernel.max(event.byte_size || byte_size(event.data || ""), 0)
+
+        if selected != [] and bytes + event_bytes > @event_page_max_bytes do
+          {:halt, {selected, bytes}}
+        else
+          {:cont, {[event | selected], bytes + event_bytes}}
+        end
+      end)
+      |> elem(0)
+      |> Enum.reverse()
+
+    has_more? = extra_beyond_limit? or length(selected) < length(page_candidates)
+    {selected, has_more?}
   end
 
-  defp snapshot_map(task, cursor, events) do
+  defp snapshot_map(task, cursor, events, has_more_progress?) do
     next_cursor =
       case List.last(events) do
         %BackgroundTaskEvent{id: id} -> Integer.to_string(id)
@@ -1151,6 +1169,7 @@ defmodule IntellectualClub.BackgroundTasks do
             "text" => event.data
           }
         end),
+      "has_more_progress" => has_more_progress?,
       "next_cursor" => next_cursor,
       "result" => snapshot_result(task),
       "error" => task.error,
@@ -1213,6 +1232,7 @@ defmodule IntellectualClub.BackgroundTasks do
   defp adapter_snapshot_view(extra) when is_map(extra) do
     Map.take(extra, [
       "progress",
+      "has_more_progress",
       "next_cursor",
       "url",
       "status_detail",
@@ -1837,6 +1857,8 @@ defmodule IntellectualClub.BackgroundTasks do
   end
 
   defp cancel_active_tasks_for_lifecycle_message(message_id) when is_integer(message_id) do
+    _ = Subagent.cancel_for_lifecycle_message(message_id)
+
     BackgroundTask
     |> Ash.Query.filter(
       (lifecycle_message_id == ^message_id or

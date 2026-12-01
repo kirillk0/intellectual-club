@@ -23,6 +23,7 @@ defmodule IntellectualClub.Chat.QueuedMessage do
       reference(:user_message, on_delete: :nilify)
       reference(:assistant_message, on_delete: :nilify)
       reference(:steering_item, on_delete: :nilify)
+      reference(:source_tool_call_item, on_delete: :nilify)
     end
 
     check_constraints do
@@ -70,6 +71,12 @@ defmodule IntellectualClub.Chat.QueuedMessage do
         unique: true,
         where: "steering_item_id IS NOT NULL"
       )
+
+      index([:source_tool_call_item_id],
+        name: "chat_queued_messages_unique_source_tool_call_item_id_index",
+        unique: true,
+        where: "source_tool_call_item_id IS NOT NULL"
+      )
     end
   end
 
@@ -106,6 +113,12 @@ defmodule IntellectualClub.Chat.QueuedMessage do
       allow_nil?(false)
       default(0)
       constraints(min: 0)
+    end
+
+    attribute :fallback_to_follow_up, :boolean do
+      allow_nil?(false)
+      default(true)
+      public?(false)
     end
 
     attribute :finished_at, :utc_datetime_usec do
@@ -150,6 +163,11 @@ defmodule IntellectualClub.Chat.QueuedMessage do
       allow_nil?: true,
       attribute_type: :integer,
       public?: true
+
+    belongs_to :source_tool_call_item, IntellectualClub.Chat.ChatMessageItem,
+      allow_nil?: true,
+      attribute_type: :integer,
+      public?: false
 
     has_many :contents, IntellectualClub.Chat.QueuedMessageContent do
       destination_attribute(:queued_message_id)

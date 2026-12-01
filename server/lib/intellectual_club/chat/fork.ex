@@ -7,6 +7,7 @@ defmodule IntellectualClub.Chat.Fork do
 
   alias IntellectualClub.Accounts.User
   alias IntellectualClub.BackgroundTasks.BackgroundTask
+  alias IntellectualClub.BackgroundTasks.TaskRef
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatMessage
   alias IntellectualClub.Chat.ChatMessageItem
@@ -45,7 +46,10 @@ defmodule IntellectualClub.Chat.Fork do
       when is_binary(brief) and is_binary(prompt) do
     with {:ok, reference} <- start_or_resume(tool_instance, brief, prompt, context, actor),
          {:ok, snapshot} <- await_snapshot(reference, actor),
-         result = Subagent.sync_execution_result_from_snapshot(snapshot, actor) do
+         result =
+           Subagent.sync_execution_result_from_snapshot(snapshot, actor,
+             parent_chat_id: context.chat_id
+           ) do
       {:ok, result}
     else
       {:error, {:fork_result, message}} ->
@@ -57,6 +61,53 @@ defmodule IntellectualClub.Chat.Fork do
   end
 
   def create_and_run(_tool_instance, _brief, _prompt, _context, _actor),
+    do: {:error, :invalid_fork_context}
+
+  @doc """
+  Starts a background linked fork subchat and returns immediately with its `"chat:<id>"` handle.
+  """
+  @spec start_background(ToolInstance.t(), String.t(), String.t(), ExecutionContext.t(), User.t()) ::
+          {:ok, ExecutionResult.t()} | {:error, term()}
+  def start_background(
+        %ToolInstance{} = tool_instance,
+        brief,
+        prompt,
+        %ExecutionContext{} = context,
+        %User{} = actor
+      )
+      when is_binary(brief) and is_binary(prompt) do
+    lifecycle_parent_message_id = context.assistant_message_id || context.message_id
+
+    with {:ok, reference} <-
+           start_or_resume(tool_instance, brief, prompt, context, actor,
+             lifecycle_parent_message_id: lifecycle_parent_message_id
+           ) do
+      ref_id = TaskRef.format_subchat(reference.chat_id)
+
+      {:ok,
+       %ExecutionResult{
+         text: "Started #{ref_id} (fork).",
+         raw: %{
+           "subchat_id" => ref_id,
+           "chat_id" => reference.chat_id,
+           "generation_message_id" => reference.generation_message_id,
+           "kind" => "fork",
+           "status" => "running",
+           "url" => reference.url
+         },
+         media: [],
+         artifacts: []
+       }}
+    else
+      {:error, {:fork_result, message}} ->
+        {:ok, Subagent.error_result(message)}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  def start_background(_tool_instance, _brief, _prompt, _context, _actor),
     do: {:error, :invalid_fork_context}
 
   @doc """
@@ -579,7 +630,9 @@ defmodule IntellectualClub.Chat.Fork do
         chat = create_target_chat!(source_context, context.tool_call_item_id, actor)
         ChatSettingsCopy.copy_bindings!(source_context.source.id, chat.id, actor)
 
-        message =
+        lifecycle_parent_message_id = Keyword.get(opts, :lifecycle_parent_message_id)
+
+        message_changeset =
           ChatMessage
           |> Ash.Changeset.for_create(
             :create_generating_assistant,
@@ -591,7 +644,19 @@ defmodule IntellectualClub.Chat.Fork do
             },
             actor: actor
           )
-          |> Ash.create!(actor: actor)
+
+        message_changeset =
+          if is_integer(lifecycle_parent_message_id) and lifecycle_parent_message_id > 0 do
+            Ash.Changeset.force_change_attribute(
+              message_changeset,
+              :lifecycle_parent_message_id,
+              lifecycle_parent_message_id
+            )
+          else
+            message_changeset
+          end
+
+        message = Ash.create!(message_changeset, actor: actor)
 
         # The source request is never repaired. Pin its exact inherited images while
         # creating the child's final compact request and step in this transaction.

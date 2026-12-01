@@ -10,6 +10,7 @@ defmodule IntellectualClub.Chat.Spawn do
 
   alias IntellectualClub.Accounts.User
   alias IntellectualClub.BackgroundTasks.BackgroundTask
+  alias IntellectualClub.BackgroundTasks.TaskRef
   alias IntellectualClub.Bots.Bot
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatMessage
@@ -51,12 +52,57 @@ defmodule IntellectualClub.Chat.Spawn do
       when is_binary(brief) and is_binary(prompt) do
     with {:ok, reference} <- start_or_resume(tool_instance, brief, prompt, context, actor),
          {:ok, snapshot} <- Subagent.await_snapshot(reference, actor),
-         result = Subagent.sync_execution_result_from_snapshot(snapshot, actor) do
+         result =
+           Subagent.sync_execution_result_from_snapshot(snapshot, actor,
+             parent_chat_id: context.chat_id
+           ) do
       {:ok, result}
     end
   end
 
   def create_and_run(_tool_instance, _brief, _prompt, _context, _actor),
+    do: {:error, :invalid_spawn_context}
+
+  @doc """
+  Starts a background spawned subchat and returns immediately with its `"chat:<id>"` handle.
+  """
+  @spec start_background(ToolInstance.t(), String.t(), String.t(), ExecutionContext.t(), User.t()) ::
+          {:ok, ExecutionResult.t()} | {:error, term()}
+  def start_background(
+        %ToolInstance{} = tool_instance,
+        brief,
+        prompt,
+        %ExecutionContext{} = context,
+        %User{} = actor
+      )
+      when is_binary(brief) and is_binary(prompt) do
+    lifecycle_parent_message_id = context.assistant_message_id || context.message_id
+
+    with {:ok, reference} <-
+           start_or_resume(tool_instance, brief, prompt, context, actor,
+             lifecycle_parent_message_id: lifecycle_parent_message_id
+           ) do
+      ref_id = TaskRef.format_subchat(reference.chat_id)
+
+      {:ok,
+       %ExecutionResult{
+         text: "Started #{ref_id} (spawn).",
+         raw: %{
+           "subchat_id" => ref_id,
+           "chat_id" => reference.chat_id,
+           "generation_message_id" => reference.generation_message_id,
+           "prompt_message_id" => reference.prompt_message_id,
+           "kind" => "spawn",
+           "status" => "running",
+           "url" => reference.url
+         },
+         media: [],
+         artifacts: []
+       }}
+    end
+  end
+
+  def start_background(_tool_instance, _brief, _prompt, _context, _actor),
     do: {:error, :invalid_spawn_context}
 
   @spec start_or_resume(
@@ -265,7 +311,8 @@ defmodule IntellectualClub.Chat.Spawn do
               generation_context =
                 GenerationContext.build!(chat.id,
                   actor: actor,
-                  parent_id: prompt_message.id
+                  parent_id: prompt_message.id,
+                  lifecycle_parent_message_id: Keyword.get(opts, :lifecycle_parent_message_id)
                 )
 
               %{

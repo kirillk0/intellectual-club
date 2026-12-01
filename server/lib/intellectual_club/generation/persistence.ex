@@ -1003,6 +1003,20 @@ defmodule IntellectualClub.Generation.Persistence do
     }
   end
 
+  @doc "Returns whether `message_id` has a durable lifecycle cancellation request pending."
+  @spec lifecycle_cancel_requested?(pos_integer()) :: boolean()
+  def lifecycle_cancel_requested?(message_id) when is_integer(message_id) and message_id > 0 do
+    ChatMessage
+    |> Ash.Query.filter(id == ^message_id)
+    |> Ash.Query.select([:id, :lifecycle_cancel_requested])
+    |> Ash.Query.limit(1)
+    |> Ash.read_one!(authorize?: false)
+    |> case do
+      %ChatMessage{lifecycle_cancel_requested: true} -> true
+      _other -> false
+    end
+  end
+
   def list_generating_messages_for_resume! do
     ChatMessage
     |> Ash.Query.filter(status == :generating)

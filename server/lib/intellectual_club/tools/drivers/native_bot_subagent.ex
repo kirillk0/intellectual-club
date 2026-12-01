@@ -11,7 +11,6 @@ defmodule IntellectualClub.Tools.Drivers.NativeBotSubagent do
   @behaviour IntellectualClub.Tools.Driver
 
   alias IntellectualClub.Accounts.User
-  alias IntellectualClub.BackgroundTasks
   alias IntellectualClub.Bots.Bot
   alias IntellectualClub.Chat.Spawn, as: AgentSpawn
   alias IntellectualClub.Chat.Subagent
@@ -20,7 +19,13 @@ defmodule IntellectualClub.Tools.Drivers.NativeBotSubagent do
   alias IntellectualClub.Tools.ExecutionContext
   alias IntellectualClub.Tools.ToolInstance
 
-  @function_names ["spawn", "spawn_background"]
+  @function_names [
+    "spawn",
+    "spawn_background",
+    "followup_subchat",
+    "followup_subchat_background",
+    "steer_subchat"
+  ]
 
   @impl true
   def type, do: "native-bot-subagent"
@@ -174,13 +179,14 @@ defmodule IntellectualClub.Tools.Drivers.NativeBotSubagent do
         "name" => "spawn_background",
         "description" =>
           "Start a linked subagent chat run by the configured bot without waiting for it " <>
-            "to finish. Save the returned background task id and check it explicitly.",
+            "to finish. Save the returned \"chat:<id>\" handle and use background_tasks__wait " <>
+            "to check progress and retrieve the answer.",
         "schema" => spawn_schema(),
         "is_background_function" => true,
         "enabled" => false,
         "enabled_by_default" => false
       }
-    ]
+    ] ++ SubagentArguments.management_fixed_functions()
   end
 
   @impl true
@@ -234,7 +240,8 @@ defmodule IntellectualClub.Tools.Drivers.NativeBotSubagent do
       when is_map(args) do
     with {:ok, brief, prompt} <- SubagentArguments.parse(args, "spawn"),
          :ok <- Subagent.preflight_creation_allowed(tool_instance, context),
-         {:ok, result} <- BackgroundTasks.start_spawn(tool_instance, brief, prompt, context) do
+         {:ok, actor} <- required_actor(context),
+         {:ok, result} <- AgentSpawn.start_background(tool_instance, brief, prompt, context, actor) do
       {:ok, result}
     else
       {:error, reason} -> {:error, error_message(reason)}
@@ -243,6 +250,68 @@ defmodule IntellectualClub.Tools.Drivers.NativeBotSubagent do
 
   def execute(%ToolInstance{} = _tool_instance, "spawn_background", _args, _context) do
     {:error, "Background spawn requires generation execution context."}
+  end
+
+  def execute(
+        %ToolInstance{} = tool_instance,
+        "followup_subchat",
+        args,
+        %ExecutionContext{} = context
+      )
+      when is_map(args) do
+    with {:ok, subchat_id, prompt} <- SubagentArguments.parse_followup(args, "followup_subchat"),
+         {:ok, actor} <- required_actor(context),
+         {:ok, result} <- Subagent.followup(tool_instance, subchat_id, prompt, context, actor) do
+      {:ok, result}
+    else
+      {:error, reason} -> {:error, error_message(reason)}
+    end
+  end
+
+  def execute(%ToolInstance{} = _tool_instance, "followup_subchat", _args, _context) do
+    {:error, "Subchat follow-up requires generation execution context."}
+  end
+
+  def execute(
+        %ToolInstance{} = tool_instance,
+        "followup_subchat_background",
+        args,
+        %ExecutionContext{} = context
+      )
+      when is_map(args) do
+    with {:ok, subchat_id, prompt} <-
+           SubagentArguments.parse_followup(args, "followup_subchat_background"),
+         {:ok, actor} <- required_actor(context),
+         {:ok, result} <-
+           Subagent.followup_background(tool_instance, subchat_id, prompt, context, actor) do
+      {:ok, result}
+    else
+      {:error, reason} -> {:error, error_message(reason)}
+    end
+  end
+
+  def execute(%ToolInstance{} = _tool_instance, "followup_subchat_background", _args, _context) do
+    {:error, "Background subchat follow-up requires generation execution context."}
+  end
+
+  def execute(
+        %ToolInstance{} = tool_instance,
+        "steer_subchat",
+        args,
+        %ExecutionContext{} = context
+      )
+      when is_map(args) do
+    with {:ok, subchat_id, message} <- SubagentArguments.parse_steer(args),
+         {:ok, actor} <- required_actor(context),
+         {:ok, result} <- Subagent.steer(tool_instance, subchat_id, message, context, actor) do
+      {:ok, result}
+    else
+      {:error, reason} -> {:error, error_message(reason)}
+    end
+  end
+
+  def execute(%ToolInstance{} = _tool_instance, "steer_subchat", _args, _context) do
+    {:error, "Subchat steering requires generation execution context."}
   end
 
   def execute(%ToolInstance{} = _tool_instance, function_name, _args, _context)

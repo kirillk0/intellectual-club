@@ -624,21 +624,36 @@ defmodule IntellectualClub.Generation.QueueCoordinator do
       queued_message.kind == :steer and queued_message.status == :pending and
         queued_message.target_generation_message_id == message.id
     end)
-    |> Enum.map(fn queued_message ->
-      update_queue!(
-        queued_message,
-        %{
-          kind: :follow_up,
-          status: terminal_follow_up_status(status),
-          blocked_reason: terminal_block_reason(status),
-          anchor_message_id: message.id,
-          target_generation_message_id: nil,
-          finished_at: nil
-        },
-        actor
-      )
+    |> Enum.reduce(0, fn queued_message, converted_count ->
+      if queued_message.fallback_to_follow_up == false do
+        update_queue!(
+          queued_message,
+          %{
+            status: :canceled,
+            blocked_reason: nil,
+            finished_at: DateTime.utc_now()
+          },
+          actor
+        )
+
+        converted_count
+      else
+        update_queue!(
+          queued_message,
+          %{
+            kind: :follow_up,
+            status: terminal_follow_up_status(status),
+            blocked_reason: terminal_block_reason(status),
+            anchor_message_id: message.id,
+            target_generation_message_id: nil,
+            finished_at: nil
+          },
+          actor
+        )
+
+        converted_count + 1
+      end
     end)
-    |> length()
   end
 
   defp apply_follow_up_boundary!(queue, message, :done, actor) do
@@ -687,13 +702,27 @@ defmodule IntellectualClub.Generation.QueueCoordinator do
   defp reanchor_checkpoint_queue!(chat, source, checkpoint, actor) do
     queue = lock_active_queue!(chat.id)
 
-    reanchored =
-      Enum.filter(queue, fn queued_message ->
+    {no_fallback_steers, reanchored} =
+      queue
+      |> Enum.filter(fn queued_message ->
         (queued_message.kind == :follow_up and queued_message.anchor_message_id == source.id) or
           (queued_message.kind == :steer and
              queued_message.blocked_reason != "steering_failed" and
              queued_message.target_generation_message_id == source.id)
       end)
+      |> Enum.split_with(&(&1.kind == :steer and &1.fallback_to_follow_up == false))
+
+    Enum.each(no_fallback_steers, fn queued_message ->
+      update_queue!(
+        queued_message,
+        %{
+          status: :canceled,
+          blocked_reason: nil,
+          finished_at: DateTime.utc_now()
+        },
+        actor
+      )
+    end)
 
     Enum.each(reanchored, fn queued_message ->
       update_queue!(

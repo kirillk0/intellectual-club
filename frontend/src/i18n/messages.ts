@@ -223,8 +223,6 @@ export const ruMessages: Record<string, string> = {
     'Добавляет в запросы явные точки кэширования промпта, если провайдер их поддерживает.',
   'Back': 'Назад',
   'Back to chats': 'Назад к чатам',
-  'Background functions are unavailable because check_background_task_status is disabled.':
-    'Фоновые функции недоступны, потому что функция check_background_task_status отключена.',
   'Base URL': 'Базовый URL',
   'Blocks': 'Блоки',
   'Bookmark': 'Закладка',
@@ -301,10 +299,14 @@ export const ruMessages: Record<string, string> = {
     'Разрешить сабагентам сжимать контекст и продолжать работу.',
   'Start a linked subagent chat with the same bot and chat settings but no copied conversation history, and wait for it to finish.':
     'Запустить связанный сабчат того же бота с теми же настройками, но без копирования истории, и дождаться завершения.',
-  'Start a linked subagent chat with an empty conversation without waiting for it to finish. Save the returned background task id and check it explicitly.':
-    'Запустить связанный сабчат с пустой историей, не дожидаясь завершения. Сохраните идентификатор фоновой задачи и проверяйте её явно.',
-  'Wait until all listed background tasks finish or the optional timeout expires, then return their current statuses. Completed, failed, and canceled tasks are finished. Use check_background_task_status to retrieve results and progress.':
-    'Дождаться завершения всех перечисленных фоновых задач или истечения необязательного таймаута и вернуть их текущие статусы. Успешно выполненные, завершившиеся с ошибкой и отменённые задачи считаются завершёнными. Для получения результатов и хода выполнения используйте check_background_task_status.',
+  'Start a linked subagent chat with an empty conversation without waiting for it to finish. Save the returned "chat:<id>" handle and use background_tasks__wait to check progress and retrieve the answer.':
+    'Запустить связанный сабчат с пустой историей, не дожидаясь завершения. Сохраните идентификатор "chat:<id>" и используйте background_tasks__wait для проверки хода и получения ответа.',
+  'Send a follow-up message to an existing finished subchat created by this tool and wait for the subagent\'s reply. Works across turns and after handoff.':
+    'Отправить уточняющее сообщение в завершённый сабчат, созданный этим инструментом, и дождаться ответа сабагента. Работает в следующих сообщениях и после handoff.',
+  'Send a follow-up message to an existing finished subchat created by this tool without waiting for it to finish. Use background_tasks__wait with the same "chat:<id>" to retrieve progress and the final answer.':
+    'Отправить уточняющее сообщение в завершённый сабчат, созданный этим инструментом, не дожидаясь завершения. Используйте background_tasks__wait с тем же "chat:<id>" для получения прогресса и итогового ответа.',
+  'Send a steering instruction to an actively running subchat created by this tool. If the subchat already finished before steering was delivered, no new turn is started and its unread final answer is returned immediately.':
+    'Отправить направляющее указание (steering) в работающий сабчат, созданный этим инструментом. Если сабчат уже завершился до доставки указания, новый ход не запускается и сразу возвращается непрочитанный итоговый ответ.',
   'Bot Subagent': 'Бот-сабагент',
   'Runs a configured bot as a subagent in a linked chat.':
     'Запускает выбранного бота как сабагента в связанном чате.',
@@ -319,8 +321,8 @@ export const ruMessages: Record<string, string> = {
     'Сколько дополнительных сабчатов может создать сабагент. 0 запрещает запускать этого бота внутри сабчатов.',
   'Start a linked subagent chat run by the configured bot with its own prompt and tools, using the selected configuration and no copied conversation history, and wait for it to finish.':
     'Запустить связанный сабчат с промптом и инструментами выбранного бота и с выбранной конфигурацией, без копирования истории, и дождаться завершения.',
-  'Start a linked subagent chat run by the configured bot without waiting for it to finish. Save the returned background task id and check it explicitly.':
-    'Запустить связанный сабчат выбранного бота, не дожидаясь завершения. Сохраните идентификатор фоновой задачи и проверяйте её явно.',
+  'Start a linked subagent chat run by the configured bot without waiting for it to finish. Save the returned "chat:<id>" handle and use background_tasks__wait to check progress and retrieve the answer.':
+    'Запустить связанный сабчат выбранного бота, не дожидаясь завершения. Сохраните идентификатор "chat:<id>" и используйте background_tasks__wait для проверки хода и получения ответа.',
   'No bot selected': 'Бот не выбран',
   'Bot is required.': 'Укажите бота.',
   'Bot is not available.': 'Бот недоступен.',
