@@ -13,7 +13,7 @@ defmodule IntellectualClub.Generation.ContextTest do
   require Ash.Query
 
   alias IntellectualClub.Accounts.UserKnowledgeBlock
-  alias IntellectualClub.Bots.{Bot, BotKnowledgeBlock}
+  alias IntellectualClub.Bots.{Bot, BotKnowledgeBlock, BotUserKnowledgeBlock}
   alias IntellectualClub.Chat.{Chat, ChatMessage, ChatMessageItem, ChatMessageStep, Threads}
   alias IntellectualClub.Files
   alias IntellectualClub.Generation.{Context, StepRequests, SystemPrompt}
@@ -22,7 +22,14 @@ defmodule IntellectualClub.Generation.ContextTest do
   alias IntellectualClub.Llm.LlmConfigurationKnowledgeBlock
   alias IntellectualClub.Outlets.Runtime
   alias IntellectualClub.Secrets.{DriverSecrets, KnowledgeBlockSecret, Secret}
-  alias IntellectualClub.Tools.{BindingResolver, BotUserToolBinding, ToolFunction}
+
+  alias IntellectualClub.Tools.{
+    BindingResolver,
+    BotUserToolBinding,
+    ExecutionContext,
+    Executor,
+    ToolFunction
+  }
 
   @missing_user_message_placeholder "<There is no user message yet, you should write first>"
   @canceled_marker "<turn_aborted>\nThe user interrupted the previous turn on purpose\n</turn_aborted>"
@@ -418,13 +425,80 @@ defmodule IntellectualClub.Generation.ContextTest do
              ]
     end
 
-    test "orders config top, bot, chat, config bottom and user blocks without rendering placeholders" do
+    test "a shared block pinned on in one chat grants its files and secrets there but not after unpublishing" do
+      %{user: owner} = user_fixture()
+      %{user: member} = user_fixture()
+      %{group: group} = user_group_fixture(%{users: [owner, member]})
+      bot = create_bot!(owner)
+      share_bot!(owner, bot, group)
+
+      block =
+        create_knowledge_block!(owner, name: "Optional reference", content: "Reference body")
+
+      binding =
+        create!(
+          BotKnowledgeBlock,
+          %{bot_id: bot.id, knowledge_block_id: block.id, shared: true, enabled: false},
+          owner
+        )
+
+      file = create_block_file!(owner, block, "reference.txt", "Referenced material")
+
+      secret =
+        create!(Secret, %{name: "Reference token", value: "never-render-this-token"}, owner)
+
+      credential =
+        create!(
+          KnowledgeBlockSecret,
+          %{knowledge_block_id: block.id, secret_id: secret.id, env_name: "REFERENCE_TOKEN"},
+          owner
+        )
+
+      custom = chat_with_input!(member, %{bot_id: bot.id}, "Use reference")
+      inheriting = create_chat!(member, bot_id: bot.id)
+
+      assert Context.prompt_snapshot!(custom.id, actor: member).prompt_blocks == []
+      pin = %{kind: "bot_block", binding_id: binding.id, enabled: true}
+      Ash.update!(custom, %{binding_overrides: [pin]}, action: :update, actor: member)
+
+      context = build!(custom, member)
+      assert context.system_prompt =~ "Reference body"
+      assert context.system_prompt =~ "REFERENCE_TOKEN"
+      refute context.system_prompt =~ "never-render-this-token"
+      assert file.external_id in context.available_file_external_ids
+      assert credential.external_id in context.available_secret_binding_external_ids
+
+      original = Context.prompt_snapshot!(inheriting.id, actor: member)
+      refute original.system_prompt =~ "Reference body"
+      refute file.external_id in original.available_file_external_ids
+      refute credential.external_id in original.available_secret_binding_external_ids
+
+      binding = Ash.update!(binding, %{enabled: true}, action: :update, actor: owner)
+
+      assert Context.prompt_snapshot!(inheriting.id, actor: member).system_prompt =~
+               "Reference body"
+
+      binding = Ash.update!(binding, %{enabled: false}, action: :update, actor: owner)
+      assert Context.prompt_snapshot!(custom.id, actor: member).system_prompt =~ "Reference body"
+
+      Ash.update!(binding, %{shared: false}, action: :update, actor: owner)
+      revoked = Context.prompt_snapshot!(custom.id, actor: member)
+      refute revoked.system_prompt =~ "Reference body"
+      refute file.external_id in revoked.available_file_external_ids
+      refute credential.external_id in revoked.available_secret_binding_external_ids
+
+      assert StepRequests.request_for_step!(context.step_id, actor: member) ==
+               context.request_payload
+    end
+
+    test "orders config top, bot, personal, chat, config bottom and user blocks without rendering placeholders" do
       %{user: actor} = user_fixture()
 
-      [top, bot_block, chat_block, bottom, default_bottom, user_block] =
+      [top, bot_block, personal_block, chat_block, bottom, default_bottom, user_block] =
         for {name, content} <- [
               {"Config top", "config-top"},
               {"Bot block", "Bot says x={{x}} y={{y}} z={{z}}"},
+              {"Personal block", "My instructions for this bot"},
               {"Chat block", "Chat says x={{x}} y={{y}}"},
               {"Config bottom", "config-bottom"},
               {"Config default", "Config says x={{x}} y={{y}} z={{z}}"},
@@ -435,6 +509,13 @@ defmodule IntellectualClub.Generation.ContextTest do
 
       bot = create_bot!(actor)
       bind_bot_block!(actor, bot, bot_block, 10)
+
+      create!(
+        BotUserKnowledgeBlock,
+        %{bot_id: bot.id, knowledge_block_id: personal_block.id},
+        actor
+      )
+
       configuration = create_configuration!(actor, model_name: "demo", context_length: 1024)
       bind_config_block!(actor, configuration, top, sequence: 5, selection: :top)
       bind_config_block!(actor, configuration, bottom, sequence: 30, selection: :bottom)
@@ -448,7 +529,7 @@ defmodule IntellectualClub.Generation.ContextTest do
       snapshot = Context.prompt_snapshot!(chat.id, actor: actor)
 
       assert Regex.match?(
-               ~r/# Config top.*# Bot block.*# Chat block.*# Config bottom.*# Config default.*# User block/s,
+               ~r/# Config top.*# Bot block.*# Personal block.*# Chat block.*# Config bottom.*# Config default.*# User block/s,
                context.system_prompt
              )
 
@@ -462,16 +543,17 @@ defmodule IntellectualClub.Generation.ContextTest do
 
       assert snapshot.system_prompt == context.system_prompt
 
-      assert Enum.map(snapshot.prompt_blocks, &{&1.knowledge_block.name, &1.source}) == [
+      assert [
                {"Config top", :config},
                {"Bot block", :bot},
+               {"Personal block", _},
                {"Chat block", :chat},
                {"Config bottom", :config},
                {"Config default", :config},
                {"User block", :user}
-             ]
+             ] = Enum.map(snapshot.prompt_blocks, &{&1.knowledge_block.name, &1.source})
 
-      assert Enum.map(snapshot.prompt_blocks, & &1.prompt_order) == [0, 1, 2, 3, 4, 5]
+      assert Enum.map(snapshot.prompt_blocks, & &1.prompt_order) == Enum.to_list(0..6)
 
       assert context.messages == [
                %{"role" => "system", "content" => context.system_prompt},
@@ -902,6 +984,63 @@ defmodule IntellectualClub.Generation.ContextTest do
   end
 
   describe "tool binding resolution" do
+    test "chat choices independently select the published or personal implementation of the same alias" do
+      %{user: owner} = user_fixture()
+      %{user: member} = user_fixture()
+      %{group: group} = user_group_fixture(%{users: [owner, member]})
+      bot = create_bot!(owner)
+      share_bot!(owner, bot, group)
+      base = create_tool_instance!(owner, type: "native-game-tools", alias: "chooser")
+      base_binding = create_bot_tool_binding!(owner, bot, base, enabled: false, shared: true)
+      mine = search_tool!(member, "My lookup", "chooser")
+      mine_binding = bind_tool!(member, :user, bot, mine, %{})
+      custom = chat_with_input!(member, %{bot_id: bot.id}, "Choose")
+      inheriting = create_chat!(member, bot_id: bot.id)
+
+      turn_on = %{kind: "bot_tool", binding_id: base_binding.id, enabled: true}
+      turn_off = %{kind: "personal_tool", binding_id: mine_binding.id, enabled: false}
+
+      Ash.update!(custom, %{binding_overrides: [turn_on, turn_off]},
+        action: :update,
+        actor: member
+      )
+
+      context = build!(custom, member)
+      assert context.tool_instances_by_alias["chooser"].id == base.id
+      assert "chooser__random_select" in tool_payload_names(context)
+      refute "chooser__web_search" in tool_payload_names(context)
+
+      result =
+        Executor.execute_llm_tool(
+          context.tool_instances_by_alias,
+          "chooser__random_select",
+          %{"options" => [%{"option" => "only", "weight" => 1}]},
+          %ExecutionContext{owner_id: member.id, chat_id: custom.id}
+        )
+
+      assert result.text == "Selected option: only"
+
+      inherited = BindingResolver.resolve_for_chat(inheriting, member)
+      assert inherited.tool_instances_by_alias["chooser"].id == mine.id
+      assert "chooser__web_search" in tool_payload_names(inherited)
+
+      Ash.update!(custom, %{binding_overrides: [%{turn_off | enabled: nil}]},
+        action: :update,
+        actor: member
+      )
+
+      assert BindingResolver.resolve_for_chat(custom, member).tool_instances_by_alias["chooser"].id ==
+               mine.id
+
+      Ash.update!(custom, %{binding_overrides: [%{turn_on | enabled: false}]},
+        action: :update,
+        actor: member
+      )
+
+      assert BindingResolver.resolve_for_chat(custom, member).tool_instances_by_alias["chooser"].id ==
+               mine.id
+    end
+
     for {name, specs, winners, expected} <- [
           {"a chat binding shadows a bot binding with the same alias",
            [{:bot, :search, "web", %{sequence: 10}}, {:chat, :search, "web", %{sequence: 0}}],
@@ -942,9 +1081,9 @@ defmodule IntellectualClub.Generation.ContextTest do
           {"effective bot and chat artifact readers",
            [{:bot, :artifact, "files", %{sequence: 10}}, {:chat, :artifact, "chat_files", %{}}],
            true},
-          {"a user artifact reader overriding a per-user bot binding",
+          {"a personal artifact reader overriding a private bot binding",
            [
-             {:bot, :search, "files", %{sharing_mode: :per_user, sequence: 10}},
+             {:bot, :search, "files", %{shared: false, sequence: 10}},
              {:user, :artifact, "files", %{sequence: 1}}
            ], true},
           {"a bot artifact reader shadowed by a chat tool",

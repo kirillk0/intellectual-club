@@ -1,7 +1,7 @@
 <template>
   <div class="stack">
     <KnowledgeBlockLinksCard
-      title="Knowledge blocks"
+      :title="title ?? 'Knowledge blocks'"
       :items="items"
       :blockName="blockName"
       :blockImage="blockImage"
@@ -19,6 +19,8 @@
       @toggle="(item, enabled) => emit('set-enabled', item.id, enabled)"
     >
       <template #note>
+        <p v-if="personal" class="muted">Personal additions apply only to your chats with this bot. Changes are saved immediately.</p>
+        <p v-else class="muted">Enabled items are on by default in chats with this bot.</p>
         <div v-if="bindingsLoading" class="muted" style="margin-top: 6px">Loading…</div>
         <div v-else-if="bindingsError" class="error-text" style="margin-top: 6px">
           {{ bindingsError }}
@@ -50,6 +52,8 @@ import type { KnowledgeBlockLinkItem } from '@/features/catalogs/model/useKnowle
 import type { ImageAsset, KnowledgeBlock } from '@/types/api';
 
 const props = defineProps<{
+  title?: string;
+  personal?: boolean;
   resetKey: string | number;
   items: KnowledgeBlockLinkItem[];
   knowledgeBlocks: KnowledgeBlock[];

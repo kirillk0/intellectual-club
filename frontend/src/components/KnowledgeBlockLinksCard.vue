@@ -2,7 +2,7 @@
   <div class="stack kb-links-card">
     <div v-if="showHeader" class="flex" style="justify-content: space-between; align-items: center">
       <strong>{{ title }}</strong>
-      <div class="flex kb-links-header-actions">
+      <div v-if="showHeaderActions" class="flex kb-links-header-actions">
         <slot name="header-actions">
           <button
             class="icon-button icon-button--labeled crud-icon-button list-header-action"
@@ -36,7 +36,7 @@
       <KnowledgeBlockListItem
         v-for="(item, idx) in sortedItems"
         :key="itemKey(item, idx)"
-        :name="blockName(item.block)"
+        :name="blockName(item.block, item)"
         :image="blockImage?.(item.block)"
         :meta="blockMeta(item)"
         :version="blockVersionText(item)"
@@ -56,7 +56,14 @@
           />
         </template>
 
-        <template v-if="showActions" #actions>
+        <template v-if="slots['item-meta-extra']" #meta>
+          <slot name="item-meta-extra" :item="item"></slot>
+        </template>
+
+        <template v-if="slots['item-actions']" #actions>
+          <slot name="item-actions" :item="item"></slot>
+        </template>
+        <template v-else-if="showActions" #actions>
           <button
             class="kb-action-button"
             type="button"
@@ -117,8 +124,9 @@ const props = withDefaults(
   defineProps<{
     title: string;
     showHeader?: boolean;
+    showHeaderActions?: boolean;
     items: T[];
-    blockName: (blockId: number) => string;
+    blockName: (blockId: number, item: T) => string;
     blockImage?: (blockId: number) => ImageAsset | null;
     blockVersion?: (blockId: number) => string | undefined;
     blockTokenCount?: (blockId: number, item: T) => number | string | null | undefined;
@@ -138,6 +146,7 @@ const props = withDefaults(
   }>(),
   {
     showHeader: true,
+    showHeaderActions: true,
     emptyText: 'No blocks linked yet.',
     addLabel: 'Link existing blocks',
     addShortLabel: 'Add',

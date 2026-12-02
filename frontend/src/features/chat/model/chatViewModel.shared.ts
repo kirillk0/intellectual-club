@@ -12,7 +12,7 @@ import type {
   ActiveToolBinding,
   ToolInstanceOption,
 } from '@/types/api';
-import type { ActiveToolInstance } from '@/features/chat/types';
+import type { ActiveToolInstance, BlockSource, ChatBindingOption } from '@/features/chat/types';
 import type { ExistingChatAttachment } from '@/features/chat/attachments';
 
 export type Counters = {
@@ -31,7 +31,7 @@ export type PromptBinding = {
 
 export type PromptBlock = {
   id: number;
-  source: 'bot' | 'chat' | 'config' | 'user';
+  source: BlockSource;
   selection: 'top' | 'bottom' | null;
   sequence: number;
   prompt_order: number;
@@ -105,6 +105,7 @@ export type ChatSettingsStatePayload = {
   chat_tool_bindings: ChatToolBinding[];
   prompt_sources: {
     bot: PromptBinding[];
+    personal?: PromptBinding[];
     chat: PromptBinding[];
     configuration: PromptBinding[];
     user: PromptBinding[];
@@ -115,7 +116,7 @@ export type ChatSettingsStatePayload = {
   active_tool_instances: ActiveToolInstance[];
   active_tool_bindings: ActiveToolBinding[];
   artifact_tools_available: boolean;
-  missing_required_per_user_tool_aliases: string[];
+  binding_options: ChatBindingOption[];
   options: {
     no_bot_last_activity_at?: string | null;
     bots: Bot[];

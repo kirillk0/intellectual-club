@@ -5,6 +5,7 @@ defmodule IntellectualClub.Sharing do
 
   alias IntellectualClub.Accounts.UserGroup
   alias IntellectualClub.Bots.Bot
+  alias IntellectualClub.Bots.BotKnowledgeBlock
   alias IntellectualClub.Bots.BotShare
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatKnowledgeBlock
@@ -20,9 +21,11 @@ defmodule IntellectualClub.Sharing do
 
   require Ash.Query
 
-  @tool_modes [:shared, :per_user]
+  @max_binding_id 9_223_372_036_854_775_807
   @transaction_resources [
+    Bot,
     BotShare,
+    BotKnowledgeBlock,
     BotToolBinding,
     ChatShare,
     KnowledgeBlockShare,
@@ -44,20 +47,25 @@ defmodule IntellectualClub.Sharing do
     end
   end
 
-  def replace_bot_share_state(bot_id, group_ids, tool_modes, actor)
-      when is_integer(bot_id) and is_list(group_ids) and is_map(tool_modes) do
-    with {:ok, bot} <- fetch_owned_bot(bot_id, actor),
-         {:ok, allowed_group_ids} <- validate_group_ids(group_ids, actor),
-         {:ok, normalized_tool_modes} <- validate_tool_modes(tool_modes) do
-      transaction(fn ->
-        with :ok <- replace_bot_shares(bot, allowed_group_ids, actor),
-             :ok <- replace_bot_tool_modes(bot, normalized_tool_modes, actor) do
-          load_bot_share_state(bot, actor)
-        else
-          {:error, reason} -> {:error, reason}
-        end
-      end)
-    end
+  def replace_bot_share_state(
+        bot_id,
+        group_ids,
+        tool_sharing,
+        block_sharing,
+        actor,
+        expected_groups \\ nil
+      )
+      when is_integer(bot_id) and (is_list(group_ids) or is_nil(group_ids)) do
+    transaction(fn ->
+      with {:ok, bot} <- fetch_owned_bot(bot_id, actor, true),
+           {:ok, tools} <- validate_binding_sharing(tool_sharing, "tool_sharing"),
+           {:ok, blocks} <- validate_binding_sharing(block_sharing, "block_sharing"),
+           :ok <- replace_bot_shares(bot, group_ids, expected_groups, actor),
+           :ok <- set_binding_sharing(BotToolBinding, bot, tools, actor),
+           :ok <- set_binding_sharing(BotKnowledgeBlock, bot, blocks, actor) do
+        load_bot_share_state(bot, actor)
+      end
+    end)
   end
 
   def get_llm_configuration_share_state(configuration_id, actor)
@@ -165,12 +173,14 @@ defmodule IntellectualClub.Sharing do
 
   defp rollback_on_error(value), do: value
 
-  defp fetch_owned_bot(bot_id, actor) do
-    case Ash.get(Bot, bot_id, actor: actor) do
+  defp fetch_owned_bot(bot_id, actor, lock? \\ false) do
+    query = Bot |> Ash.Query.filter(id == ^bot_id) |> Ash.Query.select([:id, :owner_id])
+    query = if lock?, do: Ash.Query.lock(query, "FOR NO KEY UPDATE"), else: query
+
+    case Ash.read_one(query, actor: actor) do
       {:ok, %Bot{owner_id: owner_id} = bot} when owner_id == actor.id -> {:ok, bot}
       {:ok, %Bot{}} -> {:error, :forbidden}
       {:ok, nil} -> {:error, :not_found}
-      {:error, %Ash.Error.Query.NotFound{}} -> {:error, :not_found}
       {:error, error} -> {:error, error}
     end
   end
@@ -271,47 +281,31 @@ defmodule IntellectualClub.Sharing do
     end
   end
 
-  defp validate_tool_modes(tool_modes) when map_size(tool_modes) == 0, do: {:ok, %{}}
+  defp validate_binding_sharing(values, field) when is_map(values) do
+    Enum.reduce_while(values, {:ok, %{}}, fn {key, shared}, {:ok, result} ->
+      case parse_binding_id(key) do
+        id when is_integer(id) and is_boolean(shared) ->
+          {:cont, {:ok, Map.put(result, id, shared)}}
 
-  defp validate_tool_modes(tool_modes) do
-    tool_modes
-    |> Enum.reduce_while({:ok, %{}}, fn {raw_binding_id, raw_mode}, {:ok, acc} ->
-      with {:ok, binding_id} <- parse_binding_id(raw_binding_id),
-           {:ok, mode} <- parse_tool_mode(raw_mode) do
-        {:cont, {:ok, Map.put(acc, binding_id, mode)}}
-      else
-        {:error, reason} -> {:halt, {:error, reason}}
+        _other ->
+          {:halt, {:error, {:validation, "#{field} must map positive binding IDs to booleans."}}}
       end
     end)
   end
 
-  defp parse_binding_id(binding_id) when is_integer(binding_id) and binding_id > 0,
-    do: {:ok, binding_id}
+  defp validate_binding_sharing(_values, field),
+    do: {:error, {:validation, "#{field} must be an object."}}
 
-  defp parse_binding_id(binding_id) when is_binary(binding_id) do
-    case Integer.parse(binding_id) do
-      {value, ""} when value > 0 -> {:ok, value}
-      _ -> {:error, {:validation, "tool_modes must use persisted bot tool binding IDs."}}
+  defp parse_binding_id(id) when is_integer(id) and id > 0 and id <= @max_binding_id, do: id
+
+  defp parse_binding_id(id) when is_binary(id) and byte_size(id) <= 19 do
+    case Integer.parse(id) do
+      {value, ""} -> parse_binding_id(value)
+      _other -> nil
     end
   end
 
-  defp parse_binding_id(_other),
-    do: {:error, {:validation, "tool_modes must use persisted bot tool binding IDs."}}
-
-  defp parse_tool_mode(mode) when mode in @tool_modes, do: {:ok, mode}
-
-  defp parse_tool_mode(mode) when is_binary(mode) do
-    mode
-    |> String.trim()
-    |> String.to_existing_atom()
-    |> parse_tool_mode()
-  rescue
-    ArgumentError ->
-      {:error, {:validation, "tool_modes values must be shared or per_user."}}
-  end
-
-  defp parse_tool_mode(_other),
-    do: {:error, {:validation, "tool_modes values must be shared or per_user."}}
+  defp parse_binding_id(_other), do: nil
 
   defp load_bot_share_state(bot, actor) do
     shares =
@@ -320,19 +314,43 @@ defmodule IntellectualClub.Sharing do
       |> Ash.Query.sort(user_group_id: :asc)
       |> Ash.read!(actor: actor)
 
-    tool_modes =
-      BotToolBinding
-      |> Ash.Query.filter(bot_id == ^bot.id)
-      |> Ash.Query.sort(sequence: :asc, id: :asc)
-      |> Ash.read!(actor: actor)
-      |> Map.new(fn binding ->
-        {Integer.to_string(binding.id), Atom.to_string(binding.sharing_mode)}
-      end)
+    {tool_flags, tools} =
+      sharing_bindings(BotToolBinding, bot, :tool_instance, [:name, :alias], actor)
+
+    {block_flags, blocks} =
+      sharing_bindings(BotKnowledgeBlock, bot, :knowledge_block, [:name], actor)
 
     %{
       group_ids: Enum.map(shares, & &1.user_group_id),
-      tool_modes: tool_modes
+      tool_sharing: tool_flags,
+      block_sharing: block_flags,
+      tool_bindings: tools,
+      block_bindings: blocks
     }
+  end
+
+  defp sharing_bindings(resource, bot, target, fields, actor) do
+    bindings =
+      resource
+      |> Ash.Query.filter(bot_id == ^bot.id)
+      |> Ash.Query.select([:id, :enabled, :shared])
+      |> Ash.Query.sort(sequence: :asc, id: :asc)
+      |> Ash.Query.load([{target, fields}], strict?: true)
+      |> Ash.read!(actor: actor)
+
+    options =
+      Enum.map(bindings, fn binding ->
+        item = Map.get(binding, target) || %{}
+
+        %{
+          id: binding.id,
+          name: Map.get(item, :name),
+          alias: Map.get(item, :alias),
+          enabled: binding.enabled
+        }
+      end)
+
+    {Map.new(bindings, &{Integer.to_string(&1.id), &1.shared}), options}
   end
 
   defp load_llm_configuration_share_state(configuration, actor) do
@@ -390,12 +408,28 @@ defmodule IntellectualClub.Sharing do
     }
   end
 
-  defp replace_bot_shares(bot, requested_group_ids, actor) do
+  defp replace_bot_shares(_bot, nil, nil, _actor), do: :ok
+
+  defp replace_bot_shares(_bot, nil, _expected_groups, _actor),
+    do: {:error, {:validation, "expected_group_ids requires group_ids."}}
+
+  defp replace_bot_shares(bot, requested_group_ids, expected_groups, actor) do
     existing_shares =
       BotShare
       |> Ash.Query.filter(bot_id == ^bot.id)
       |> Ash.read!(actor: actor)
 
+    if expected_groups != nil and
+         MapSet.new(existing_shares, & &1.user_group_id) != MapSet.new(expected_groups) do
+      {:error, :group_conflict}
+    else
+      with {:ok, group_ids} <- validate_group_ids(requested_group_ids, actor) do
+        write_bot_shares(bot, existing_shares, group_ids, actor)
+      end
+    end
+  end
+
+  defp write_bot_shares(bot, existing_shares, requested_group_ids, actor) do
     existing_by_group_id = Map.new(existing_shares, &{&1.user_group_id, &1})
     requested_group_ids_set = MapSet.new(requested_group_ids)
 
@@ -740,34 +774,33 @@ defmodule IntellectualClub.Sharing do
 
   defp validation_message({:error, {:validation, message}}) when is_binary(message), do: message
 
-  defp replace_bot_tool_modes(_bot, tool_modes, _actor) when map_size(tool_modes) == 0, do: :ok
+  defp set_binding_sharing(_resource, _bot, flags, _actor) when map_size(flags) == 0, do: :ok
 
-  defp replace_bot_tool_modes(bot, tool_modes, actor) do
-    binding_ids = Map.keys(tool_modes)
+  defp set_binding_sharing(resource, bot, flags, actor) do
+    ids = Map.keys(flags)
 
     bindings =
-      BotToolBinding
-      |> Ash.Query.filter(bot_id == ^bot.id and id in ^binding_ids)
+      resource
+      |> Ash.Query.filter(bot_id == ^bot.id and id in ^ids)
+      |> Ash.Query.sort(id: :asc)
+      |> Ash.Query.lock("FOR UPDATE")
       |> Ash.read!(actor: actor)
 
-    if length(bindings) != length(binding_ids) do
-      {:error, {:validation, "tool_modes contains unknown bot tool bindings."}}
-    else
-      bindings
-      |> Enum.reduce_while(:ok, fn binding, :ok ->
-        mode = Map.fetch!(tool_modes, binding.id)
+    if length(bindings) == map_size(flags) do
+      Enum.reduce_while(bindings, :ok, fn binding, :ok ->
+        shared = Map.fetch!(flags, binding.id)
 
-        if binding.sharing_mode == mode do
+        if binding.shared == shared do
           {:cont, :ok}
         else
-          case binding
-               |> Ash.Changeset.for_update(:update, %{sharing_mode: mode}, actor: actor)
-               |> Ash.update() do
+          case Ash.update(binding, %{shared: shared}, action: :update, actor: actor) do
             {:ok, _binding} -> {:cont, :ok}
             {:error, error} -> {:halt, {:error, error}}
           end
         end
       end)
+    else
+      {:error, {:validation, "Unknown binding for this bot."}}
     end
   end
 end

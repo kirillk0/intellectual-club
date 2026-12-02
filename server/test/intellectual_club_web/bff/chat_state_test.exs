@@ -6,7 +6,7 @@ defmodule IntellectualClubWeb.Bff.ChatStateTest do
   use IntellectualClubWeb.ConnCase, async: true
 
   alias IntellectualClub.Accounts.UserKnowledgeBlock
-  alias IntellectualClub.Bots.Bot
+  alias IntellectualClub.Bots.{Bot, BotKnowledgeBlock, BotUserKnowledgeBlock}
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatMessage
   alias IntellectualClub.Chat.ChatMessageContent
@@ -20,7 +20,7 @@ defmodule IntellectualClubWeb.Bff.ChatStateTest do
   alias IntellectualClub.Llm.LlmConfigurationKnowledgeBlock
   alias IntellectualClub.Llm.LlmConfigurationTag
   alias IntellectualClub.TokenCounter
-  alias IntellectualClub.Tools.BotToolBinding
+  alias IntellectualClub.Tools.{BotToolBinding, BotUserToolBinding}
   alias IntellectualClub.Tools.ChatToolBinding
   alias IntellectualClub.Tools.ToolFunction
   alias IntellectualClub.Tools.ToolInstance
@@ -818,6 +818,174 @@ defmodule IntellectualClubWeb.Bff.ChatStateTest do
   end
 
   describe "GET /api/bff/chat-state/:id/settings" do
+    test "binding options distinguish inherited, pinned and shadowed rows without exposing private bindings",
+         %{conn: conn} do
+      %{user: owner} = user_fixture()
+      %{user: member} = fixture = user_fixture()
+      %{group: group} = user_group_fixture(%{users: [owner, member]})
+      bot = create_bot!(owner)
+      share = share_bot!(owner, bot, group)
+
+      default = create_knowledge_block!(owner, content: "Default instructions")
+
+      default_binding =
+        create!(
+          BotKnowledgeBlock,
+          %{bot_id: bot.id, knowledge_block_id: default.id, shared: true},
+          owner
+        )
+
+      private = create_knowledge_block!(owner, content: "Private instructions")
+
+      create!(
+        BotKnowledgeBlock,
+        %{bot_id: bot.id, knowledge_block_id: private.id, shared: false},
+        owner
+      )
+
+      addition = create_knowledge_block!(member, content: "My optional instructions")
+
+      addition_binding =
+        create!(
+          BotUserKnowledgeBlock,
+          %{bot_id: bot.id, knowledge_block_id: addition.id, enabled: false},
+          member
+        )
+
+      base_tool = create_tool_instance!(owner, type: "outlet", alias: "choice")
+
+      base_binding = create_bot_tool_binding!(owner, bot, base_tool, shared: true, enabled: false)
+      personal_tool = create_tool_instance!(member, type: "native-game-tools", alias: "choice")
+
+      personal_binding =
+        create!(BotUserToolBinding, %{bot_id: bot.id, tool_instance_id: personal_tool.id}, member)
+
+      chat = create_chat!(member, bot_id: bot.id)
+
+      conn = sign_in_conn(conn, fixture)
+      path = ~p"/api/bff/chat-state/#{chat.id}/settings"
+      initial = conn |> get(path) |> json_response(200)
+
+      assert Enum.any?(initial["binding_options"], fn row ->
+               row["binding_id"] == base_binding.id and row["kind"] == "bot_tool" and
+                 row["target"] == %{
+                   "id" => base_tool.id,
+                   "type" => base_tool.type,
+                   "type_title" => "Outlet",
+                   "outlet_online" => false
+                 } and row["name"] == base_tool.name and row["base_enabled"] == false and
+                 is_nil(row["override_enabled"]) and row["effective_enabled"] == false
+             end)
+
+      conn
+      |> json_api_patch(
+        "/api/ash/chats/#{chat.id}",
+        json_api_data("chats", %{
+          "binding_overrides" => [
+            %{"kind" => "bot_block", "binding_id" => default_binding.id, "enabled" => false},
+            %{"kind" => "personal_block", "binding_id" => addition_binding.id, "enabled" => true},
+            %{"kind" => "bot_tool", "binding_id" => base_binding.id, "enabled" => true}
+          ]
+        })
+      )
+      |> json_response(200)
+
+      payload = conn |> get(path) |> json_response(200)
+      rows = Map.new(payload["binding_options"], &{{&1["kind"], &1["binding_id"]}, &1})
+      assert map_size(rows) == 4
+
+      assert rows[{"bot_block", default_binding.id}]["target"] == %{"id" => default.id}
+      assert rows[{"personal_block", addition_binding.id}]["target"] == %{"id" => addition.id}
+
+      assert rows[{"personal_tool", personal_binding.id}]["target"] == %{
+               "id" => personal_tool.id,
+               "type" => personal_tool.type,
+               "type_title" => "Game Tools",
+               "outlet_online" => false
+             }
+
+      assert %{"base_enabled" => true, "override_enabled" => false, "effective_enabled" => false} =
+               rows[{"bot_block", default_binding.id}]
+
+      assert %{"base_enabled" => false, "override_enabled" => true, "effective_enabled" => true} =
+               rows[{"personal_block", addition_binding.id}]
+
+      assert %{
+               "base_enabled" => false,
+               "override_enabled" => true,
+               "effective_enabled" => true,
+               "shadowed" => true,
+               "alias" => "choice"
+             } = rows[{"bot_tool", base_binding.id}]
+
+      assert %{
+               "base_enabled" => true,
+               "override_enabled" => nil,
+               "effective_enabled" => true,
+               "shadowed" => false
+             } = rows[{"personal_tool", personal_binding.id}]
+
+      assert Enum.map(payload["prompt_blocks"], &get_in(&1, ["knowledge_block", "id"])) == [
+               addition.id
+             ]
+
+      assert Enum.map(payload["active_tool_bindings"], & &1["tool_instance_id"]) == [
+               personal_tool.id
+             ]
+
+      assert payload["compiled_prompt_text"] =~ "My optional instructions"
+      refute payload["compiled_prompt_text"] =~ "Default instructions"
+      refute payload["compiled_prompt_text"] =~ "Private instructions"
+
+      # Relinking replaces the pin identity, not the catalog target that the card opens.
+      Ash.destroy!(base_binding, actor: owner)
+      replacement = create_bot_tool_binding!(owner, bot, base_tool, shared: true, enabled: false)
+      assert base_binding.id != replacement.id
+      refreshed = conn |> get(path) |> json_response(200)
+      relinked = Enum.find(refreshed["binding_options"], &(&1["kind"] == "bot_tool"))
+      assert relinked["binding_id"] == replacement.id
+      assert relinked["target"] == rows[{"bot_tool", base_binding.id}]["target"]
+
+      Ash.destroy!(share, actor: owner)
+      revoked = conn |> get(path) |> json_response(200)
+      assert revoked["binding_options"] == []
+      assert revoked["active_tool_bindings"] == []
+      assert revoked["prompt_blocks"] == []
+    end
+
+    test "read-only shared chat settings expose neither participant's personal bot additions", %{
+      conn: conn
+    } do
+      %{user: owner} = user_fixture()
+      %{user: viewer} = viewer_fixture = user_fixture()
+      %{group: group} = user_group_fixture(%{users: [owner, viewer]})
+      bot = create_bot!(owner)
+      config = create_configuration!(owner)
+      share_bot!(owner, bot, group)
+      share_configuration!(owner, config, group)
+      chat = create_chat!(owner, bot_id: bot.id, llm_configuration_id: config.id)
+      share_chat!(owner, chat, group)
+
+      for actor <- [owner, viewer] do
+        block = create_knowledge_block!(actor, content: "Personal instructions for #{actor.id}")
+        create!(UserKnowledgeBlock, %{knowledge_block_id: block.id}, actor)
+        create!(BotUserKnowledgeBlock, %{bot_id: bot.id, knowledge_block_id: block.id}, actor)
+        tool = create_tool_instance!(actor, type: "native-game-tools", alias: "mine")
+        create!(BotUserToolBinding, %{bot_id: bot.id, tool_instance_id: tool.id}, actor)
+      end
+
+      settings =
+        conn
+        |> sign_in_conn(viewer_fixture)
+        |> get(~p"/api/bff/chat-state/#{chat.id}/settings")
+        |> json_response(200)
+
+      assert settings["binding_options"] == []
+      assert settings["prompt_blocks"] == []
+      assert settings["active_tool_bindings"] == []
+      refute settings["compiled_prompt_text"] =~ "Personal instructions"
+    end
+
     test "includes context settings in options", %{
       conn: conn
     } do
@@ -1264,7 +1432,7 @@ defmodule IntellectualClubWeb.Bff.ChatStateTest do
           %{
             bot_id: bot.id,
             tool_instance_id: base_tool.id,
-            sharing_mode: :shared,
+            shared: true,
             enabled: true,
             sequence: 0
           },
@@ -1300,7 +1468,7 @@ defmodule IntellectualClubWeb.Bff.ChatStateTest do
         |> get(~p"/api/bff/chat-state/#{chat.id}/settings")
         |> json_response(200)
 
-      assert get_in(payload, ["missing_required_per_user_tool_aliases"]) == []
+      refute Map.has_key?(payload, "missing_required_per_user_tool_aliases")
       assert get_in(payload, ["artifact_tools_available"]) == true
 
       assert Enum.map(get_in(payload, ["chat_tool_bindings"]) || [], fn item ->
@@ -1361,7 +1529,7 @@ defmodule IntellectualClubWeb.Bff.ChatStateTest do
         %{
           bot_id: bot.id,
           tool_instance_id: bot_tool.id,
-          sharing_mode: :shared,
+          shared: true,
           enabled: true,
           sequence: 10
         },
@@ -1400,9 +1568,10 @@ defmodule IntellectualClubWeb.Bff.ChatStateTest do
       refute Map.has_key?(hd(payload["active_tool_bindings"]), "background_functions_unavailable")
     end
 
-    test "does not mark bindings with background functions unavailable without Agent Management", %{
-      conn: conn
-    } do
+    test "does not mark bindings with background functions unavailable without Agent Management",
+         %{
+           conn: conn
+         } do
       %{user: actor, password: password} = user_fixture()
       conn = sign_in_conn(conn, actor.username, password)
 

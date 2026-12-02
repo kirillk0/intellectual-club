@@ -5,6 +5,7 @@ defmodule IntellectualClub.Ownership.Changes.RequireRelatedAccessByActor do
   Supported access levels:
 
   * `:readable` - the actor must be able to read the related record
+  * `:directly_shared` - the actor must own the record or have a direct group share
   * `:writable` - the actor must be able to update or destroy the related record
   """
 
@@ -12,7 +13,9 @@ defmodule IntellectualClub.Ownership.Changes.RequireRelatedAccessByActor do
 
   alias Ash.{Changeset, Resource}
 
-  @type access_mode :: :readable | :writable
+  require Ash.Query
+
+  @type access_mode :: :readable | :writable | :directly_shared
 
   @impl true
   def change(changeset, opts, _context) do
@@ -69,7 +72,7 @@ defmodule IntellectualClub.Ownership.Changes.RequireRelatedAccessByActor do
 
   defp relationship_access_map(opts) do
     case Keyword.get(opts, :access, :writable) do
-      mode when mode in [:readable, :writable] ->
+      mode when mode in [:readable, :writable, :directly_shared] ->
         %{}
 
       %{} = access_map ->
@@ -87,7 +90,7 @@ defmodule IntellectualClub.Ownership.Changes.RequireRelatedAccessByActor do
 
   defp default_access_mode(opts) do
     case Keyword.get(opts, :access, :writable) do
-      mode when mode in [:readable, :writable] -> mode
+      mode when mode in [:readable, :writable, :directly_shared] -> mode
       %{} -> :writable
       access_list when is_list(access_list) -> :writable
       other -> raise ArgumentError, "Invalid access option: #{inspect(other)}"
@@ -105,6 +108,22 @@ defmodule IntellectualClub.Ownership.Changes.RequireRelatedAccessByActor do
   defp normalize_access(other) do
     raise ArgumentError, "Unsupported relationship access mode: #{inspect(other)}"
   end
+
+  defp accessible_by_actor?(destination, related_id, %{id: actor_id} = actor, :directly_shared)
+       when is_integer(actor_id) do
+    # Read access inherited through another bot is not a grant to delegate that
+    # resource to new recipients. Only an explicit share or ownership qualifies.
+    query =
+      Ash.Query.filter(
+        destination,
+        id == ^related_id and
+          (owner_id == ^actor_id or exists(shares.user_group.memberships, user_id == ^actor_id))
+      )
+
+    Ash.exists(query, actor: actor, authorize?: true) == {:ok, true}
+  end
+
+  defp accessible_by_actor?(_destination, _id, _actor, :directly_shared), do: false
 
   defp accessible_by_actor?(destination, related_id, actor, access) do
     case Ash.get(destination, related_id, actor: actor) do

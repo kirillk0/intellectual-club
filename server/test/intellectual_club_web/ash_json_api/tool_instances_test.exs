@@ -280,7 +280,7 @@ defmodule IntellectualClubWeb.AshJsonApi.ToolInstancesTest do
 
       function = create_tool_function!(owner, tool, name: "search", description: "Search")
       bot = create_bot!(owner)
-      create_bot_tool_binding!(owner, bot, tool, alias: "shared_tool")
+      create_bot_tool_binding!(owner, bot, tool, shared: true, alias: "shared_tool")
       share_bot!(owner, bot, group)
 
       %{owner: owner_fixture, recipient: recipient_fixture, tool: tool, function: function}

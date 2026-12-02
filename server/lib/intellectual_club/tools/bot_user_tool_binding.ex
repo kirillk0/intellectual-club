@@ -1,6 +1,6 @@
 defmodule IntellectualClub.Tools.BotUserToolBinding do
   @moduledoc """
-  A per-user tool binding override for a bot.
+  A tool added to a bot by and for one user.
   """
 
   use IntellectualClub.Resource,
@@ -96,16 +96,16 @@ defmodule IntellectualClub.Tools.BotUserToolBinding do
   end
 
   policies do
-    policy action_type(:read) do
-      authorize_if relates_to_actor_via(:owner)
-    end
-
     policy action_type(:create) do
       authorize_if actor_present()
     end
 
-    policy action_type([:update, :destroy]) do
-      authorize_if relates_to_actor_via(:owner)
+    policy action_type([:read, :update, :destroy]) do
+      authorize_if expr(
+                     owner_id == ^actor(:id) and
+                       (bot.owner_id == ^actor(:id) or
+                          exists(bot.shares.user_group.memberships, user_id == ^actor(:id)))
+                   )
     end
   end
 end

@@ -490,11 +490,11 @@ export function useChatViewModel() {
 
   const libraryDraft = useChatLibraryDraft({
     chatId,
-    readOnly: sharedReadonly,
+    readOnly: computed(() => chat.value?.id !== chatId.value || !canEdit.value),
     knowledgeBlocks,
     toolLibrary,
     stackOpen: stackNav.open,
-    reloadChat: () => loadChat({ mode: 'soft' }),
+    reloadChat: () => loadChat({ mode: 'soft', restartSettings: true }),
   });
 
   useOutletStatusPolling({
@@ -506,6 +506,9 @@ export function useChatViewModel() {
         ...contextPanel.activeToolInstances.value,
         ...contextPanel.activeToolBindings.value.flatMap((binding) => binding.tool_instance ? [binding.tool_instance] : []),
         ...toolLibrary.value.filter((tool) => chatToolIds.has(tool.id)),
+        ...(ui.rightOpen.value
+          ? libraryDraft.bindingOptions.value.flatMap(({ target }) => 'type' in target ? [target] : [])
+          : []),
       ];
     }),
   });
@@ -529,14 +532,13 @@ export function useChatViewModel() {
 
     headerControls.hydrate({
       selectedConfig: chat.value?.llm_configuration_id ?? '',
-      missingRequiredPerUserToolAliases: payload.missing_required_per_user_tool_aliases || [],
     });
     contextPanel.hydrate({
       activeToolInstances: payload.active_tool_instances || [],
       activeToolBindings: payload.active_tool_bindings || [],
     });
     libraryDraft.hydrate(
-      { chatBlocks, chatToolBindings },
+      { chatBlocks, chatToolBindings, bindingOptions: payload.binding_options },
       { preserveDraft: true }
     );
   };
@@ -564,9 +566,6 @@ export function useChatViewModel() {
     chatBlockCount.value = 0;
     chatToolCount.value = 0;
     headerControls.resetConfigState();
-    headerControls.hydrate({
-      missingRequiredPerUserToolAliases: [],
-    });
     contextPanel.hydrate({
       activeToolInstances: [],
       activeToolBindings: [],
@@ -658,7 +657,13 @@ export function useChatViewModel() {
     );
   };
 
-  const loadChat = async (opts: { mode?: 'initial' | 'soft'; includeSettings?: boolean } = {}) => {
+  const refreshVisibleLibrary = () => {
+    if (ui.rightOpen.value && loaded.value && chat.value && layer.active.value && chatSettingsStatus.value !== 'loading') {
+      retryChatSettings();
+    }
+  };
+
+  const loadChat = async (opts: { mode?: 'initial' | 'soft'; includeSettings?: boolean; restartSettings?: boolean } = {}) => {
     const mode = opts.mode || 'initial';
     const includeSettings = opts.includeSettings !== false;
     const requestedChatId = chatId.value;
@@ -696,7 +701,7 @@ export function useChatViewModel() {
       void runChatSettingsLoad(
         requestedChatId,
         isCurrentLoad,
-        mode === 'initial'
+        mode === 'initial' || opts.restartSettings === true
       );
     }
 
@@ -732,7 +737,13 @@ export function useChatViewModel() {
         }
       }
 
+      const botChanged = chat.value?.id === requestedChatId && chat.value.bot_id !== payload.chat.bot_id;
       chat.value = payload.chat;
+      if (botChanged) {
+        // Invalidate options even on core-only refreshes and discard drafts targeting the previous bot.
+        libraryDraft.clearBindingOptions();
+        retryChatSettings();
+      }
       headerControls.hydrate({
         selectedConfig: payload.chat?.llm_configuration_id ?? '',
         configReadRevision,
@@ -950,6 +961,7 @@ export function useChatViewModel() {
     }
 
     restartChatIdlePolling({ immediate: true, throttle: true });
+    refreshVisibleLibrary();
   }
 
   function handleChatIdlePageShow() {
@@ -1094,6 +1106,8 @@ export function useChatViewModel() {
     { deep: false }
   );
 
+  watch(ui.rightOpen, refreshVisibleLibrary);
+
   watch(
     () => chatId.value,
     () => {
@@ -1227,8 +1241,6 @@ export function useChatViewModel() {
     fileInputAccept: headerControls.fileInputAccept,
     fileAttachTitle: headerControls.fileAttachTitle,
     fileDropHint: headerControls.fileDropHint,
-    showMissingToolsBanner: headerControls.showMissingToolsBanner,
-    missingRequiredPerUserToolAliases: headerControls.missingRequiredPerUserToolAliases,
     leftOpen: ui.leftOpen,
     rightOpen: ui.rightOpen,
     leftTab: ui.leftTab,
@@ -1240,8 +1252,6 @@ export function useChatViewModel() {
     setMenuButtonRef,
     openConfigEditor: headerControls.openConfigEditor,
     openBotEditor: headerControls.openBotEditor,
-    openBotTools: headerControls.openBotTools,
-    dismissMissingToolsBanner: headerControls.dismissMissingToolsBanner,
     openShareModal,
     shareModalOpen,
     shareGroups,
@@ -1469,6 +1479,8 @@ export function useChatViewModel() {
     removeChat: headerControls.removeChat,
     chatTabDirty: libraryDraft.chatTabDirty,
     savingChatChanges: libraryDraft.savingChatChanges,
+    bindingOptions: libraryDraft.bindingOptions,
+    setBindingOverride: libraryDraft.setBindingOverride,
     chatBlocks: libraryDraft.chatBlocks,
     chatToolBindings: libraryDraft.chatToolBindings,
     toolLibrary,

@@ -4,120 +4,54 @@
     max-width="760px"
     :aria-label="title"
     :cancel-disabled="saving"
-    :submit-disabled="saving || loading || (requiresConfirmation && !confirmSharedTools)"
+    :submit-disabled="!canSave"
     submit-shortcut="auto"
-    @cancel="emitClose"
-    @submit="emitSave"
+    @cancel="emit('update:open', false)"
+    @submit="save"
   >
     <h3 style="margin: 0 0 12px">{{ title }}</h3>
-
     <div class="tabs" style="margin-bottom: 12px">
-      <button class="tab" :class="{ active: step === 'groups' }" type="button" @click="step = 'groups'">
-        Groups ({{ groupsTabCount }})
-      </button>
-      <button class="tab" :class="{ active: step === 'tools' }" type="button" @click="step = 'tools'">
-        Tools ({{ toolsTabCount }})
-      </button>
+      <button class="tab" :class="{ active: tab === 'groups' }" type="button" @click="tab = 'groups'">Groups ({{ selected.length }})</button>
+      <button class="tab" :class="{ active: tab === 'tools' }" type="button" @click="tab = 'tools'">Tools ({{ tools.length }})</button>
+      <button class="tab" :class="{ active: tab === 'blocks' }" type="button" @click="tab = 'blocks'">Blocks ({{ blocks.length }})</button>
     </div>
 
-    <div v-if="step === 'groups'">
-      <p class="muted" style="margin-top: 0">
-        Select groups that should have access. Group members will see this bot read-only.
-      </p>
-
-      <div v-if="loading" class="muted">Loading…</div>
-      <div v-else class="stack" style="gap: 10px; max-height: 55vh; overflow: auto">
+    <div v-if="tab === 'groups'">
+      <p class="muted">Select groups that should have access. Group members will see this bot read-only.</p>
+      <div class="stack share-list">
         <p v-if="!groups.length" class="muted">You are not a member of any groups.</p>
         <label v-for="group in groups" :key="group.id" class="flex" style="gap: 10px; align-items: center">
           <input v-model="selected" type="checkbox" :value="group.id" :disabled="saving" />
-          <span>{{ group.name }}</span>
+          <span data-i18n-ignore>{{ group.name }}</span>
         </label>
       </div>
     </div>
-
     <div v-else>
-      <p class="muted" style="margin-top: 0">
-        Choose which tools should be shared with group members and which should be connected by each user.
-      </p>
-
-      <p v-if="hasUnsavedTools" class="muted" style="margin-top: 0">
-        Unsaved tool bindings are not included here. Save the bot to include newly added tools.
-      </p>
-
-      <div style="max-height: 45vh; overflow: auto">
-        <ToolBindingsCard
-          :show-header="false"
-          :items="persistedTools"
-          :toolLabel="toolLabel"
-          :toolText="toolText"
-          :toolType="toolType"
-          emptyText="No tools attached."
-          :show-toggle="false"
-          :show-actions="false"
-          readonly
-        >
-          <template #item-meta-extra="{ item }">
-            <div v-if="!item.enabled" class="muted" style="font-size: 0.85rem; margin-top: 4px">(disabled)</div>
-          </template>
-
-          <template #item-secondary-actions="{ item }">
-            <div class="stack" style="gap: 6px">
-              <label class="flex" style="gap: 8px; align-items: center; justify-content: flex-end">
-                <input
-                  v-model="toolModes[String(item.id)]"
-                  type="radio"
-                  :name="`tool-mode-${item.id}`"
-                  value="shared"
-                  :disabled="saving"
-                />
-                <span>Shared</span>
-              </label>
-              <label class="flex" style="gap: 8px; align-items: center; justify-content: flex-end">
-                <input
-                  v-model="toolModes[String(item.id)]"
-                  type="radio"
-                  :name="`tool-mode-${item.id}`"
-                  value="per_user"
-                  :disabled="saving"
-                />
-                <span>Per-user</span>
-              </label>
-            </div>
-          </template>
-
-          <template #item-footer="{ item }">
-            <p
-              v-if="toolModes[String(item.id)] === 'shared'"
-              class="muted"
-              style="margin: 8px 0 0; font-size: 0.85rem"
-            >
-              Shared tools run using your tool credentials for all group members.
-            </p>
-            <p v-else class="muted" style="margin: 8px 0 0; font-size: 0.85rem">
-              Per-user tools must be connected by each group member for this alias.
-            </p>
-          </template>
-        </ToolBindingsCard>
-      </div>
-
-      <div v-if="requiresConfirmation" class="card stack" style="padding: 10px; margin-top: 12px">
-        <label class="flex" style="gap: 10px; align-items: flex-start">
-          <input v-model="confirmSharedTools" type="checkbox" :disabled="saving" />
-          <span>I understand that shared tools will run using my credentials.</span>
+      <p class="muted">Members can enable shared items in their chats even if they are off by default.</p>
+      <p v-if="hasUnsavedBindings" class="muted">Only saved bindings are shown. Save the bot to update this list.</p>
+      <div class="stack share-list">
+        <p v-if="!rows.length" class="muted">{{ tab === 'tools' ? 'No tools attached.' : 'No blocks linked yet.' }}</p>
+        <label v-for="item in rows" :key="`${tab}-${item.id}`" class="row share-binding">
+          <span>
+            <strong v-if="item.name" data-i18n-ignore>{{ item.alias ? `${item.name} (${item.alias})` : item.name }}</strong>
+            <span v-else class="muted">Binding details unavailable. Reopen sharing settings to refresh.</span>
+            <span v-if="item.enabled === false" class="muted"> · <span>Off by default</span></span>
+          </span>
+          <span class="flex" style="gap: 8px; align-items: center">
+            <input v-model="flags[item.id]" type="checkbox" :disabled="saving || (!item.name && !flags[item.id])" />
+            <span>Share with bot</span>
+          </span>
         </label>
       </div>
     </div>
 
+    <label v-if="needsConfirmation" class="card flex" style="gap: 8px; align-items: flex-start; margin-top: 12px">
+      <input v-model="confirmed" type="checkbox" :disabled="saving" />
+      <span>I understand that members can read shared blocks and their files and use shared tools, credentials and attached secrets.</span>
+    </label>
     <div class="modal-actions">
-      <button
-        class="primary"
-        type="button"
-        :disabled="saving || loading || (requiresConfirmation && !confirmSharedTools)"
-        @click="emitSave"
-      >
-        {{ saving ? 'Saving…' : 'Save' }}
-      </button>
-      <button type="button" :disabled="saving" @click="emitClose">Cancel</button>
+      <button class="primary" type="button" :disabled="!canSave" @click="save">{{ saving ? 'Saving…' : 'Save' }}</button>
+      <button type="button" :disabled="saving" @click="emit('update:open', false)">Cancel</button>
     </div>
   </ModalWindow>
 </template>
@@ -125,121 +59,75 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import ModalWindow from '@/components/ModalWindow.vue';
-import ToolBindingsCard from '@/components/ToolBindingsCard.vue';
-import { toolBindingDisplayText } from '@/features/tools/model/toolInstances';
 import type { Group } from '@/types/api';
 
-export type BotShareToolBinding = {
-  id: number;
-  alias: string;
-  enabled: boolean;
-  sharing_mode?: string;
-  tool_instance_name?: string;
-  tool_instance_type?: string;
+export type BotShareChanges = {
+  group_ids?: number[];
+  expected_group_ids?: number[];
+  tool_sharing: Record<string, boolean>;
+  block_sharing: Record<string, boolean>;
+};
+type ShareBindingOption = { id: number; name: string | null; alias: string | null; enabled: boolean };
+export type BotShareState = {
+  group_ids: number[];
+  tool_sharing: Record<string, boolean>;
+  block_sharing: Record<string, boolean>;
+  tool_bindings: ShareBindingOption[];
+  block_bindings: ShareBindingOption[];
 };
 
-const props = withDefaults(
-  defineProps<{
-    open: boolean;
-    title?: string;
-    groups: Group[];
-    selectedGroupIds: number[];
-    toolBindings: BotShareToolBinding[];
-    loading?: boolean;
-    saving?: boolean;
-  }>(),
-  {
-    title: 'Share bot',
-    loading: false,
-    saving: false,
-  }
-);
+const props = withDefaults(defineProps<{
+  open: boolean;
+  title?: string;
+  groups: Group[];
+  initial: BotShareState;
+  hasUnsavedBindings: boolean;
+  saving?: boolean;
+}>(), { title: 'Share bot', saving: false });
 
 const emit = defineEmits<{
-  (
-    e: 'save',
-    payload: { groupIds: number[]; toolModes: Record<string, 'shared' | 'per_user'> }
-  ): void;
+  (e: 'save', payload: BotShareChanges): void;
   (e: 'update:open', value: boolean): void;
 }>();
 
-const step = ref<'groups' | 'tools'>('groups');
-const selected = ref<number[]>([]);
-const toolModes = ref<Record<string, 'shared' | 'per_user'>>({});
-const confirmSharedTools = ref(false);
-
-const persistedTools = computed(() => (props.toolBindings || []).filter((item) => typeof item.id === 'number' && item.id > 0));
-const hasUnsavedTools = computed(() => (props.toolBindings || []).some((item) => typeof item.id !== 'number' || item.id <= 0));
-const groupsTabCount = computed(() => selected.value.length);
-const toolsTabCount = computed(() => persistedTools.value.length);
-
-const toolLabel = (binding: BotShareToolBinding) => {
-  const name = (binding.tool_instance_name || '').trim() || `Tool ${binding.id}`;
-  const type = (binding.tool_instance_type || '').trim();
-  return type ? `${name} · ${type}` : name;
-};
-
-const toolText = (binding: BotShareToolBinding) =>
-  toolBindingDisplayText(
-    {
-      id: binding.id,
-      name: binding.tool_instance_name || '',
-      alias: binding.alias || '',
-      type: binding.tool_instance_type || '',
-      type_title: '',
-    },
-    binding.alias,
-    `Tool ${binding.id}`
-  );
-
-const toolType = (binding: BotShareToolBinding) => binding.tool_instance_type || '';
-
-const sharingActive = computed(() => selected.value.length > 0);
-const sharedEnabledToolsCount = computed(() =>
-  persistedTools.value.filter((item) => Boolean(item.enabled) && toolModes.value[String(item.id)] === 'shared').length
-);
-const requiresConfirmation = computed(() => sharingActive.value && sharedEnabledToolsCount.value > 0);
-
-const resetState = () => {
-  step.value = 'groups';
-  selected.value = [...(props.selectedGroupIds || [])];
-  const nextModes: Record<string, 'shared' | 'per_user'> = {};
-  persistedTools.value.forEach((item) => {
-    nextModes[String(item.id)] = item.sharing_mode === 'per_user' ? 'per_user' : 'shared';
-  });
-  toolModes.value = nextModes;
-  confirmSharedTools.value = false;
-};
-
-watch(
-  () => props.open,
-  (isOpen) => {
-    if (isOpen) resetState();
-  }
-);
-
-watch(
-  () => props.selectedGroupIds,
-  (ids) => {
-    if (props.open) selected.value = [...(ids || [])];
-  }
-);
-
-watch(
-  () => props.toolBindings,
-  () => {
-    if (props.open) resetState();
-  }
-);
-
-watch(requiresConfirmation, (need) => {
-  if (!need) confirmSharedTools.value = false;
+// Each opening mounts a new modal with an owner-authorized, persisted snapshot.
+const tab = ref<'groups' | 'tools' | 'blocks'>('groups');
+const selected = ref([...props.initial.group_ids]);
+const toolSharing = ref({ ...props.initial.tool_sharing });
+const blockSharing = ref({ ...props.initial.block_sharing });
+const confirmed = ref(false);
+const initialGroups = new Set(props.initial.group_ids);
+const addedGroup = computed(() => selected.value.some((id) => !initialGroups.has(id)));
+const groupsChanged = computed(() => addedGroup.value || selected.value.length !== initialGroups.size);
+// Authorize publication even if the set of groups changes in another window.
+const needsConfirmation = computed(() => {
+  if (addedGroup.value) return true;
+  const sharedWithMembers = (current: Record<string, boolean>, initial: Record<string, boolean>) =>
+    Object.entries(current).some(([id, shared]) => shared && (selected.value.length > 0 || !initial[id]));
+  return sharedWithMembers(toolSharing.value, props.initial.tool_sharing) ||
+    sharedWithMembers(blockSharing.value, props.initial.block_sharing);
 });
+const canSave = computed(() => !props.saving && (!needsConfirmation.value || confirmed.value));
+watch([selected, toolSharing, blockSharing], () => { confirmed.value = false; }, { deep: true });
 
-const emitClose = () => emit('update:open', false);
-const emitSave = () =>
+const tools = computed(() => props.initial.tool_bindings ?? []);
+const blocks = computed(() => props.initial.block_bindings ?? []);
+const rows = computed(() => tab.value === 'tools' ? tools.value : blocks.value);
+const flags = computed(() => tab.value === 'tools' ? toolSharing.value : blockSharing.value);
+function changedFlags(initial: Record<string, boolean>, draft: Record<string, boolean>) {
+  return Object.fromEntries(Object.entries(draft).filter(([id, shared]) => shared !== initial[id]));
+}
+function save() {
+  if (!canSave.value) return;
   emit('save', {
-    groupIds: [...selected.value],
-    toolModes: { ...(toolModes.value || {}) },
+    ...(groupsChanged.value ? { group_ids: [...selected.value], expected_group_ids: [...initialGroups] } : {}),
+    tool_sharing: changedFlags(props.initial.tool_sharing, toolSharing.value),
+    block_sharing: changedFlags(props.initial.block_sharing, blockSharing.value),
   });
+}
 </script>
+
+<style scoped>
+.share-list { max-height: 45vh; gap: 10px; overflow: auto; }
+.share-binding { justify-content: space-between; align-items: center; gap: 8px; }
+</style>

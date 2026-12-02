@@ -1,10 +1,17 @@
 defmodule IntellectualClub.Sharing.AccessTest do
   use IntellectualClub.DataCase, async: false
 
-  alias IntellectualClub.Bots.{Bot, BotCompatibleConfigurationTag, BotKnowledgeBlock}
+  alias IntellectualClub.Bots.{
+    Bot,
+    BotCompatibleConfigurationTag,
+    BotKnowledgeBlock,
+    BotUserKnowledgeBlock
+  }
+
   alias IntellectualClub.Chat.{Chat, Threads}
   alias IntellectualClub.Generation.Context
-  alias IntellectualClub.Knowledge.{KnowledgeBlock, KnowledgeBlockShare}
+  alias IntellectualClub.Knowledge.{KnowledgeBlock, KnowledgeBlockFile, KnowledgeBlockShare}
+  alias IntellectualClub.Secrets.{KnowledgeBlockSecret, Secret, ToolInstanceSecret}
 
   alias IntellectualClub.Llm.{
     LlmConfiguration,
@@ -93,7 +100,7 @@ defmodule IntellectualClub.Sharing.AccessTest do
         %{
           bot_id: recipient_bot.id,
           tool_instance_id: tool.id,
-          sharing_mode: :shared,
+          shared: true,
           enabled: true,
           sequence: 10
         },
@@ -121,52 +128,92 @@ defmodule IntellectualClub.Sharing.AccessTest do
     assert {:error, _error} = Ash.get(ToolFunction, function.id, actor: recipient)
   end
 
-  test "tools visible only through shared bots cannot be rebound elsewhere" do
+  test "publishing a binding requires ownership or a direct share, not visibility through another bot" do
     %{user: owner} = user_fixture()
     %{user: recipient} = user_fixture()
-    %{group: group} = user_group_fixture(%{users: [owner, recipient]})
-    shared_bot = create_bot!(owner, name: "Shared source bot")
-    recipient_bot = create_bot!(recipient, name: "Recipient destination bot")
+    %{user: reader} = user_fixture()
+    %{group: upstream} = user_group_fixture(%{users: [owner, recipient]})
+    %{group: downstream} = user_group_fixture(%{users: [recipient, reader]})
+    source = create_bot!(owner)
+    destination = create_bot!(recipient)
+    share_bot!(owner, source, upstream)
+    share_bot!(recipient, destination, downstream)
+    block = create_knowledge_block!(owner)
 
-    tool =
-      create_tool_instance!(owner,
-        name: "Transitive tool",
-        alias: "transitive_tool",
-        max_output_tokens: 2000
+    attachment =
+      create!(
+        KnowledgeBlockFile,
+        %{knowledge_block_id: block.id, file_id: create_file!().id},
+        owner
       )
 
-    _binding =
-      BotToolBinding
-      |> Ash.Changeset.for_create(
-        :create,
-        %{
-          bot_id: shared_bot.id,
-          tool_instance_id: tool.id,
-          sharing_mode: :shared,
-          enabled: true,
-          sequence: 10
-        },
-        actor: owner
+    secret = create!(Secret, %{name: "Block key", value: "test-value"}, owner)
+
+    create!(
+      KnowledgeBlockSecret,
+      %{knowledge_block_id: block.id, secret_id: secret.id, env_name: "BLOCK_KEY"},
+      owner
+    )
+
+    create!(
+      BotKnowledgeBlock,
+      %{bot_id: source.id, knowledge_block_id: block.id, shared: true},
+      owner
+    )
+
+    # Duplicating a published bot also creates bindings as the real recipient.
+    assert {:error, _} = Ash.create(Bot, %{id: source.id}, action: :duplicate, actor: recipient)
+    tool = create_tool_instance!(owner)
+    create_bot_tool_binding!(owner, source, tool, shared: true)
+    block_attrs = %{bot_id: destination.id, knowledge_block_id: block.id}
+    tool_attrs = %{bot_id: destination.id, tool_instance_id: tool.id}
+
+    for {binding, attrs} <- [{BotKnowledgeBlock, block_attrs}, {BotToolBinding, tool_attrs}] do
+      assert {:error, _} =
+               Ash.create(binding, Map.put(attrs, :shared, true),
+                 action: :create,
+                 actor: recipient
+               )
+    end
+
+    # Blocks still support private, read-only reuse. Tools require a direct grant to attach at all.
+    local_block = create!(BotKnowledgeBlock, block_attrs, recipient)
+
+    assert {:error, _} =
+             Ash.update(local_block, %{shared: true}, action: :update, actor: recipient)
+
+    assert {:error, _} = Ash.create(BotToolBinding, tool_attrs, action: :create, actor: recipient)
+
+    for resource <- [block, attachment, secret, tool] do
+      assert Ash.get!(resource.__struct__, resource.id, actor: recipient).id == resource.id
+      assert {:error, _} = Ash.get(resource.__struct__, resource.id, actor: reader)
+    end
+
+    block_grant =
+      create!(
+        KnowledgeBlockShare,
+        %{knowledge_block_id: block.id, user_group_id: upstream.id},
+        owner
       )
-      |> Ash.create!()
 
-    share_bot!(owner, shared_bot, group)
-    assert Ash.get!(ToolInstance, tool.id, actor: recipient).id == tool.id
+    tool_grant =
+      create!(ToolInstanceShare, %{tool_instance_id: tool.id, user_group_id: upstream.id}, owner)
 
-    assert {:error, _error} =
-             BotToolBinding
-             |> Ash.Changeset.for_create(
-               :create,
-               %{
-                 bot_id: recipient_bot.id,
-                 tool_instance_id: tool.id,
-                 sharing_mode: :shared,
-                 enabled: true,
-                 sequence: 10
-               },
-               actor: recipient
-             )
-             |> Ash.create()
+    local_tool = create!(BotToolBinding, tool_attrs, recipient)
+
+    locals =
+      for local <- [local_block, local_tool] do
+        published = Ash.update!(local, %{shared: true}, action: :update, actor: recipient)
+        assert Ash.get!(local.__struct__, local.id, actor: reader).id == local.id
+        Ash.update!(published, %{shared: false}, action: :update, actor: recipient)
+      end
+
+    Ash.destroy!(block_grant, actor: owner)
+    Ash.destroy!(tool_grant, actor: owner)
+
+    for local <- locals do
+      assert {:error, _} = Ash.update(local, %{shared: true}, action: :update, actor: recipient)
+    end
   end
 
   test "shared recipients get transitive read access but not write access" do
@@ -195,7 +242,13 @@ defmodule IntellectualClub.Sharing.AccessTest do
       BotKnowledgeBlock
       |> Ash.Changeset.for_create(
         :create,
-        %{bot_id: bot.id, knowledge_block_id: bot_block.id, enabled: true, sequence: 10},
+        %{
+          bot_id: bot.id,
+          knowledge_block_id: bot_block.id,
+          shared: true,
+          enabled: false,
+          sequence: 10
+        },
         actor: owner
       )
       |> Ash.create!()
@@ -222,8 +275,8 @@ defmodule IntellectualClub.Sharing.AccessTest do
           bot_id: bot.id,
           tool_instance_id: tool.id,
           alias: "team_web",
-          sharing_mode: :shared,
-          enabled: true,
+          shared: true,
+          enabled: false,
           sequence: 10
         },
         actor: owner
@@ -346,12 +399,93 @@ defmodule IntellectualClub.Sharing.AccessTest do
              |> Ash.update()
   end
 
-  test "per-user tool bindings expose only alias contracts and keep owner resources private" do
+  test "withdrawing publication revokes bot-derived access to optional resources and their dependencies" do
+    %{user: owner} = user_fixture()
+    %{user: member} = user_fixture()
+    %{group: group} = user_group_fixture(%{users: [owner, member]})
+    bot = create_bot!(owner)
+    share_bot!(owner, bot, group)
+    block = create_knowledge_block!(owner)
+    tool = create_tool_instance!(owner)
+
+    block_binding =
+      create!(
+        BotKnowledgeBlock,
+        %{bot_id: bot.id, knowledge_block_id: block.id, shared: true, enabled: false},
+        owner
+      )
+
+    tool_binding = create_bot_tool_binding!(owner, bot, tool, shared: true, enabled: false)
+    function = create_tool_function!(owner, tool)
+
+    attachment =
+      create!(
+        KnowledgeBlockFile,
+        %{knowledge_block_id: block.id, file_id: create_file!().id},
+        owner
+      )
+
+    block_secret = create!(Secret, %{name: "Block key", value: "block-value"}, owner)
+    tool_secret = create!(Secret, %{name: "Tool key", value: "tool-value"}, owner)
+
+    block_secret_link =
+      create!(
+        KnowledgeBlockSecret,
+        %{knowledge_block_id: block.id, secret_id: block_secret.id, env_name: "BLOCK_KEY"},
+        owner
+      )
+
+    tool_secret_link =
+      create!(
+        ToolInstanceSecret,
+        %{tool_instance_id: tool.id, secret_id: tool_secret.id, env_name: "TOOL_KEY"},
+        owner
+      )
+
+    granted = [
+      block_binding,
+      tool_binding,
+      block,
+      tool,
+      function,
+      attachment,
+      block_secret,
+      tool_secret,
+      block_secret_link,
+      tool_secret_link
+    ]
+
+    for row <- granted do
+      assert Ash.get!(row.__struct__, row.id, actor: member).id == row.id
+    end
+
+    # Transitive read access does not make another user's resource a personal addition.
+    assert {:error, _} =
+             Ash.create(BotUserKnowledgeBlock, %{bot_id: bot.id, knowledge_block_id: block.id},
+               action: :create,
+               actor: member
+             )
+
+    assert {:error, _} =
+             Ash.create(BotUserToolBinding, %{bot_id: bot.id, tool_instance_id: tool.id},
+               action: :create,
+               actor: member
+             )
+
+    Ash.update!(block_binding, %{shared: false}, action: :update, actor: owner)
+    Ash.update!(tool_binding, %{shared: false}, action: :update, actor: owner)
+
+    for row <- granted do
+      assert {:error, _} = Ash.get(row.__struct__, row.id, actor: member)
+    end
+  end
+
+  test "private bindings are hidden and personal additions do not require an alias contract" do
     %{user: owner} = user_fixture()
     %{user: recipient} = user_fixture()
     %{group: group} = user_group_fixture(%{users: [owner, recipient]})
 
-    bot = create_bot!(owner, name: "Per-user bot")
+    bot = create_bot!(owner, name: "Private tool bot")
 
     owner_tool =
       create_tool_instance!(owner,
@@ -360,14 +494,14 @@ defmodule IntellectualClub.Sharing.AccessTest do
         max_output_tokens: 2000
       )
 
-    per_user_binding =
+    private_binding =
       BotToolBinding
       |> Ash.Changeset.for_create(
         :create,
         %{
           bot_id: bot.id,
           tool_instance_id: owner_tool.id,
-          sharing_mode: :per_user,
+          shared: false,
           enabled: true,
           sequence: 10
         },
@@ -375,21 +509,15 @@ defmodule IntellectualClub.Sharing.AccessTest do
       )
       |> Ash.create!()
 
-    share_bot!(owner, bot, group)
+    share = share_bot!(owner, bot, group)
 
-    recipient_contract =
-      BotToolBinding
-      |> Ash.get!(per_user_binding.id, actor: recipient)
-      |> Ash.load!(:alias, actor: recipient)
-
-    assert recipient_contract.alias == "personal_web"
-    assert recipient_contract.sharing_mode == :per_user
+    assert {:error, _} = Ash.get(BotToolBinding, private_binding.id, actor: recipient)
     assert {:error, _} = Ash.get(ToolInstance, owner_tool.id, actor: recipient)
 
     recipient_tool =
       create_tool_instance!(recipient,
         name: "Recipient own tool",
-        alias: "personal_web",
+        alias: "my_own_alias",
         max_output_tokens: 2000
       )
 
@@ -415,8 +543,22 @@ defmodule IntellectualClub.Sharing.AccessTest do
       |> then(&Ash.get!(BotUserToolBinding, &1.id, actor: recipient))
       |> Ash.load!(:alias, actor: recipient)
 
-    assert user_binding.alias == "personal_web"
+    assert user_binding.alias == "my_own_alias"
     assert user_binding.owner_id == recipient.id
+    assert {:error, _} = Ash.get(BotUserToolBinding, user_binding.id, actor: owner)
+
+    personal_block =
+      create!(
+        BotUserKnowledgeBlock,
+        %{bot_id: bot.id, knowledge_block_id: recipient_block.id},
+        recipient
+      )
+
+    assert Ash.get!(BotUserKnowledgeBlock, personal_block.id, actor: recipient).knowledge_block_id ==
+             recipient_block.id
+
+    assert {:error, _} = Ash.get(BotUserKnowledgeBlock, personal_block.id, actor: owner)
+    assert {:error, _} = Ash.get(KnowledgeBlock, recipient_block.id, actor: owner)
 
     assert {:error, _} =
              BotToolBinding
@@ -426,7 +568,7 @@ defmodule IntellectualClub.Sharing.AccessTest do
                  bot_id: bot.id,
                  tool_instance_id: recipient_tool.id,
                  alias: "illegal",
-                 sharing_mode: :shared,
+                 shared: true,
                  enabled: true,
                  sequence: 20
                },
@@ -447,6 +589,10 @@ defmodule IntellectualClub.Sharing.AccessTest do
                actor: recipient
              )
              |> Ash.create()
+
+    Ash.destroy!(share, actor: owner)
+    assert {:error, _} = Ash.get(BotUserKnowledgeBlock, personal_block.id, actor: recipient)
+    assert {:error, _} = Ash.get(BotUserToolBinding, user_binding.id, actor: recipient)
   end
 
   test "private resources do not become shared_outgoing because unrelated records are shared" do
@@ -492,7 +638,7 @@ defmodule IntellectualClub.Sharing.AccessTest do
           bot_id: shared_bot.id,
           tool_instance_id: shared_tool.id,
           alias: "shared_tool",
-          sharing_mode: :shared,
+          shared: true,
           enabled: true,
           sequence: 10
         },
@@ -508,7 +654,7 @@ defmodule IntellectualClub.Sharing.AccessTest do
           bot_id: private_bot.id,
           tool_instance_id: private_tool.id,
           alias: "private_tool",
-          sharing_mode: :shared,
+          shared: true,
           enabled: true,
           sequence: 10
         },
@@ -625,7 +771,7 @@ defmodule IntellectualClub.Sharing.AccessTest do
     assert shared_bot_binding.tag_name == "shared-tag"
   end
 
-  test "generation context works for shared bots and configurations with per-user overrides" do
+  test "generation uses shared bot settings plus personal tools without disclosing private settings" do
     %{user: owner} = user_fixture()
     %{user: recipient} = user_fixture()
     %{group: group} = user_group_fixture(%{users: [owner, recipient]})
@@ -639,13 +785,19 @@ defmodule IntellectualClub.Sharing.AccessTest do
       create_knowledge_block!(owner, name: "Config prompt", content: "Config prompt content")
 
     shared_tool = create_fixed_tool!(owner, "Shared search tool", "team_web")
-    per_user_tool = create_fixed_tool!(owner, "Per-user search tool", "personal_web")
+    private_tool = create_fixed_tool!(owner, "Per-user search tool", "personal_web")
 
     _ =
       BotKnowledgeBlock
       |> Ash.Changeset.for_create(
         :create,
-        %{bot_id: bot.id, knowledge_block_id: bot_block.id, enabled: true, sequence: 10},
+        %{
+          bot_id: bot.id,
+          knowledge_block_id: bot_block.id,
+          shared: true,
+          enabled: true,
+          sequence: 10
+        },
         actor: owner
       )
       |> Ash.create!()
@@ -671,7 +823,7 @@ defmodule IntellectualClub.Sharing.AccessTest do
         %{
           bot_id: bot.id,
           tool_instance_id: shared_tool.id,
-          sharing_mode: :shared,
+          shared: true,
           enabled: true,
           sequence: 10
         },
@@ -685,8 +837,8 @@ defmodule IntellectualClub.Sharing.AccessTest do
         :create,
         %{
           bot_id: bot.id,
-          tool_instance_id: per_user_tool.id,
-          sharing_mode: :per_user,
+          tool_instance_id: private_tool.id,
+          shared: false,
           enabled: true,
           sequence: 20
         },

@@ -30,7 +30,69 @@
 
         <div class="panel-section">
           <KnowledgeBlockLinksCard
-            title="Chat blocks"
+            :title="translate('Blocks from bot')"
+            :items="botBlocks"
+            :item-key="(item) => `${item.kind}:${item.binding_id}`"
+            :block-name="(_id, item) => item.name"
+            :block-image="chatBlockImage"
+            :block-version="chatBlockVersion"
+            :block-token-count="chatBlockTokenCount"
+            :show-header-actions="false"
+            :show-actions="false"
+            :show-toggle="!readonly"
+            :readonly="readonly || savingChatChanges"
+            openable
+            @open="(id) => emit('open-chat-block-editor', id, botBlocks.map((row) => row.block))"
+            @toggle="setOverride"
+          >
+            <template #item-meta-extra="{ item }">
+              <span class="muted binding-origin">{{ bindingMeta(item) }}</span>
+            </template>
+            <template v-if="!readonly" #item-actions="{ item }">
+              <button v-if="item.override_enabled !== null" class="binding-reset" type="button"
+                :title="resetLabel(item)" :aria-label="resetLabel(item)" :disabled="savingChatChanges"
+                @click="setOverride(item, null)">
+                <SvgIcon name="undo" size="15" />
+              </button>
+            </template>
+          </KnowledgeBlockLinksCard>
+        </div>
+
+        <div class="panel-section">
+          <ToolBindingsCard
+            :title="translate('Tools from bot')"
+            :items="botTools"
+            :tool-label="(item) => item.name"
+            :tool-text="(item) => toolBindingDisplayText(item.tool)"
+            :tool-type="(item) => item.tool.type"
+            :tool-is-outlet="(item) => item.tool.type === 'outlet'"
+            :tool-is-online="(item) => Boolean(item.tool.outlet_online)"
+            :show-header-actions="false"
+            :show-actions="false"
+            :show-toggle="!readonly"
+            :readonly="readonly || savingChatChanges"
+            empty-text="No tools linked."
+            openable
+            @open="(id) => emit('open-chat-tool-editor', id, botTools.map((row) => row.tool_instance_id))"
+            @toggle="setOverride"
+          >
+            <template #item-meta-extra="{ item }">
+              <span class="muted binding-origin">{{ bindingMeta(item) }}</span>
+            </template>
+            <template v-if="!readonly" #item-actions="{ item }">
+              <button v-if="item.override_enabled !== null" class="binding-reset" type="button"
+                :title="resetLabel(item)" :aria-label="resetLabel(item)" :disabled="savingChatChanges"
+                @click="setOverride(item, null)">
+                <SvgIcon name="undo" size="15" />
+              </button>
+            </template>
+          </ToolBindingsCard>
+        </div>
+
+        <div class="panel-section">
+          <KnowledgeBlockLinksCard
+            :title="translate('Chat blocks')"
+            :show-header-actions="!readonly"
             :items="chatBlocks"
             :blockName="chatBlockName"
             :blockImage="chatBlockImage"
@@ -39,6 +101,8 @@
             :metaText="chatBlockMeta"
             :openable="true"
             :readonly="readonly"
+            :show-toggle="!readonly"
+            :show-actions="!readonly"
             :addDisabled="readonly || savingChatChanges"
             :newDisabled="readonly || savingChatChanges"
             @add="emit('open-chat-blocks-picker')"
@@ -52,7 +116,8 @@
 
         <div class="panel-section">
           <ToolBindingsCard
-            title="Tools"
+            :title="translate('Chat tools')"
+            :show-header-actions="!readonly"
             :items="chatToolBindings"
             :toolLabel="toolBindingLabel"
             :toolText="toolBindingText"
@@ -61,6 +126,9 @@
             :toolIsOnline="toolBindingIsOnline"
             emptyText="No tools linked."
             toggleLabel="enabled"
+            :readonly="readonly"
+            :show-toggle="!readonly"
+            :show-actions="!readonly"
             :openable="true"
             :addDisabled="readonly || savingChatChanges || !toolLibrary.length"
             @add="openToolBindingPicker"
@@ -72,7 +140,7 @@
             @remove="(id) => emit('remove-chat-tool-binding', id)"
           >
             <template #note>
-              <p v-if="!toolLibrary.length" class="muted" style="margin: 0">No editable tools available.</p>
+              <p v-if="!readonly && !toolLibrary.length" class="muted" style="margin: 0">No editable tools available.</p>
             </template>
           </ToolBindingsCard>
         </div>
@@ -81,6 +149,7 @@
     </div>
 
     <ToolBindingPickerModal
+      v-if="!readonly"
       v-model:open="toolBindingPickerOpen"
       :selected="newChatToolInstanceIds"
       title="Add chat tool"
@@ -95,6 +164,8 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue';
+import { translate } from '@/i18n';
+import type { ChatBindingOption, ChatBindingOverride } from '@/features/chat/types';
 import SvgIcon from '@/components/icons/SvgIcon.vue';
 import KnowledgeBlockLinksCard from '@/components/KnowledgeBlockLinksCard.vue';
 import ToolBindingsCard from '@/components/ToolBindingsCard.vue';
@@ -122,6 +193,7 @@ interface Props {
   chatTabDirty: boolean;
   savingChatChanges: boolean;
   readonly?: boolean;
+  bindingOptions: ChatBindingOption[];
   chatBlocks: ChatBlockLink[];
   chatToolBindings: ChatToolBindingLink[];
   toolLibrary: ToolInstanceOption[];
@@ -147,17 +219,47 @@ const emit = defineEmits<{
   (e: 'cancel-chat-changes'): void;
   (e: 'open-chat-blocks-picker'): void;
   (e: 'open-new-block'): void;
-  (e: 'open-chat-block-editor', blockId: number): void;
+  (e: 'open-chat-block-editor', blockId: number, recordsetIds?: number[]): void;
   (e: 'move-chat-block', block: ChatBlockLink, delta: number): void;
   (e: 'remove-chat-block', blockId: number): void;
+  (e: 'set-binding-override', write: ChatBindingOverride): void;
   (e: 'set-chat-block-enabled', blockId: number, enabled: boolean): void;
   (e: 'update:newChatToolInstanceIds', value: number[]): void;
   (e: 'add-chat-tool-binding', value: number[]): void;
-  (e: 'open-chat-tool-editor', toolInstanceId: number): void;
+  (e: 'open-chat-tool-editor', toolInstanceId: number, recordsetIds?: number[]): void;
   (e: 'move-chat-tool-binding', binding: ChatToolBindingLink, delta: number): void;
   (e: 'remove-chat-tool-binding', bindingId: number): void;
   (e: 'set-chat-tool-binding-enabled', bindingId: number, enabled: boolean): void;
 }>();
+
+// The server returns bot bindings first, then personal additions in their own order.
+// Use this display order rather than interleaving their independent sequence numbers.
+const botBlocks = computed(() => props.bindingOptions.flatMap((row, sequence) =>
+  row.kind === 'bot_block' || row.kind === 'personal_block'
+    ? [{ ...row, id: row.binding_id, block: row.target.id, enabled: row.effective_enabled, sequence }]
+    : []
+));
+const botTools = computed(() => props.bindingOptions.flatMap((row, sequence) => {
+  if (!('type' in row.target)) return [];
+  const alias = row.alias || '';
+  return [{
+    ...row, id: row.binding_id, source: row.kind, tool_instance_id: row.target.id,
+    tool: { ...row.target, name: row.name, alias }, alias, sequence, enabled: row.effective_enabled,
+    shadowed: row.shadowed && row.effective_enabled,
+    shadowedReason: translate('Another tool with this alias takes priority in the saved chat.'),
+  }];
+}));
+const personal = (row: ChatBindingOption) => row.kind === 'personal_block' || row.kind === 'personal_tool';
+const bindingMeta = (row: ChatBindingOption) => {
+  const pinned = row.override_enabled !== null;
+  const origin = translate(pinned ? 'Set in this chat' : personal(row) ? 'My default' : 'Bot default');
+  return [pinned && personal(row) && translate('Personal addition'), origin,
+    props.readonly && translate(row.effective_enabled ? 'Enabled' : 'Disabled')].filter(Boolean).join(' · ');
+};
+const resetLabel = (row: ChatBindingOption) => translate(personal(row) ? 'Use my default' : 'Use bot default');
+const setOverride = ({ kind, binding_id }: ChatBindingOption, enabled: boolean | null) => {
+  if (!props.readonly && !props.savingChatChanges) emit('set-binding-override', { kind, binding_id, enabled });
+};
 
 const openToolBindingPicker = () => {
   if (props.readonly) return;
@@ -191,5 +293,17 @@ const toolBindingIsOnline = (binding: ChatToolBindingLink) => props.toolIsOnline
 .chat-library-pane .panel-section + .panel-section {
   padding-top: 12px;
   border-top: 1px solid rgba(148, 163, 184, 0.28);
+}
+.binding-origin {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.9rem;
+}
+.binding-reset {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
 }
 </style>

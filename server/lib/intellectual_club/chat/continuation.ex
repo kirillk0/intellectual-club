@@ -4,6 +4,7 @@ defmodule IntellectualClub.Chat.Continuation do
   """
 
   alias IntellectualClub.Chat.Chat
+  alias IntellectualClub.Chat.BindingOverrides
   alias IntellectualClub.Chat.Branching
   alias IntellectualClub.Chat.ChatSettingsCopy
   alias IntellectualClub.Chat.ChatMessage
@@ -76,11 +77,10 @@ defmodule IntellectualClub.Chat.Continuation do
   """
   @spec copy_active_branch_to_target!(Chat.t(), Chat.t(), map()) :: Chat.t()
   def copy_active_branch_to_target!(%Chat{} = source, %Chat{} = target, actor) do
-    source
-    |> Threads.active_branch(actor, load: MessageTreeCopy.full_load_spec(), strict?: true)
-    |> MessageTreeCopy.copy_full_messages!(target, actor)
+    messages =
+      Threads.active_branch(source, actor, load: MessageTreeCopy.full_load_spec(), strict?: true)
 
-    Ash.get!(Chat, target.id, actor: actor)
+    copy_loaded_branch_to_target!(source, messages, target, actor)
   end
 
   @doc """
@@ -90,6 +90,7 @@ defmodule IntellectualClub.Chat.Continuation do
   def copy_loaded_branch_to_target!(%Chat{} = source, messages, %Chat{} = target, actor)
       when is_list(messages) do
     _ = Ash.get!(Chat, source.id, actor: actor)
+    BindingOverrides.copy!(source.id, target.id, actor)
     MessageTreeCopy.copy_full_messages!(messages, target, actor)
     Ash.get!(Chat, target.id, actor: actor)
   end

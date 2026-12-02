@@ -258,7 +258,7 @@ defmodule IntellectualClubWeb.Bff.ToolsControllerTest do
           %{
             bot_id: bot.id,
             tool_instance_id: tool.id,
-            sharing_mode: :shared,
+            shared: true,
             enabled: true,
             sequence: 0
           },

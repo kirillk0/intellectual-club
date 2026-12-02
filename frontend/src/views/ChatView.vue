@@ -46,8 +46,6 @@
         :archivable="Boolean(vm.chat && !vm.chat.subagent)"
         :handoff-pending="vm.handoffPending"
         :handoff-disabled="vm.handoffDisabled"
-        :show-missing-tools-banner="vm.showMissingToolsBanner"
-        :missing-required-per-user-tool-aliases="vm.missingRequiredPerUserToolAliases"
         :set-menu-ref="vm.setMenuRef"
         :set-menu-anchor-ref="vm.setMenuAnchorRef"
         :set-menu-button-ref="vm.setMenuButtonRef"
@@ -69,8 +67,6 @@
         @open-snooze="vm.openSnooze"
         @unsnooze="vm.unsnoozeChat"
         @delete-chat="vm.removeChat"
-        @open-bot-tools="vm.openBotTools"
-        @dismiss-missing-tools-banner="vm.dismissMissingToolsBanner"
       />
     </StackToolbarTeleport>
 
@@ -496,7 +492,8 @@
           :is-mobile="vm.isMobile"
           :chat-tab-dirty="vm.chatTabDirty"
           :saving-chat-changes="vm.savingChatChanges"
-          :readonly="vm.sharedReadonly"
+          :readonly="!vm.canEdit"
+          :binding-options="vm.bindingOptions"
           :chat-blocks="vm.chatBlocks"
           :chat-tool-bindings="vm.chatToolBindings"
           :tool-library="vm.toolLibrary"
@@ -522,6 +519,7 @@
           @move-chat-tool-binding="vm.moveChatToolBinding"
           @remove-chat-block="vm.removeChatBlock"
           @remove-chat-tool-binding="vm.removeChatToolBinding"
+          @set-binding-override="vm.setBindingOverride"
           @set-chat-block-enabled="vm.setChatBlockEnabled"
           @set-chat-tool-binding-enabled="vm.setChatToolBindingEnabled"
         />
@@ -577,6 +575,7 @@
         @save="vm.saveShareGroups"
       >
         <template #additional-message>
+          <p class="muted">{{ translate('Sharing this chat includes saved and future prompts and tool results. They may contain text or data from private blocks and tools.') }}</p>
           <p v-if="vm.exportHtmlError" class="error-text" role="alert">
             {{ vm.exportHtmlError }}
           </p>

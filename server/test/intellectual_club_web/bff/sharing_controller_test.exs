@@ -5,7 +5,7 @@ defmodule IntellectualClubWeb.Bff.SharingControllerTest do
 
   use IntellectualClubWeb.ConnCase, async: true
 
-  alias IntellectualClub.Bots.BotShare
+  alias IntellectualClub.Bots.{BotKnowledgeBlock, BotShare}
   alias IntellectualClub.Chat.Threads
   alias IntellectualClub.Knowledge.KnowledgeBlockShare
   alias IntellectualClub.Llm.LlmConfigurationShare
@@ -109,7 +109,8 @@ defmodule IntellectualClubWeb.Bff.SharingControllerTest do
       refute Enum.any?(payload["groups"] || [], &(&1["id"] == other_group.id))
     end
 
-    test "PUT /api/bff/bots/:id/shares replaces groups and tool modes", %{conn: conn} do
+    test "PUT /api/bff/bots/:id/shares publishes bindings independently of enable flags and replaces groups",
+         %{conn: conn} do
       %{user: owner, password: password} = user_fixture()
       %{user: member_a} = user_fixture()
       %{user: member_b} = user_fixture()
@@ -123,15 +124,24 @@ defmodule IntellectualClubWeb.Bff.SharingControllerTest do
       binding_a =
         create_bot_tool_binding!(owner, bot, tool_a,
           alias: "team_web",
-          sharing_mode: :shared,
+          shared: true,
           sequence: 10
         )
 
       binding_b =
         create_bot_tool_binding!(owner, bot, tool_b,
           alias: "docs",
-          sharing_mode: :shared,
+          shared: true,
           sequence: 20
+        )
+
+      block = create_knowledge_block!(owner)
+
+      block_binding =
+        create!(
+          BotKnowledgeBlock,
+          %{bot_id: bot.id, knowledge_block_id: block.id, enabled: false},
+          owner
         )
 
       payload =
@@ -139,18 +149,31 @@ defmodule IntellectualClubWeb.Bff.SharingControllerTest do
         |> sign_in_conn(owner.username, password)
         |> put("/api/bff/bots/#{bot.id}/shares", %{
           "group_ids" => [group_b.id, group_a.id],
-          "tool_modes" => %{
-            Integer.to_string(binding_a.id) => "per_user",
-            Integer.to_string(binding_b.id) => "shared"
+          "block_sharing" => %{Integer.to_string(block_binding.id) => true},
+          "tool_sharing" => %{
+            Integer.to_string(binding_a.id) => false,
+            Integer.to_string(binding_b.id) => true
           }
         })
         |> json_response(200)
 
       assert payload["group_ids"] == Enum.sort([group_a.id, group_b.id])
 
-      assert payload["tool_modes"] == %{
-               Integer.to_string(binding_a.id) => "per_user",
-               Integer.to_string(binding_b.id) => "shared"
+      assert Enum.map(
+               payload["tool_bindings"],
+               &{&1["id"], &1["name"], &1["alias"], &1["enabled"]}
+             ) == [
+               {binding_a.id, tool_a.name, tool_a.alias, true},
+               {binding_b.id, tool_b.name, tool_b.alias, true}
+             ]
+
+      assert payload["block_sharing"] == %{Integer.to_string(block_binding.id) => true}
+      refute Ash.get!(BotKnowledgeBlock, block_binding.id, actor: owner).enabled
+      assert Ash.get!(BotKnowledgeBlock, block_binding.id, actor: member_b).shared
+
+      assert payload["tool_sharing"] == %{
+               Integer.to_string(binding_a.id) => false,
+               Integer.to_string(binding_b.id) => true
              }
 
       share_group_ids =
@@ -161,8 +184,87 @@ defmodule IntellectualClubWeb.Bff.SharingControllerTest do
         |> Enum.sort()
 
       assert share_group_ids == Enum.sort([group_a.id, group_b.id])
-      assert Ash.get!(BotToolBinding, binding_a.id, actor: owner).sharing_mode == :per_user
-      assert Ash.get!(BotToolBinding, binding_b.id, actor: owner).sharing_mode == :shared
+      refute Ash.get!(BotToolBinding, binding_a.id, actor: owner).shared
+      assert Ash.get!(BotToolBinding, binding_b.id, actor: owner).shared
+    end
+
+    test "flag-only edits preserve current groups and a stale group replacement rolls back all edits",
+         %{conn: conn} do
+      %{user: owner, password: password} = user_fixture()
+      %{group: a} = user_group_fixture(%{users: [owner]})
+      %{group: b} = user_group_fixture(%{users: [owner]})
+      bot = create_bot!(owner)
+      old_share = share_bot!(owner, bot, a)
+      block = create_knowledge_block!(owner, name: "Optional prompt")
+
+      binding =
+        create!(
+          BotKnowledgeBlock,
+          %{bot_id: bot.id, knowledge_block_id: block.id, enabled: false},
+          owner
+        )
+
+      signed_in = sign_in_conn(conn, owner.username, password)
+      path = "/api/bff/bots/#{bot.id}/shares"
+      snapshot = signed_in |> get(path) |> json_response(200)
+      assert snapshot["group_ids"] == [a.id]
+
+      assert snapshot["block_bindings"] == [
+               %{"id" => binding.id, "name" => block.name, "alias" => nil, "enabled" => false}
+             ]
+
+      # Groups changed in another window after this snapshot.
+      signed_in
+      |> put(path, %{group_ids: [b.id], expected_group_ids: [a.id]})
+      |> json_response(200)
+
+      refute Ash.get!(BotShare, old_share.id, actor: owner, not_found_error?: false)
+
+      updated =
+        signed_in
+        |> put(path, %{block_sharing: %{to_string(binding.id) => true}})
+        |> json_response(200)
+
+      assert updated["group_ids"] == [b.id]
+
+      signed_in
+      |> put(path, %{
+        group_ids: [a.id, b.id],
+        expected_group_ids: [a.id],
+        block_sharing: %{to_string(binding.id) => false}
+      })
+      |> json_response(409)
+
+      actual = signed_in |> get(path) |> json_response(200)
+      assert actual["group_ids"] == [b.id]
+      assert actual["block_sharing"][to_string(binding.id)]
+      assert (signed_in |> put(path, %{group_ids: []}) |> json_response(200))["group_ids"] == []
+    end
+
+    test "rejects stale or non-boolean publication settings instead of applying group changes", %{
+      conn: conn
+    } do
+      %{user: owner, password: password} = user_fixture()
+      %{group: group} = user_group_fixture(%{users: [owner]})
+      bot = create_bot!(owner)
+      signed_in = sign_in_conn(conn, owner.username, password)
+      path = "/api/bff/bots/#{bot.id}/shares"
+
+      for invalid <- [
+            %{"tool_modes" => %{}},
+            %{"tool_sharing" => %{"1" => "false"}},
+            %{"block_sharing" => []}
+          ] do
+        signed_in |> put(path, Map.put(invalid, "group_ids", [group.id])) |> json_response(422)
+      end
+
+      assert signed_in |> get(path) |> json_response(200) == %{
+               "group_ids" => [],
+               "tool_sharing" => %{},
+               "block_sharing" => %{},
+               "tool_bindings" => [],
+               "block_bindings" => []
+             }
     end
 
     test "PUT /api/bff/bots/:id/shares rejects groups outside actor memberships", %{conn: conn} do
@@ -179,9 +281,10 @@ defmodule IntellectualClubWeb.Bff.SharingControllerTest do
       assert payload["error"] == "You can only share to your own groups."
     end
 
-    test "PUT /api/bff/bots/:id/shares rolls back group changes when tool_modes are invalid", %{
-      conn: conn
-    } do
+    test "PUT /api/bff/bots/:id/shares rolls back groups and tool publication if a block binding does not belong to the bot",
+         %{
+           conn: conn
+         } do
       %{user: owner, password: password} = user_fixture()
       %{user: member} = user_fixture()
       %{group: group} = user_group_fixture(%{users: [owner, member]})
@@ -191,7 +294,7 @@ defmodule IntellectualClubWeb.Bff.SharingControllerTest do
       binding =
         create_bot_tool_binding!(owner, bot, tool,
           alias: "team_web",
-          sharing_mode: :shared,
+          shared: true,
           sequence: 10
         )
 
@@ -200,11 +303,12 @@ defmodule IntellectualClubWeb.Bff.SharingControllerTest do
         |> sign_in_conn(owner.username, password)
         |> put("/api/bff/bots/#{bot.id}/shares", %{
           "group_ids" => [group.id],
-          "tool_modes" => %{"999999" => "shared"}
+          "tool_sharing" => %{to_string(binding.id) => false},
+          "block_sharing" => %{"999999" => true}
         })
         |> json_response(422)
 
-      assert payload["error"] == "tool_modes contains unknown bot tool bindings."
+      assert payload["error"] == "Unknown binding for this bot."
 
       shares =
         BotShare
@@ -212,7 +316,7 @@ defmodule IntellectualClubWeb.Bff.SharingControllerTest do
         |> Ash.read!(actor: owner)
 
       assert shares == []
-      assert Ash.get!(BotToolBinding, binding.id, actor: owner).sharing_mode == :shared
+      assert Ash.get!(BotToolBinding, binding.id, actor: owner).shared
     end
 
     test "configuration share endpoints replace groups and stay owner-only", %{conn: conn} do

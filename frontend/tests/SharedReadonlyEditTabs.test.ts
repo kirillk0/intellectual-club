@@ -1,6 +1,6 @@
 import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils';
 import { VueQueryPlugin } from '@tanstack/vue-query';
-import { nextTick, type Component } from 'vue';
+import { nextTick, ref, type Component } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
 
 const jsonApiMocks = vi.hoisted(() => ({
@@ -64,6 +64,10 @@ vi.mock('@/api/knowledgeBlockFiles', async () => {
   };
 });
 
+import { usePersonalBotBindings } from '@/features/catalogs/model/usePersonalBotBindings';
+import BotEditView from '@/views/catalogs/BotEditView.vue';
+import BotKnowledgeBlocksSection from '@/features/catalogs/components/BotKnowledgeBlocksSection.vue';
+import BotToolsSection from '@/features/catalogs/components/BotToolsSection.vue';
 import KnowledgeBlockDetailsSection from '@/features/catalogs/components/knowledge-block/KnowledgeBlockDetailsSection.vue';
 import KnowledgeBlockMainFields from '@/features/catalogs/components/knowledge-block/KnowledgeBlockMainFields.vue';
 import KnowledgeBlockTabsNav from '@/features/catalogs/components/knowledge-block/KnowledgeBlockTabsNav.vue';
@@ -223,6 +227,7 @@ async function mountView(component: Component, path: string) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
+      { path: '/catalogs/bots/:id', component: { template: '<div />' } },
       { path: '/catalogs/knowledge-blocks/:id', component: { template: '<div />' } },
       { path: '/catalogs/llm-providers/:id', component: { template: '<div />' } },
       { path: '/catalogs/tools/:id', component: { template: '<div />' } },
@@ -287,6 +292,86 @@ describe('shared read-only editor tabs', () => {
     serverStateQueryClient.clear();
     useNavigationStack().reset();
     vi.useRealTimers();
+  });
+
+  it('adds owned blocks and tools to a shared bot without editing the bot or requiring a matching alias', async () => {
+    jsonApiMocks.get.mockResolvedValue(readonlyDocument('bots', { name: 'Shared bot' }));
+    jsonApiMocks.list.mockImplementation(async (path: string) => ({ data:
+      path === '/api/ash/tool-instances' || path === '/api/ash/knowledge-blocks'
+        ? [
+          { id: '5', type: path.split('/').pop(), attributes: { name: 'Mine', alias: 'my_unrelated_alias', can_edit: true } },
+          { id: '6', type: path.split('/').pop(), attributes: { name: 'Private to someone else', can_edit: false } },
+        ] : [],
+    }));
+    jsonApiMocks.create.mockResolvedValue({ data: { id: '100' } });
+    const view = await mountView(BotEditView, '/catalogs/bots/27');
+    expect(view.get<HTMLInputElement>('input.full').attributes('disabled')).toBeDefined();
+    await tabByText(view, 'Blocks').trigger('click');
+    const [base, personal] = view.findAllComponents(BotKnowledgeBlocksSection);
+    expect(base!.props('sharedReadonly')).toBe(true);
+    expect(personal!.props('sharedReadonly')).toBe(false);
+    expect(personal!.props('knowledgeBlocks').map((row) => row.id)).toEqual([5]);
+    personal!.vm.$emit('add-blocks', [5, 6]);
+    await flushPromises();
+    expect(jsonApiMocks.create).toHaveBeenCalledExactlyOnceWith('/api/ash/bot-user-knowledge-blocks', 'bot-user-knowledge-blocks', {
+      bot_id: 27, knowledge_block_id: 5, enabled: true, sequence: 0,
+    });
+    personal!.vm.$emit('set-enabled', 100, false);
+    await flushPromises();
+    expect(jsonApiMocks.update).toHaveBeenCalledExactlyOnceWith('/api/ash/bot-user-knowledge-blocks', 'bot-user-knowledge-blocks', 100, { enabled: false });
+    await tabByText(view, 'Tools').trigger('click');
+    const [tools, myTools] = view.findAllComponents(BotToolsSection);
+    expect(tools!.props('sortedToolBindings')).toEqual([]);
+    const library = myTools!.props('selectableTools')!;
+    expect(library.map((row) => row.id)).toEqual([5]);
+    await myTools!.props('addToolBindings')(library);
+    await flushPromises();
+    expect(jsonApiMocks.create).toHaveBeenLastCalledWith('/api/ash/bot-user-tool-bindings', 'bot-user-tool-bindings', {
+      bot_id: 27, tool_instance_id: 5, enabled: true, sequence: 0,
+    });
+    expect(view.getComponent(CrudHeader).props('dirty')).toBe(false);
+    view.getComponent(CrudHeader).vm.$emit('save');
+    await flushPromises();
+    expect(jsonApiMocks.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves the order of densely ranked personal bindings if preparing a move fails', async () => {
+    const list = usePersonalBotBindings(ref(27), 'tool_instance');
+    list.hydrate([1, 2, 3].map((id) => ({ id: String(id), type: 'bot-user-tool-bindings',
+      attributes: { tool_instance_id: id + 100, enabled: true, sequence: 0 } })));
+    jsonApiMocks.update.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('Unavailable'));
+    await list.move(3, -1);
+    expect(list.error.value).not.toBe('');
+    expect(list.rows.value.map((row) => row.id)).toEqual([1, 2, 3]);
+    jsonApiMocks.update.mockResolvedValue({});
+    await list.move(3, -1);
+    expect(list.error.value).toBe('');
+    expect(list.rows.value.map((row) => row.id)).toEqual([1, 3, 2]);
+  });
+
+  it('keeps publication out of ordinary bot and binding updates', async () => {
+    const document: JsonApiSingleResponse = {
+      data: {
+        id: '27', type: 'bots', attributes: { can_edit: true, name: 'Owned bot' },
+        relationships: { tool_bindings: { data: [{ type: 'bot-tool-bindings', id: '101' }] } },
+      },
+      included: [{ id: '101', type: 'bot-tool-bindings', attributes: { tool_instance_id: 5, enabled: true, shared: true } }],
+    };
+    jsonApiMocks.get.mockResolvedValue(document);
+    jsonApiMocks.update.mockResolvedValue(document);
+    const view = await mountView(BotEditView, '/catalogs/bots/27');
+    await view.get('input.full').setValue('New name');
+    view.getComponent(CrudHeader).vm.$emit('save');
+    await flushPromises();
+    const first = jsonApiMocks.update.mock.calls[0]![3];
+    expect(first).not.toHaveProperty('tool_bindings');
+    expect(first).not.toHaveProperty('knowledge_block_bindings');
+    await tabByText(view, 'Tools').trigger('click');
+    view.getComponent(BotToolsSection).vm.$emit('toggle-tool-binding', 101, false);
+    await nextTick();
+    view.getComponent(CrudHeader).vm.$emit('save');
+    await flushPromises();
+    expect(jsonApiMocks.update.mock.calls[1]![3].tool_bindings).toEqual([{ id: 101, tool_instance_id: 5, enabled: false }]);
   });
 
   it('switches LLM provider tabs while keeping its fields disabled', async () => {

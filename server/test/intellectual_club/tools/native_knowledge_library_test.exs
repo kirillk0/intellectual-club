@@ -1,7 +1,7 @@
 defmodule IntellectualClub.Tools.NativeKnowledgeLibraryTest do
   use IntellectualClub.DataCase, async: false
   alias IntellectualClub.Accounts.UserKnowledgeBlock
-  alias IntellectualClub.Bots.BotKnowledgeBlock
+  alias IntellectualClub.Bots.{BotKnowledgeBlock, BotUserKnowledgeBlock}
   alias IntellectualClub.Chat.{ChatKnowledgeBlock, ContentFiles}
   alias IntellectualClub.Files
   alias IntellectualClub.Knowledge.KnowledgeBlock
@@ -275,7 +275,7 @@ defmodule IntellectualClub.Tools.NativeKnowledgeLibraryTest do
 
     tool = create_library_tool!(owner, tag.id)
     bot = create_bot!(owner, max_tool_rounds: 10, name: "Shared library bot")
-    create_bot_tool_binding!(owner, bot, tool)
+    create_bot_tool_binding!(owner, bot, tool, shared: true)
     share_bot!(owner, bot, group)
 
     assert {:error, _error} = Ash.get(KnowledgeBlock, block.id, actor: recipient)
@@ -330,7 +330,7 @@ defmodule IntellectualClub.Tools.NativeKnowledgeLibraryTest do
     assert call!(owner_copy, owner, "create_block", attrs)["block_id"]
 
     bot = create_bot!(owner, max_tool_rounds: 10, name: "Shared duplicate bot")
-    create_bot_tool_binding!(owner, bot, tool)
+    create_bot_tool_binding!(owner, bot, tool, shared: true)
     share_bot!(owner, bot, group)
 
     recipient_copy =
@@ -398,7 +398,7 @@ defmodule IntellectualClub.Tools.NativeKnowledgeLibraryTest do
       %{user: recipient} = user_fixture()
       %{group: group} = user_group_fixture(%{users: [owner, recipient]})
       bot = create_bot!(owner)
-      create_bot_tool_binding!(owner, bot, tool)
+      create_bot_tool_binding!(owner, bot, tool, shared: true)
       share_bot!(owner, bot, group)
 
       visible = fn actor ->
@@ -719,6 +719,12 @@ defmodule IntellectualClub.Tools.NativeKnowledgeLibraryTest do
         outside_tag: &attach_tag!(owner, &1, outside),
         profile: &create!(UserKnowledgeBlock, %{knowledge_block_id: &1.id}, owner),
         bot: &create!(BotKnowledgeBlock, %{bot_id: bot.id, knowledge_block_id: &1.id}, owner),
+        personal_bot:
+          &create!(
+            BotUserKnowledgeBlock,
+            %{bot_id: bot.id, knowledge_block_id: &1.id, enabled: false},
+            owner
+          ),
         handoff: &create_bot!(owner, handoff_message_block_id: &1.id),
         config:
           &create!(

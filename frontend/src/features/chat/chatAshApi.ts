@@ -4,6 +4,7 @@ import {
   jsonApiUpdate,
   type JsonApiMutationResponse,
 } from '@/api/jsonApi';
+import type { ChatBindingOverride } from '@/features/chat/types';
 import { publishChatChange } from '@/features/chat/chatEvents';
 
 const CHAT_BASE_PATH = '/api/ash/chats';
@@ -38,7 +39,7 @@ export async function continueChatRecord(sourceChatId: number): Promise<number> 
   return id;
 }
 
-export async function updateChatRecord(chatId: number, attributes: ChatAttributes): Promise<void> {
+export async function updateChatRecord(chatId: number, attributes: ChatAttributes & { binding_overrides?: ChatBindingOverride[] }): Promise<void> {
   await jsonApiUpdate(CHAT_BASE_PATH, CHAT_TYPE, chatId, attributes);
   publishChatChange({ operation: 'touch', id: chatId, patch: attributes, meta: { reason: 'update' } });
 }

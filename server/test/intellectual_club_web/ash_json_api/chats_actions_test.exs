@@ -23,6 +23,214 @@ defmodule IntellectualClubWeb.AshJsonApi.ChatsActionsTest do
 
   require Ash.Query
 
+  describe "chat binding overrides" do
+    alias IntellectualClub.Bots.{BotKnowledgeBlock, BotUserKnowledgeBlock}
+    alias IntellectualClub.Chat.BindingOverrides
+    alias IntellectualClub.Tools.BotUserToolBinding
+
+    test "pins either boolean independently of defaults, copies only pins and resets one target",
+         %{conn: conn} do
+      %{user: actor} = fixture = user_fixture()
+      bot = create_bot!(actor)
+      chat = create_empty_chat!(actor, bot_id: bot.id)
+      other = create_empty_chat!(actor, bot_id: bot.id)
+      block = create_knowledge_block!(actor)
+
+      base =
+        create!(
+          BotKnowledgeBlock,
+          %{bot_id: bot.id, knowledge_block_id: block.id, enabled: false},
+          actor
+        )
+
+      personal =
+        create!(
+          BotUserToolBinding,
+          %{bot_id: bot.id, tool_instance_id: create_tool_instance!(actor).id},
+          actor
+        )
+
+      pin = %{"kind" => "bot_block", "binding_id" => base.id, "enabled" => true}
+      off = %{"kind" => "personal_tool", "binding_id" => personal.id, "enabled" => false}
+
+      patch = fn attrs ->
+        conn
+        |> recycle()
+        |> sign_in_conn(fixture)
+        |> json_api_patch("/api/ash/chats/#{chat.id}", json_api_data("chats", attrs))
+      end
+
+      expected = %{{:bot_block, base.id} => true, {:personal_tool, personal.id} => false}
+      assert BindingOverrides.for_chat(chat, actor) == %{}
+      patch.(%{"binding_overrides" => [pin, off]}) |> json_response(200)
+      assert BindingOverrides.for_chat(chat, actor) == expected
+      assert BindingOverrides.for_chat(other, actor) == %{}
+      refute Ash.get!(BotKnowledgeBlock, base.id, actor: actor).enabled
+
+      # A bot toggle agreeing with a pinned value does not turn the pin back into inheritance.
+      base |> Ash.Changeset.for_update(:update, %{enabled: true}, actor: actor) |> Ash.update!()
+      patch.(%{"note" => "unrelated change"}) |> json_response(200)
+      assert BindingOverrides.for_chat(chat, actor) == expected
+      copy = create!(Chat, :copy, %{id: chat.id}, actor)
+      assert BindingOverrides.for_chat(copy, actor) == expected
+
+      patch.(%{"binding_overrides" => [%{off | "enabled" => nil}]}) |> json_response(200)
+      assert BindingOverrides.for_chat(chat, actor) == %{{:bot_block, base.id} => true}
+      assert BindingOverrides.for_chat(copy, actor) == expected
+
+      # Unlink/re-add preserves neither this chat's nor its copy's old binding pin.
+      Ash.destroy!(base, actor: actor)
+
+      new_base =
+        create!(BotKnowledgeBlock, %{bot_id: bot.id, knowledge_block_id: block.id}, actor)
+
+      assert base.id != new_base.id
+      assert BindingOverrides.for_chat(chat, actor) == %{}
+      assert BindingOverrides.for_chat(copy, actor) == %{{:personal_tool, personal.id} => false}
+      assert patch.(%{"binding_overrides" => [pin]}).status in [400, 422]
+    end
+
+    test "writes validate the whole delta against the current bot, personal owner, and share", %{
+      conn: conn
+    } do
+      %{user: owner} = user_fixture()
+      %{user: member} = fixture = user_fixture()
+      %{group: group} = user_group_fixture(%{users: [owner, member]})
+      bot = create_bot!(owner)
+      grant = share_bot!(owner, bot, group)
+
+      private_tool =
+        create_bot_tool_binding!(owner, bot, create_tool_instance!(owner), shared: false)
+
+      shared_tool =
+        create_bot_tool_binding!(owner, bot, create_tool_instance!(owner),
+          shared: true,
+          enabled: false
+        )
+
+      personal =
+        create!(
+          BotUserKnowledgeBlock,
+          %{bot_id: bot.id, knowledge_block_id: create_knowledge_block!(member).id},
+          member
+        )
+
+      theirs =
+        create!(
+          BotUserKnowledgeBlock,
+          %{bot_id: bot.id, knowledge_block_id: create_knowledge_block!(owner).id},
+          owner
+        )
+
+      other_bot = create_bot!(member)
+      unrelated = create_bot_tool_binding!(member, other_bot, create_tool_instance!(member))
+      chat = create_empty_chat!(member, bot_id: bot.id)
+
+      patch = fn attrs ->
+        conn
+        |> recycle()
+        |> sign_in_conn(fixture)
+        |> json_api_patch("/api/ash/chats/#{chat.id}", json_api_data("chats", attrs))
+      end
+
+      pin = %{"kind" => "bot_tool", "binding_id" => shared_tool.id, "enabled" => true}
+      private_pin = %{"kind" => "personal_block", "binding_id" => personal.id, "enabled" => false}
+      patch.(%{"binding_overrides" => [pin, private_pin]}) |> json_response(200)
+      expected = %{{:bot_tool, shared_tool.id} => true, {:personal_block, personal.id} => false}
+      assert BindingOverrides.for_chat(chat, member) == expected
+      assert BindingOverrides.for_chat(chat, owner) == %{}
+
+      for invalid <- [
+            %{pin | "binding_id" => private_tool.id},
+            %{pin | "binding_id" => unrelated.id},
+            %{private_pin | "binding_id" => theirs.id},
+            Map.delete(pin, "enabled"),
+            %{pin | "kind" => "other"}
+          ] do
+        assert patch.(%{"binding_overrides" => [%{private_pin | "enabled" => nil}, invalid]}).status in [
+                 400,
+                 422
+               ]
+
+        assert BindingOverrides.for_chat(chat, member) == expected
+      end
+
+      # Switching back never revives an old pin. A fresh bot grant is also required for personal pins.
+      patch.(%{"bot_id" => other_bot.id}) |> json_response(200)
+
+      assert {:error, _} =
+               chat
+               |> Ash.Changeset.for_update(
+                 :update,
+                 %{note: "stale draft", binding_overrides: [pin]},
+                 actor: member
+               )
+               |> Ash.update()
+
+      assert Ash.get!(Chat, chat.id, actor: member).bot_id == other_bot.id
+      refute Ash.get!(Chat, chat.id, actor: member).note == "stale draft"
+      patch.(%{"bot_id" => bot.id}) |> json_response(200)
+      assert BindingOverrides.for_chat(chat, member) == %{}
+      patch.(%{"binding_overrides" => [private_pin]}) |> json_response(200)
+      Ash.destroy!(grant, actor: owner)
+      assert BindingOverrides.for_chat(chat, member) == %{}
+      assert patch.(%{"binding_overrides" => [private_pin]}).status in [400, 403, 422]
+    end
+
+    test "a shared chat reader sees published base pins but cannot copy personal pins or write",
+         %{conn: conn} do
+      %{user: owner} = user_fixture()
+      %{user: reader} = fixture = user_fixture()
+      %{group: group} = user_group_fixture(%{users: [owner, reader]})
+      bot = create_bot!(owner)
+      share_bot!(owner, bot, group)
+      configuration = create_configuration!(owner, provider: create_provider!(owner))
+      share_configuration!(owner, configuration, group)
+      chat = create_empty_chat!(owner, bot_id: bot.id, llm_configuration_id: configuration.id)
+      share_chat!(owner, chat, group)
+      shared = create_bot_tool_binding!(owner, bot, create_tool_instance!(owner), shared: true)
+      private = create_bot_tool_binding!(owner, bot, create_tool_instance!(owner), shared: false)
+
+      personal =
+        create!(
+          BotUserKnowledgeBlock,
+          %{bot_id: bot.id, knowledge_block_id: create_knowledge_block!(owner).id},
+          owner
+        )
+
+      rows =
+        for {kind, binding} <- [
+              {"bot_tool", shared},
+              {"bot_tool", private},
+              {"personal_block", personal}
+            ],
+            do: %{kind: kind, binding_id: binding.id, enabled: false}
+
+      chat
+      |> Ash.Changeset.for_update(:update, %{binding_overrides: rows}, actor: owner)
+      |> Ash.update!()
+
+      expected = %{{:bot_tool, shared.id} => false}
+      assert BindingOverrides.for_chat(chat, reader) == expected
+
+      for action <- [:copy, :continue] do
+        copy = create!(Chat, action, %{id: chat.id}, reader)
+        assert BindingOverrides.for_chat(copy, reader) == expected
+      end
+
+      denied =
+        conn
+        |> sign_in_conn(fixture)
+        |> json_api_patch(
+          "/api/ash/chats/#{chat.id}",
+          json_api_data("chats", %{"binding_overrides" => rows})
+        )
+
+      assert denied.status in [403, 404]
+      assert map_size(BindingOverrides.for_chat(chat, owner)) == 3
+    end
+  end
+
   describe "message search and flat conversation reads" do
     test "search returns all matching messages with flat text and real pagination", %{conn: conn} do
       %{user: actor, password: password} = user_fixture()

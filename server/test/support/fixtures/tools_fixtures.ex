@@ -86,14 +86,14 @@ defmodule IntellectualClub.ToolsFixtures do
   end
 
   @doc """
-  Binds `tool` to `bot`. Defaults: `sharing_mode: :shared`, `enabled: true`,
+  Binds `tool` to `bot`. Defaults: `shared: false`, `enabled: true`,
   `sequence: 0`.
   """
   def create_bot_tool_binding!(actor, bot, tool, attrs \\ %{}) do
     defaults = %{
       bot_id: bot.id,
       tool_instance_id: tool.id,
-      sharing_mode: :shared,
+      shared: false,
       enabled: true,
       sequence: 0
     }

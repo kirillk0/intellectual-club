@@ -302,3 +302,68 @@ then commits all personal archive writes together. A changed snapshot returns
 409 with `error: "stale_archive_preview"`; refresh the preview and obtain a new
 explicit confirmation. Empty valid snapshots return count zero. Successful
 writes invalidate the requesting user's list through the existing SSE stream.
+
+## Bot sharing and chat overrides
+
+A bot's block and tool bindings have independent `enabled` (the default for a
+chat) and `shared` (publish this resource through the bot) flags. New bindings
+are private until published. Publication applies to all groups with the bot,
+including for disabled bindings; private bindings are not slots or requirements
+for recipients. The underlying resource's own group shares are independent.
+Publishing can authorize use of a tool's credentials or a block's attached
+files and managed secrets. The selection UI never returns secret values.
+
+The bot sharing endpoint accepts `group_ids` and the `tool_sharing` and
+`block_sharing` maps of binding ID to boolean. Omitted binding IDs or an omitted
+`group_ids` remain unchanged; an explicit `group_ids: []` unshares the bot from all
+groups. When changing groups the editor also sends `expected_group_ids` from
+its initial snapshot. A mismatch returns HTTP 409 without applying any group
+or binding changes. Responses include ordered `tool_bindings` and
+`block_bindings` with current binding IDs, names, aliases and enable defaults.
+The migration publishes only
+previously enabled shared tools and enabled bot blocks. Former `per_user`
+base tools start private and disabled even for the bot owner; existing users'
+personal tool bindings remain unchanged.
+
+Personal bot additions (`bot-user-tool-bindings`, `bot-user-knowledge-blocks`)
+belong to a single user and bot. They need no matching resource on the bot;
+they do not edit the bot or turn the user's resource into a shared resource.
+Personal blocks follow bot blocks and precede chat blocks. Among enabled tools
+with the same alias, an explicit chat binding wins over the user's personal
+binding, which wins over the bot's binding. Disabling one source does not ban a
+different source of the same alias. A shared-chat reader cannot add resources
+or toggle options in someone else's chat.
+Sharing a chat explicitly publishes its history to the group, including saved
+requests and tool results from past and future turns. This may include text
+from private blocks or data returned by personal tools; unpublishing a bot
+binding does not redact already stored steps. Reading that history does not
+grant the ability to use the underlying resource in another chat.
+
+`GET /api/bff/chat-state/:id/settings` includes `binding_options` for visible
+bot and personal bindings (including disabled ones). Each contains `kind`,
+`binding_id`, `name`, `alias`, `sequence`, `base_enabled`, nullable
+`override_enabled`, `effective_enabled`, and `shadowed` (an enabled tool lost
+the alias to another binding). The `target` for a card has the catalog resource
+`id` (not the binding ID), plus `type`, `type_title` and `outlet_online` for a
+tool. Block cards use `target.id` to look up display metadata in the settings'
+knowledge block catalog. Content, credentials and execution settings are not
+part of these rows. Prompt counters, active tools and new generations use
+the effective selection.
+
+`PATCH /api/ash/chats/:id` accepts an optional `binding_overrides` array in
+`data.attributes`. Each entry changes just one binding, for example:
+
+```json
+[{"kind":"bot_block","binding_id":42,"enabled":false},
+ {"kind":"personal_tool","binding_id":17,"enabled":null}]
+```
+
+Valid kinds are `bot_block`, `personal_block`, `bot_tool`, and `personal_tool`.
+A boolean pins that value, even if it matches the default. Only `null` resets to
+inheritance; omitted rows are untouched. This is not a list of extra chat
+blocks/tools. Changes require an owned chat and currently accessible bindings
+of its selected bot. Removing a binding clears its pins, not other bindings for
+the same block or alias. Replace a bot tool by removing its binding and adding
+the new instance, not by changing the binding's target in place. Changing the
+chat's bot clears the old pins. Operations
+that copy chat settings for the same bot copy visible pins as independent rows.

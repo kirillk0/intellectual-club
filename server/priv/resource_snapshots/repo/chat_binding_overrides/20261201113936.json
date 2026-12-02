@@ -1,0 +1,336 @@
+{
+  "attributes": [
+    {
+      "allow_nil?": false,
+      "default": "nil",
+      "generated?": true,
+      "precision": null,
+      "primary_key?": true,
+      "references": null,
+      "scale": null,
+      "size": null,
+      "source": "id",
+      "type": "bigint"
+    },
+    {
+      "allow_nil?": false,
+      "default": "nil",
+      "generated?": false,
+      "precision": null,
+      "primary_key?": false,
+      "references": null,
+      "scale": null,
+      "size": null,
+      "source": "enabled",
+      "type": "boolean"
+    },
+    {
+      "allow_nil?": false,
+      "default": "nil",
+      "generated?": false,
+      "precision": null,
+      "primary_key?": false,
+      "references": {
+        "deferrable": false,
+        "destination_attribute": "id",
+        "destination_attribute_default": null,
+        "destination_attribute_generated": null,
+        "index?": false,
+        "index_where": null,
+        "match_tenant?": false,
+        "match_type": null,
+        "match_with": null,
+        "multitenancy": {
+          "attribute": null,
+          "global": null,
+          "strategy": null
+        },
+        "name": "chat_binding_overrides_chat_id_fkey",
+        "on_delete": "delete",
+        "on_update": null,
+        "primary_key?": true,
+        "schema": "public",
+        "table": "chats"
+      },
+      "scale": null,
+      "size": null,
+      "source": "chat_id",
+      "type": "bigint"
+    },
+    {
+      "allow_nil?": true,
+      "default": "nil",
+      "generated?": false,
+      "precision": null,
+      "primary_key?": false,
+      "references": {
+        "deferrable": false,
+        "destination_attribute": "id",
+        "destination_attribute_default": null,
+        "destination_attribute_generated": null,
+        "index?": false,
+        "index_where": null,
+        "match_tenant?": false,
+        "match_type": null,
+        "match_with": null,
+        "multitenancy": {
+          "attribute": null,
+          "global": null,
+          "strategy": null
+        },
+        "name": "chat_binding_overrides_bot_block_id_fkey",
+        "on_delete": "delete",
+        "on_update": null,
+        "primary_key?": true,
+        "schema": "public",
+        "table": "bot_knowledge_blocks"
+      },
+      "scale": null,
+      "size": null,
+      "source": "bot_block_id",
+      "type": "bigint"
+    },
+    {
+      "allow_nil?": true,
+      "default": "nil",
+      "generated?": false,
+      "precision": null,
+      "primary_key?": false,
+      "references": {
+        "deferrable": false,
+        "destination_attribute": "id",
+        "destination_attribute_default": null,
+        "destination_attribute_generated": null,
+        "index?": false,
+        "index_where": null,
+        "match_tenant?": false,
+        "match_type": null,
+        "match_with": null,
+        "multitenancy": {
+          "attribute": null,
+          "global": null,
+          "strategy": null
+        },
+        "name": "chat_binding_overrides_personal_block_id_fkey",
+        "on_delete": "delete",
+        "on_update": null,
+        "primary_key?": true,
+        "schema": "public",
+        "table": "bot_user_knowledge_blocks"
+      },
+      "scale": null,
+      "size": null,
+      "source": "personal_block_id",
+      "type": "bigint"
+    },
+    {
+      "allow_nil?": true,
+      "default": "nil",
+      "generated?": false,
+      "precision": null,
+      "primary_key?": false,
+      "references": {
+        "deferrable": false,
+        "destination_attribute": "id",
+        "destination_attribute_default": null,
+        "destination_attribute_generated": null,
+        "index?": false,
+        "index_where": null,
+        "match_tenant?": false,
+        "match_type": null,
+        "match_with": null,
+        "multitenancy": {
+          "attribute": null,
+          "global": null,
+          "strategy": null
+        },
+        "name": "chat_binding_overrides_bot_tool_id_fkey",
+        "on_delete": "delete",
+        "on_update": null,
+        "primary_key?": true,
+        "schema": "public",
+        "table": "bot_tool_bindings"
+      },
+      "scale": null,
+      "size": null,
+      "source": "bot_tool_id",
+      "type": "bigint"
+    },
+    {
+      "allow_nil?": true,
+      "default": "nil",
+      "generated?": false,
+      "precision": null,
+      "primary_key?": false,
+      "references": {
+        "deferrable": false,
+        "destination_attribute": "id",
+        "destination_attribute_default": null,
+        "destination_attribute_generated": null,
+        "index?": false,
+        "index_where": null,
+        "match_tenant?": false,
+        "match_type": null,
+        "match_with": null,
+        "multitenancy": {
+          "attribute": null,
+          "global": null,
+          "strategy": null
+        },
+        "name": "chat_binding_overrides_personal_tool_id_fkey",
+        "on_delete": "delete",
+        "on_update": null,
+        "primary_key?": true,
+        "schema": "public",
+        "table": "bot_user_tool_bindings"
+      },
+      "scale": null,
+      "size": null,
+      "source": "personal_tool_id",
+      "type": "bigint"
+    }
+  ],
+  "base_filter": null,
+  "check_constraints": [
+    {
+      "attribute": [
+        "bot_block_id",
+        "personal_block_id",
+        "bot_tool_id",
+        "personal_tool_id"
+      ],
+      "base_filter": null,
+      "check": "num_nonnulls(bot_block_id, personal_block_id, bot_tool_id, personal_tool_id) = 1",
+      "name": "chat_binding_overrides_one_target"
+    }
+  ],
+  "create_table_options": null,
+  "custom_indexes": [
+    {
+      "all_tenants?": false,
+      "concurrently": false,
+      "error_fields": [
+        "chat_id"
+      ],
+      "fields": [
+        {
+          "type": "atom",
+          "value": "chat_id"
+        }
+      ],
+      "include": null,
+      "include_base_filter?": true,
+      "message": null,
+      "name": null,
+      "nulls_distinct": true,
+      "prefix": null,
+      "table": null,
+      "unique": false,
+      "using": null,
+      "where": null
+    }
+  ],
+  "custom_statements": [
+    {
+      "after_tables": [],
+      "code?": false,
+      "down": "DROP FUNCTION clear_chat_binding_overrides_on_bot_change()",
+      "global?": false,
+      "name": "clear_chat_binding_overrides_on_bot_change",
+      "up": "CREATE FUNCTION clear_chat_binding_overrides_on_bot_change() RETURNS trigger AS $$\nBEGIN\n  DELETE FROM chat_binding_overrides WHERE chat_id = NEW.id;\n  RETURN NULL;\nEND;\n$$ LANGUAGE plpgsql;\n"
+    },
+    {
+      "after_tables": [],
+      "code?": false,
+      "down": "DROP TRIGGER chat_binding_overrides_bot_change ON chats",
+      "global?": false,
+      "name": "chat_binding_overrides_bot_change",
+      "up": "CREATE TRIGGER chat_binding_overrides_bot_change AFTER UPDATE OF bot_id ON chats\nFOR EACH ROW WHEN (OLD.bot_id IS DISTINCT FROM NEW.bot_id)\nEXECUTE FUNCTION clear_chat_binding_overrides_on_bot_change()\n"
+    }
+  ],
+  "has_create_action": false,
+  "hash": "F478FD50FDA3A31029FE61C126A3EFD207554EA20BEA5981770BF402F6D211C5",
+  "identities": [
+    {
+      "all_tenants?": false,
+      "base_filter": null,
+      "index_name": "chat_binding_overrides_bot_block_chat_index",
+      "keys": [
+        {
+          "type": "atom",
+          "value": "bot_block_id"
+        },
+        {
+          "type": "atom",
+          "value": "chat_id"
+        }
+      ],
+      "name": "bot_block_chat",
+      "nils_distinct?": true,
+      "where": null
+    },
+    {
+      "all_tenants?": false,
+      "base_filter": null,
+      "index_name": "chat_binding_overrides_bot_tool_chat_index",
+      "keys": [
+        {
+          "type": "atom",
+          "value": "bot_tool_id"
+        },
+        {
+          "type": "atom",
+          "value": "chat_id"
+        }
+      ],
+      "name": "bot_tool_chat",
+      "nils_distinct?": true,
+      "where": null
+    },
+    {
+      "all_tenants?": false,
+      "base_filter": null,
+      "index_name": "chat_binding_overrides_personal_block_chat_index",
+      "keys": [
+        {
+          "type": "atom",
+          "value": "personal_block_id"
+        },
+        {
+          "type": "atom",
+          "value": "chat_id"
+        }
+      ],
+      "name": "personal_block_chat",
+      "nils_distinct?": true,
+      "where": null
+    },
+    {
+      "all_tenants?": false,
+      "base_filter": null,
+      "index_name": "chat_binding_overrides_personal_tool_chat_index",
+      "keys": [
+        {
+          "type": "atom",
+          "value": "personal_tool_id"
+        },
+        {
+          "type": "atom",
+          "value": "chat_id"
+        }
+      ],
+      "name": "personal_tool_chat",
+      "nils_distinct?": true,
+      "where": null
+    }
+  ],
+  "multitenancy": {
+    "attribute": null,
+    "global": null,
+    "strategy": null
+  },
+  "repo": "Elixir.IntellectualClub.Repo",
+  "schema": null,
+  "table": "chat_binding_overrides",
+  "temporal": null
+}

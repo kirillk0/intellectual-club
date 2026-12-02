@@ -3,6 +3,7 @@ defmodule IntellectualClubWeb.Bff.ChatExportPayload do
   Builds the safe, presentation-oriented payload used by standalone chat exports.
   """
 
+  alias IntellectualClub.Chat.BindingOverrides
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatKnowledgeBlock
   alias IntellectualClub.Chat.ChatMessageContent
@@ -56,11 +57,13 @@ defmodule IntellectualClubWeb.Bff.ChatExportPayload do
     {chat_payloads, block_ids, tool_ids} =
       Enum.reduce(chats, {[], MapSet.new(), MapSet.new()}, fn chat,
                                                               {payloads, block_ids, tool_ids} ->
-        tool_resolution = BindingResolver.resolve_for_chat(chat, actor)
+        overrides = BindingOverrides.for_chat(chat, actor)
+        tool_resolution = BindingResolver.resolve_for_chat(chat, actor, overrides)
 
         prompt_snapshot =
           GenerationContext.prompt_snapshot!(chat,
             actor: actor,
+            binding_overrides: overrides,
             tool_resolution: tool_resolution
           )
 

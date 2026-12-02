@@ -8,6 +8,7 @@ defmodule IntellectualClub.Bots.Bot do
     extensions: [AshJsonApi.Resource],
     authorizers: [Ash.Policy.Authorizer]
 
+  alias IntellectualClub.Bots.BotUserKnowledgeBlock
   alias IntellectualClub.Bots.BotKnowledgeBlock
   alias IntellectualClub.Bots.BotCompatibleConfigurationTag
   alias IntellectualClub.Bots.Changes.DeleteBotDependents
@@ -210,6 +211,11 @@ defmodule IntellectualClub.Bots.Bot do
       public?(true)
     end
 
+    has_many :user_knowledge_block_bindings, BotUserKnowledgeBlock do
+      destination_attribute(:bot_id)
+      public?(true)
+    end
+
     has_many :user_tool_bindings, IntellectualClub.Tools.BotUserToolBinding do
       destination_attribute(:bot_id)
       public?(true)
@@ -301,7 +307,8 @@ defmodule IntellectualClub.Bots.Bot do
       :default_llm_configuration,
       :handoff_message_block,
       {:tool_bindings, [:tool_instance]},
-      {:user_tool_bindings, [:tool_instance]}
+      {:user_tool_bindings, [:tool_instance]},
+      {:user_knowledge_block_bindings, [:knowledge_block]}
     ])
   end
 
@@ -385,41 +392,25 @@ defmodule IntellectualClub.Bots.Bot do
           Enum.map(bindings, fn b ->
             %{
               knowledge_block_id: b.knowledge_block_id,
+              shared: b.shared,
               enabled: b.enabled,
               sequence: b.sequence
             }
           end)
 
-        tool_bindings =
-          BotToolBinding
-          |> Ash.Query.filter(bot_id == ^source.id)
-          |> Ash.Query.sort(sequence: :asc, id: :asc)
-          |> Ash.read!(actor: actor)
-
-        tool_binding_specs =
-          Enum.map(tool_bindings, fn b ->
-            %{
-              tool_instance_id: b.tool_instance_id,
-              sharing_mode: b.sharing_mode,
-              enabled: b.enabled,
-              sequence: b.sequence
-            }
-          end)
-
-        user_tool_bindings =
-          BotUserToolBinding
-          |> Ash.Query.filter(bot_id == ^source.id)
-          |> Ash.Query.sort(sequence: :asc, id: :asc)
-          |> Ash.read!(actor: actor)
-
-        user_tool_binding_specs =
-          Enum.map(user_tool_bindings, fn b ->
-            %{
-              tool_instance_id: b.tool_instance_id,
-              enabled: b.enabled,
-              sequence: b.sequence
-            }
-          end)
+        extra_bindings =
+          for {resource, fields} <- [
+                {BotToolBinding, [:tool_instance_id, :shared, :enabled, :sequence]},
+                {BotUserToolBinding, [:tool_instance_id, :enabled, :sequence]},
+                {BotUserKnowledgeBlock, [:knowledge_block_id, :enabled, :sequence]}
+              ],
+              binding <-
+                resource
+                |> Ash.Query.filter(bot_id == ^source.id)
+                |> Ash.Query.sort(sequence: :asc, id: :asc)
+                |> Ash.read!(actor: actor) do
+            {resource, Map.take(binding, fields)}
+          end
 
         compatible_tag_binding_specs =
           BotCompatibleConfigurationTag
@@ -459,65 +450,23 @@ defmodule IntellectualClub.Bots.Bot do
           on_match: {:update, :update},
           on_missing: {:destroy, :destroy}
         )
-        |> Ash.Changeset.put_context(:duplicate_tool_binding_specs, tool_binding_specs)
-        |> Ash.Changeset.put_context(:duplicate_user_tool_binding_specs, user_tool_binding_specs)
-        |> Ash.Changeset.put_context(:duplicate_image_file_id, source.image_file_id)
-        |> Ash.Changeset.after_action(fn changeset, duplicated ->
-          actor = changeset.context[:private][:actor]
-          tool_binding_specs = List.wrap(changeset.context[:duplicate_tool_binding_specs])
+        |> Ash.Changeset.after_action(fn _changeset, duplicated ->
+          result =
+            Enum.reduce_while(extra_bindings, :ok, fn {resource, spec}, :ok ->
+              case Ash.create(resource, Map.put(spec, :bot_id, duplicated.id),
+                     action: :create,
+                     actor: actor
+                   ) do
+                {:ok, _binding} -> {:cont, :ok}
+                {:error, error} -> {:halt, {:error, error}}
+              end
+            end)
 
-          user_tool_binding_specs =
-            List.wrap(changeset.context[:duplicate_user_tool_binding_specs])
-
-          Enum.reduce_while(tool_binding_specs, {:ok, duplicated}, fn spec, {:ok, duplicated} ->
-            BotToolBinding
-            |> Ash.Changeset.for_create(
-              :create,
-              %{
-                bot_id: duplicated.id,
-                tool_instance_id: spec.tool_instance_id,
-                sharing_mode: spec.sharing_mode,
-                enabled: spec.enabled,
-                sequence: spec.sequence
-              },
-              actor: actor
-            )
-            |> Ash.create(actor: actor)
-            |> case do
-              {:ok, _binding} -> {:cont, {:ok, duplicated}}
-              {:error, error} -> {:halt, {:error, error}}
-            end
-          end)
-          |> case do
-            {:ok, duplicated} ->
-              Enum.reduce_while(user_tool_binding_specs, {:ok, duplicated}, fn spec,
-                                                                               {:ok, duplicated} ->
-                BotUserToolBinding
-                |> Ash.Changeset.for_create(
-                  :create,
-                  %{
-                    bot_id: duplicated.id,
-                    tool_instance_id: spec.tool_instance_id,
-                    enabled: spec.enabled,
-                    sequence: spec.sequence
-                  },
-                  actor: actor
-                )
-                |> Ash.create(actor: actor)
-                |> case do
-                  {:ok, _binding} -> {:cont, {:ok, duplicated}}
-                  {:error, error} -> {:halt, {:error, error}}
-                end
-              end)
-
-            {:error, error} ->
-              {:error, error}
-          end
-          |> case do
-            {:ok, duplicated} ->
+          case result do
+            :ok ->
               maybe_attach_duplicated_image(
                 duplicated,
-                changeset.context[:duplicate_image_file_id],
+                source.image_file_id,
                 actor
               )
 

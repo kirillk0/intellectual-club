@@ -93,7 +93,7 @@ const chatSettings = (
   active_tool_instances: [],
   active_tool_bindings: [],
   artifact_tools_available: false,
-  missing_required_per_user_tool_aliases: [],
+  binding_options: [],
   options: {
     bots: [],
     llm_configurations: llmConfigurations,
@@ -604,6 +604,32 @@ describe('useChatViewModel loading', () => {
     expect(viewModel.historyReadonly.value).toBe(false);
   });
 
+  it('refreshes inherited defaults on reopening the library without discarding pinned drafts', async () => {
+    const settings = chatSettings();
+    settings.binding_options = [1, 2].map((id) => ({
+      kind: 'bot_block', binding_id: id, target: { id: id + 10 }, name: `Block ${id}`, alias: null, sequence: id,
+      base_enabled: true, effective_enabled: true, override_enabled: null, shadowed: false,
+    }));
+    apiMocks.get.mockImplementation((path: string) => {
+      if (path.endsWith('/settings')) return Promise.resolve(structuredClone(settings));
+      if (path === '/api/bff/chat-state/1') return Promise.resolve(chatState(1));
+      return Promise.resolve(undefined);
+    });
+    const { viewModel } = await mountViewModel();
+    await flushPromises();
+    viewModel.setBindingOverride({ kind: 'bot_block', binding_id: 1, enabled: false });
+    viewModel.rightOpen.value = false;
+    await flushPromises();
+    settings.binding_options.forEach((row) => { row.base_enabled = false; row.effective_enabled = false; });
+    viewModel.rightOpen.value = true;
+    await flushPromises();
+    expect(viewModel.bindingOptions.value.map((row) => [row.base_enabled, row.override_enabled])).toEqual([
+      [false, false], [false, null],
+    ]);
+    expect(viewModel.chatTabDirty.value).toBe(true);
+    expect(apiMocks.get.mock.calls.filter(([path]) => path.endsWith('/settings'))).toHaveLength(2);
+  });
+
   it('refreshes both tool panels without reloading settings while the chat is unchanged', async () => {
     vi.useFakeTimers();
     const tool = { id: 12, name: 'Outlet', alias: 'outlet', type: 'outlet', outlet_online: false };
@@ -613,9 +639,17 @@ describe('useChatViewModel loading', () => {
     settings.active_tool_bindings = [{ ...binding, source: 'chat', tool_instance: { ...tool } }];
     settings.chat_tool_bindings = [{ ...binding, chat_id: 1, enabled: true }];
     settings.options.tool_instances = [{ ...tool }];
+    settings.binding_options = [{
+      kind: 'bot_tool', binding_id: 9, name: tool.name, alias: tool.alias, sequence: 0,
+      base_enabled: false, effective_enabled: false, override_enabled: null, shadowed: false,
+      target: { id: 13, type: tool.type, outlet_online: false },
+    }];
     apiMocks.get.mockImplementation((path: string) => {
       if (path.endsWith('/settings')) return Promise.resolve(settings);
       if (path === '/api/bff/chat-state/1') return Promise.resolve(chatState(1));
+      if (path === '/api/bff/tools/status?ids=12%2C13') {
+        return Promise.resolve({ tools: [{ id: 12, outlet_online: true }, { id: 13, outlet_online: true }] });
+      }
       if (path === '/api/bff/tools/status?ids=12') {
         return Promise.resolve({ tools: [{ id: 12, outlet_online: true }] });
       }
@@ -632,10 +666,15 @@ describe('useChatViewModel loading', () => {
     expect(viewModel.activeToolInstances.value[0]?.outlet_online).toBe(true);
     expect(viewModel.toolIsOnline(12)).toBe(true);
     expect(viewModel.chatToolBindings.value[0]?.enabled).toBe(false);
+    expect(viewModel.bindingOptions.value[0].target).toMatchObject({ outlet_online: true });
     expect(viewModel.chatTabDirty.value).toBe(true);
     expect(apiMocks.get.mock.calls.filter(([path]) => path.endsWith('/settings'))).toHaveLength(1);
     expect(apiMocks.get.mock.calls.filter(([path]) => path === '/api/bff/chat-state/1')).toHaveLength(1);
     expect(apiMocks.get.mock.calls.filter(([path]) => path.startsWith('/api/bff/tools/status'))).toHaveLength(1);
+    viewModel.rightOpen.value = false;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(apiMocks.get.mock.calls.filter(([path]) => path.startsWith('/api/bff/tools/status')).map(([path]) => path))
+      .toEqual(['/api/bff/tools/status?ids=12%2C13', '/api/bff/tools/status?ids=12']);
   });
 
   it('returns to the parent chat after opening a subchat from a stacked chat', async () => {

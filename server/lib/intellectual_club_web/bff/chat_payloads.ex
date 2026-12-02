@@ -4,6 +4,7 @@ defmodule IntellectualClubWeb.Bff.ChatPayloads do
   """
 
   alias IntellectualClub.Bots.Bot
+  alias IntellectualClub.Chat.{BindingOverrides, BotBindings}
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatKnowledgeBlock
   alias IntellectualClub.Chat.Metrics, as: ChatMetrics
@@ -67,12 +68,14 @@ defmodule IntellectualClubWeb.Bff.ChatPayloads do
   def settings(%Chat{} = chat, actor) do
     chat_blocks = load_chat_blocks(chat.id, actor)
     chat_tool_bindings = load_chat_tool_bindings(chat.id, actor)
-    tool_resolution = BindingResolver.resolve_for_chat(chat, actor)
+    overrides = BindingOverrides.for_chat(chat, actor)
+    tool_resolution = BindingResolver.resolve_for_chat(chat, actor, overrides)
     history = Threads.active_branch(chat, actor)
 
     prompt_context =
       prompt_context(chat, actor,
         history: history,
+        binding_overrides: overrides,
         tool_resolution: tool_resolution
       )
 
@@ -93,7 +96,8 @@ defmodule IntellectualClubWeb.Bff.ChatPayloads do
       active_tool_bindings:
         Enum.map(tool_resolution.effective_tool_bindings, &Serializer.active_tool_binding/1),
       artifact_tools_available: tool_resolution.artifact_tools_available,
-      missing_required_per_user_tool_aliases: tool_resolution.missing_aliases,
+      binding_options:
+        BotBindings.options(chat, actor, overrides, tool_resolution.effective_tool_bindings),
       options: %{
         no_bot_last_activity_at:
           Serializer.datetime_iso(ListingStats.no_bot_last_activity_at(actor)),
@@ -112,13 +116,7 @@ defmodule IntellectualClubWeb.Bff.ChatPayloads do
       end)
 
     snapshot =
-      GenerationContext.prompt_snapshot!(chat,
-        actor: actor,
-        tool_resolution:
-          Keyword.get_lazy(opts, :tool_resolution, fn ->
-            BindingResolver.resolve_for_chat(chat, actor)
-          end)
-      )
+      GenerationContext.prompt_snapshot!(chat, Keyword.put(opts, :actor, actor))
 
     %{
       prompt_sources: serialize_prompt_sources(snapshot.prompt_sources),
@@ -244,6 +242,7 @@ defmodule IntellectualClubWeb.Bff.ChatPayloads do
   defp serialize_prompt_sources(prompt_sources) when is_map(prompt_sources) do
     %{
       bot: Enum.map(Map.get(prompt_sources, :bot, []), &prompt_binding/1),
+      personal: Enum.map(Map.get(prompt_sources, :personal, []), &prompt_binding/1),
       chat: Enum.map(Map.get(prompt_sources, :chat, []), &prompt_binding/1),
       configuration: Enum.map(Map.get(prompt_sources, :configuration, []), &prompt_binding/1),
       user: Enum.map(Map.get(prompt_sources, :user, []), &prompt_binding/1)
@@ -255,7 +254,7 @@ defmodule IntellectualClubWeb.Bff.ChatPayloads do
 
     %{
       id: binding.id,
-      enabled: binding.enabled,
+      enabled: true,
       selection: binding_selection(binding),
       sequence: binding.sequence,
       knowledge_block: if(is_map(block), do: Serializer.knowledge_block_option(block), else: nil)
@@ -282,6 +281,7 @@ defmodule IntellectualClubWeb.Bff.ChatPayloads do
   end
 
   defp prompt_block_source(:bot), do: "bot"
+  defp prompt_block_source(:personal), do: "personal"
   defp prompt_block_source(:chat), do: "chat"
   defp prompt_block_source(:config), do: "config"
   defp prompt_block_source(:user), do: "user"

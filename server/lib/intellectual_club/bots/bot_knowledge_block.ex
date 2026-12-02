@@ -22,6 +22,12 @@ defmodule IntellectualClub.Bots.BotKnowledgeBlock do
   attributes do
     integer_primary_key(:id)
 
+    attribute :shared, :boolean do
+      allow_nil?(false)
+      public?(true)
+      default(false)
+    end
+
     attribute :enabled, :boolean do
       allow_nil?(false)
       public?(true)
@@ -67,7 +73,7 @@ defmodule IntellectualClub.Bots.BotKnowledgeBlock do
     defaults([:read, :destroy])
 
     create :create do
-      accept([:bot_id, :knowledge_block_id, :enabled, :sequence])
+      accept([:bot_id, :knowledge_block_id, :shared, :enabled, :sequence])
       change(relate_actor(:owner))
 
       change(
@@ -78,14 +84,27 @@ defmodule IntellectualClub.Bots.BotKnowledgeBlock do
     end
 
     update :update do
-      accept([:enabled, :sequence])
+      accept([:shared, :enabled, :sequence])
+      require_atomic?(false)
     end
+  end
+
+  changes do
+    change(
+      {RequireRelatedAccessByActor, relationships: [:knowledge_block], access: :directly_shared},
+      on: [:create, :update],
+      where: [changing(:shared, to: true)]
+    )
   end
 
   policies do
     policy action_type(:read) do
       authorize_if relates_to_actor_via(:owner)
-      authorize_if expr(exists(bot.shares.user_group.memberships, user_id == ^actor(:id)))
+
+      authorize_if expr(
+                     shared == true and
+                       exists(bot.shares.user_group.memberships, user_id == ^actor(:id))
+                   )
     end
 
     policy action_type(:create) do

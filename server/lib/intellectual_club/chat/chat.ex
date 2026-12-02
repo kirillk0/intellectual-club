@@ -807,6 +807,11 @@ defmodule IntellectualClub.Chat.Chat do
         public?(true)
       end
 
+      argument :binding_overrides, {:array, :map} do
+        public?(true)
+      end
+
+      change(&IntellectualClub.Chat.BindingOverrides.change_chat/2)
       change({NormalizeChatFields, []})
       change(&maybe_adjust_llm_configuration_for_bot_change/2)
       change(&maybe_manage_knowledge_block_bindings/2)

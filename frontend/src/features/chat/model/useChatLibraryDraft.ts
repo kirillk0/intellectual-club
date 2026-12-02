@@ -1,7 +1,10 @@
 import { computed, ref, type ComputedRef, type Ref } from 'vue';
 
+import { isHttpError } from '@/api/client';
 import { jsonApiGet, toIntId, type JsonApiResource, type JsonApiSingleResponse } from '@/api/jsonApi';
 import { createRecordset } from '@/features/catalogs/model/recordsets';
+import { useChatBindingOverrides } from '@/features/chat/model/useChatBindingOverrides';
+import type { ChatBindingOption, ChatBindingOverride } from '@/features/chat/types';
 import { updateChatRecord } from '@/features/chat/chatAshApi';
 import { useKnowledgeBlockNewDraft } from '@/features/catalogs/model/useKnowledgeBlockNewDraft';
 import { parseImageAsset } from '@/features/media/image';
@@ -41,6 +44,7 @@ type Params = {
 type HydratePayload = {
   chatBlocks: ChatKnowledgeBlock[];
   chatToolBindings: ChatToolBinding[];
+  bindingOptions?: ChatBindingOption[];
 };
 
 const toChatBlockLinks = (bindings: ChatKnowledgeBlock[]) =>
@@ -110,30 +114,31 @@ export function useChatLibraryDraft(params: Params) {
 
   const toolInstanceLibrary = useToolInstanceLibrary(params.toolLibrary);
 
-  const chatTabDirty = computed(() => {
-    const blocksA = normalizeChatBlocksForCompare(chatBlocksOriginal.value);
-    const blocksB = normalizeChatBlocksForCompare(chatBlocksDraft.value);
-    const toolsA = normalizeChatToolsForCompare(chatToolBindingsOriginal.value);
-    const toolsB = normalizeChatToolsForCompare(chatToolBindingsDraft.value);
-
-    return (
-      jsonStable(blocksA) !== jsonStable(blocksB) ||
-      jsonStable(toolsA) !== jsonStable(toolsB)
-    );
-  });
+  const overrides = useChatBindingOverrides();
+  const blocksDirty = computed(() => jsonStable(normalizeChatBlocksForCompare(chatBlocksOriginal.value)) !==
+    jsonStable(normalizeChatBlocksForCompare(chatBlocksDraft.value)));
+  const toolsDirty = computed(() => jsonStable(normalizeChatToolsForCompare(chatToolBindingsOriginal.value)) !==
+    jsonStable(normalizeChatToolsForCompare(chatToolBindingsDraft.value)));
+  const chatTabDirty = computed(() => blocksDirty.value || toolsDirty.value || overrides.changes.value.length > 0);
 
   const hydrate = (
-    { chatBlocks, chatToolBindings }: HydratePayload,
-    options: { preserveDraft?: boolean } = {}
+    { chatBlocks, chatToolBindings, bindingOptions = [] }: HydratePayload,
+    { preserveDraft = false }: { preserveDraft?: boolean } = {}
   ) => {
-    const preserveDraft = options.preserveDraft === true && chatTabDirty.value;
+    const keepBlocks = preserveDraft && blocksDirty.value;
+    const keepTools = preserveDraft && toolsDirty.value;
     chatBlocksOriginal.value = normalizeSequences(toChatBlockLinks(chatBlocks || []));
     chatToolBindingsOriginal.value = normalizeToolBindingSequences(toChatToolBindingLinks(chatToolBindings || []));
-    if (!preserveDraft) {
-      chatBlocksDraft.value = cloneChatBlocks(chatBlocksOriginal.value);
+    if (!keepBlocks) chatBlocksDraft.value = cloneChatBlocks(chatBlocksOriginal.value);
+    if (!keepTools) {
       chatToolBindingsDraft.value = cloneChatToolBindings(chatToolBindingsOriginal.value);
       newChatToolInstanceIds.value = [];
     }
+    overrides.hydrate(bindingOptions, preserveDraft);
+  };
+
+  const setBindingOverride = (write: ChatBindingOverride) => {
+    if (!params.readOnly.value) overrides.set(write);
   };
 
   const cancelChatChanges = () => {
@@ -141,36 +146,51 @@ export function useChatLibraryDraft(params: Params) {
     chatBlocksDraft.value = cloneChatBlocks(chatBlocksOriginal.value);
     chatToolBindingsDraft.value = cloneChatToolBindings(chatToolBindingsOriginal.value);
     newChatToolInstanceIds.value = [];
+    overrides.cancel();
   };
 
   const saveChatChanges = async () => {
-    if (params.readOnly.value) return;
-    if (!params.chatId.value || savingChatChanges.value) return;
-    const savedBlocks = cloneChatBlocks(chatBlocksDraft.value);
-    const savedTools = cloneChatToolBindings(chatToolBindingsDraft.value);
+    const chatId = params.chatId.value;
+    if (params.readOnly.value || !chatId || savingChatChanges.value || !chatTabDirty.value) return;
+    const savedBlocks = blocksDirty.value ? cloneChatBlocks(chatBlocksDraft.value) : null;
+    const savedTools = toolsDirty.value ? cloneChatToolBindings(chatToolBindingsDraft.value) : null;
+    const savedOverrides = overrides.changes.value;
     savingChatChanges.value = true;
 
     try {
-      await updateChatRecord(params.chatId.value, {
-        knowledge_block_bindings: savedBlocks.map((binding) => ({
-          ...(binding.id > 0 ? { id: binding.id } : {}),
-          knowledge_block_id: binding.block,
-          enabled: Boolean(binding.enabled),
-        })),
-        tool_bindings: savedTools.map((binding) => ({
-          ...(binding.id > 0 ? { id: binding.id } : {}),
-          tool_instance_id: binding.tool_instance_id,
-          enabled: Boolean(binding.enabled),
-        })),
+      await updateChatRecord(chatId, {
+        ...(savedBlocks && {
+          knowledge_block_bindings: savedBlocks.map((binding) => ({
+            ...(binding.id > 0 ? { id: binding.id } : {}),
+            knowledge_block_id: binding.block,
+            enabled: binding.enabled,
+          })),
+        }),
+        ...(savedTools && {
+          tool_bindings: savedTools.map((binding) => ({
+            ...(binding.id > 0 ? { id: binding.id } : {}),
+            tool_instance_id: binding.tool_instance_id,
+            enabled: binding.enabled,
+          })),
+        }),
+        ...(savedOverrides.length > 0 && { binding_overrides: savedOverrides }),
       });
 
       // Only the submitted snapshot is saved; later edits remain a local draft.
-      chatBlocksOriginal.value = savedBlocks;
-      chatToolBindingsOriginal.value = savedTools;
+      if (params.chatId.value !== chatId) return;
+      if (savedBlocks) chatBlocksOriginal.value = savedBlocks;
+      if (savedTools) chatToolBindingsOriginal.value = savedTools;
+      overrides.accept(savedOverrides);
       await params.reloadChat();
     } catch (error) {
+      if (chatId !== params.chatId.value) return;
       console.error(error);
       window.alert(error instanceof Error ? error.message : 'Failed to save chat changes.');
+      if (savedOverrides.length && isHttpError(error) &&
+          [400, 403, 404, 409, 422].includes(error.status)) {
+        // A target may have been unlinked or unshared while the panel was open.
+        await params.reloadChat().catch((cause) => console.warn('Failed to refresh chat settings.', cause));
+      }
     } finally {
       savingChatChanges.value = false;
     }
@@ -182,23 +202,13 @@ export function useChatLibraryDraft(params: Params) {
     chatBlocksPickerOpen.value = true;
   };
 
-  const openChatBlockEditor = (blockId: number) => {
-    const ids = Array.from(
-      new Set((chatBlocks.value || []).map((binding) => binding.block).filter((id): id is number => typeof id === 'number' && id > 0))
-    );
-    const recordsetKey = createRecordset(ids);
+  const openChatBlockEditor = (blockId: number, ids = chatBlocks.value.map((row) => row.block)) => {
+    const recordsetKey = createRecordset([...new Set(ids.filter((id) => id > 0))]);
     params.stackOpen({ path: `/catalogs/knowledge-blocks/${blockId}`, query: { recordsetKey } });
   };
 
-  const openChatToolEditor = (toolInstanceId: number) => {
-    const ids = Array.from(
-      new Set(
-        (chatToolBindings.value || [])
-          .map((binding) => binding.tool_instance_id)
-          .filter((id): id is number => typeof id === 'number' && id > 0)
-      )
-    );
-    const recordsetKey = createRecordset(ids);
+  const openChatToolEditor = (toolInstanceId: number, ids = chatToolBindings.value.map((row) => row.tool_instance_id)) => {
+    const recordsetKey = createRecordset([...new Set(ids.filter((id) => id > 0))]);
     params.stackOpen({ path: `/catalogs/tools/${toolInstanceId}`, query: { recordsetKey } });
   };
 
@@ -377,6 +387,9 @@ export function useChatLibraryDraft(params: Params) {
   };
 
   return {
+    bindingOptions: overrides.options,
+    clearBindingOptions: () => overrides.hydrate([]),
+    setBindingOverride,
     chatBlocks,
     chatToolBindings,
     chatTabDirty,

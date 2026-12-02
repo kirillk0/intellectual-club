@@ -217,25 +217,6 @@
         </Teleport>
       </div>
     </div>
-
-    <div
-      v-if="canEdit && showMissingToolsBanner"
-      class="card flex"
-      style="padding: 10px; justify-content: space-between; align-items: center; gap: 12px"
-    >
-      <div style="min-width: 0">
-        <div style="font-weight: 600">{{ t('Missing required tools') }}</div>
-        <div class="muted" style="font-size: 0.85rem">
-          {{ t('This bot expects per-user tools for the following aliases:') }}
-          <code>{{ missingRequiredPerUserToolAliases.join(', ') }}</code
-          >.
-        </div>
-      </div>
-      <div class="flex" style="gap: 8px; align-items: center">
-        <button type="button" class="primary" @click="emit('open-bot-tools')">{{ t('Configure tools') }}</button>
-        <button type="button" @click="emit('dismiss-missing-tools-banner')">{{ t('Dismiss') }}</button>
-      </div>
-    </div>
   </div>
 </template>
 
@@ -280,8 +261,6 @@ interface Props {
   archivable?: boolean;
   handoffPending: boolean;
   handoffDisabled: boolean;
-  showMissingToolsBanner: boolean;
-  missingRequiredPerUserToolAliases: string[];
   setMenuRef: (el: TemplateRefValue) => void;
   setMenuAnchorRef: (el: TemplateRefValue) => void;
   setMenuButtonRef: (el: TemplateRefValue) => void;
@@ -320,8 +299,6 @@ const emit = defineEmits<{
   'open-share': [];
   handoff: [];
   'delete-chat': [];
-  'open-bot-tools': [];
-  'dismiss-missing-tools-banner': [];
 }>();
 
 const snoozeLabel = computed(() => t('Snoozed until {date}', {

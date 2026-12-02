@@ -14,6 +14,18 @@ defmodule IntellectualClub.Tools.DriverMetadata do
     |> Enum.map(&for_type/1)
   end
 
+  @doc "Public type label for compact tool cards, without building the driver's full schemas."
+  def type_title(type) when is_binary(type) do
+    case Registry.driver_for_type!(type).title() do
+      title when is_binary(title) and title != "" -> title
+      _other -> type
+    end
+  rescue
+    _exception -> type
+  end
+
+  def type_title(type), do: type
+
   @spec for_type(String.t()) :: map()
   def for_type(type) when is_binary(type) do
     driver = Registry.driver_for_type!(type)

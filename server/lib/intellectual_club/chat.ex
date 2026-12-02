@@ -10,6 +10,7 @@ defmodule IntellectualClub.Chat do
   resources do
     resource(IntellectualClub.Chat.ForkHistoryRevision)
     resource(IntellectualClub.Chat.Chat)
+    resource(IntellectualClub.Chat.BindingOverrides)
     resource(IntellectualClub.Chat.ChatActivity)
     resource(IntellectualClub.Chat.ReadState)
     resource(IntellectualClub.Chat.ChatDraft)

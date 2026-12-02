@@ -13,6 +13,9 @@ request and runtime settings, subject to normal provider/request finalization.
 Bindings and history are still resolved through their authorized relationships;
 this is not permission to include unrelated context.
 
+Chat-local enable overrides and personal bot additions are resolved at this same
+boundary, not retroactively. See [Bot sharing and chat overrides](chat-data-api.md#bot-sharing-and-chat-overrides).
+
 ## Publication boundary
 
 `publish!/2` locks the owned chat and checks:

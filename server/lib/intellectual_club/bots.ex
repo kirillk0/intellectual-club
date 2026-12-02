@@ -10,6 +10,7 @@ defmodule IntellectualClub.Bots do
     resource(IntellectualClub.Bots.BotShare)
     resource(IntellectualClub.Bots.BotCompatibleConfigurationTag)
     resource(IntellectualClub.Bots.BotKnowledgeBlock)
+    resource(IntellectualClub.Bots.BotUserKnowledgeBlock)
   end
 
   json_api do
@@ -52,6 +53,14 @@ defmodule IntellectualClub.Bots do
 
         post(:create)
         post(:duplicate, route: "/:id/duplicate")
+        patch(:update)
+        delete(:destroy)
+      end
+
+      base_route "/bot-user-knowledge-blocks", IntellectualClub.Bots.BotUserKnowledgeBlock do
+        index(:read)
+        get(:read)
+        post(:create)
         patch(:update)
         delete(:destroy)
       end

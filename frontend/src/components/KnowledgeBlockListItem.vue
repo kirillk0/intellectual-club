@@ -40,6 +40,7 @@
             {{ badgeText }}
           </span>
         </div>
+        <slot name="meta"></slot>
       </div>
 
       <ImageThumbnail

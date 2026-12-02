@@ -25,9 +25,18 @@ defmodule IntellectualClubWeb.Bff.BotSharesController do
   def update(conn, %{"id" => id} = params) do
     with {:ok, actor} <- Helpers.require_actor(conn),
          {:ok, bot_id} <- parse_resource_id(id),
-         {:ok, group_ids} <- parse_group_ids(params),
-         {:ok, tool_modes} <- parse_tool_modes(params),
-         {:ok, state} <- Sharing.replace_bot_share_state(bot_id, group_ids, tool_modes, actor) do
+         {:ok, group_ids} <- parse_group_ids(params, "group_ids"),
+         {:ok, expected_groups} <- parse_group_ids(params, "expected_group_ids"),
+         :ok <- require_current_contract(params),
+         {:ok, state} <-
+           Sharing.replace_bot_share_state(
+             bot_id,
+             group_ids,
+             Map.get(params, "tool_sharing", %{}),
+             Map.get(params, "block_sharing", %{}),
+             actor,
+             expected_groups
+           ) do
       json(conn, state)
     else
       {:error, %Plug.Conn{} = conn} ->
@@ -45,31 +54,34 @@ defmodule IntellectualClubWeb.Bff.BotSharesController do
     end
   end
 
-  defp parse_group_ids(params) do
-    case Map.get(params, "group_ids", []) do
-      ids when is_list(ids) ->
-        if Enum.all?(ids, &valid_integer_like?/1) do
-          {:ok, Helpers.parse_integer_list(ids)}
-        else
-          {:error, {:validation, "group_ids must contain integers."}}
-        end
+  defp parse_group_ids(params, key) do
+    case Map.fetch(params, key) do
+      :error ->
+        {:ok, nil}
+
+      {:ok, ids} when is_list(ids) ->
+        if Enum.all?(ids, &valid_integer_like?/1),
+          do: {:ok, Helpers.parse_integer_list(ids)},
+          else: {:error, {:validation, "#{key} must contain positive group IDs."}}
 
       _other ->
-        {:error, {:validation, "group_ids must be a list."}}
+        {:error, {:validation, "#{key} must be a list."}}
     end
   end
 
-  defp parse_tool_modes(params) do
-    case Map.get(params, "tool_modes", %{}) do
-      tool_modes when is_map(tool_modes) -> {:ok, tool_modes}
-      _other -> {:error, {:validation, "tool_modes must be an object."}}
-    end
-  end
+  defp require_current_contract(%{"tool_modes" => _old_modes}),
+    do: {:error, {:validation, "Reload the bot before changing its sharing settings."}}
 
-  defp valid_integer_like?(value) when is_integer(value), do: true
+  defp require_current_contract(_params), do: :ok
 
-  defp valid_integer_like?(value) when is_binary(value) do
-    match?({number, ""} when number > 0, Integer.parse(value))
+  defp valid_integer_like?(value) when is_integer(value),
+    do: value > 0 and value <= 9_223_372_036_854_775_807
+
+  defp valid_integer_like?(value) when is_binary(value) and byte_size(value) <= 19 do
+    match?(
+      {number, ""} when number > 0 and number <= 9_223_372_036_854_775_807,
+      Integer.parse(value)
+    )
   end
 
   defp valid_integer_like?(_value), do: false
@@ -78,6 +90,15 @@ defmodule IntellectualClubWeb.Bff.BotSharesController do
     conn
     |> put_status(:unprocessable_entity)
     |> json(%{error: message})
+  end
+
+  defp render_error(conn, :group_conflict) do
+    conn
+    |> put_status(:conflict)
+    |> json(%{
+      error:
+        "Sharing groups changed. Reopen sharing settings and review the groups before saving."
+    })
   end
 
   defp render_error(conn, :forbidden) do

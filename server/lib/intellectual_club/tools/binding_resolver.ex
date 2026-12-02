@@ -3,12 +3,11 @@ defmodule IntellectualClub.Tools.BindingResolver do
   Resolves effective tool bindings for chats and builds model-visible tool payloads.
   """
 
+  alias IntellectualClub.Chat.{BindingOverrides, BotBindings}
   alias IntellectualClub.Knowledge.PromptContent
 
   alias IntellectualClub.Tools.{
     BackgroundTasksTool,
-    BotToolBinding,
-    BotUserToolBinding,
     ChatToolBinding,
     Registry,
     ToolFunction
@@ -18,21 +17,22 @@ defmodule IntellectualClub.Tools.BindingResolver do
 
   @source_priorities %{bot: 1, user: 2, chat: 3}
 
-  def resolve_for_chat(%{} = chat, actor) do
-    chat_id = Map.get(chat, :id)
-    bot_id = Map.get(chat, :bot_id)
+  def resolve_for_chat(chat, actor) do
+    resolve_for_chat(chat, actor, BindingOverrides.for_chat(chat, actor))
+  end
 
-    bot_bindings = load_bot_bindings(bot_id, actor)
-    user_bindings = load_user_bindings(bot_id, actor)
-    chat_bindings = load_chat_bindings(chat_id, actor)
+  def resolve_for_chat(%{} = chat, actor, overrides) do
+    load = tool_binding_load()
+    selection = {:active, overrides}
+    bot_bindings = BotBindings.list(chat, actor, :bot_tool, selection, load)
+    user_bindings = BotBindings.list(chat, actor, :personal_tool, selection, load)
+    chat_bindings = load_chat_bindings(Map.get(chat, :id), actor)
 
     entries =
       (candidate_entries(bot_bindings, :bot) ++
          candidate_entries(user_bindings, :user) ++
          candidate_entries(chat_bindings, :chat))
       |> effective_entries()
-
-    missing_aliases = missing_per_user_aliases(bot_bindings, entries)
 
     tool_groups =
       entries
@@ -55,13 +55,12 @@ defmodule IntellectualClub.Tools.BindingResolver do
       tools_payload: tools_payload_from_groups(tool_groups),
       tool_context: render_tool_context(tool_groups),
       tool_groups: tool_groups,
-      missing_aliases: missing_aliases,
       artifact_tools_available: artifact_tools_available,
       active_tool_instances: unique_tool_instances(entries)
     }
   end
 
-  def resolve_for_chat(_other, _actor) do
+  def resolve_for_chat(_other, _actor, _overrides) do
     %{
       ordered_alias_entries: [],
       effective_tool_bindings: [],
@@ -69,7 +68,6 @@ defmodule IntellectualClub.Tools.BindingResolver do
       tools_payload: [],
       tool_context: "",
       tool_groups: [],
-      missing_aliases: [],
       artifact_tools_available: false,
       active_tool_instances: []
     }
@@ -135,9 +133,6 @@ defmodule IntellectualClub.Tools.BindingResolver do
         alias_value == "" ->
           []
 
-        source == :bot and Map.get(binding, :sharing_mode) == :per_user ->
-          []
-
         not is_map(tool_instance) ->
           []
 
@@ -184,23 +179,6 @@ defmodule IntellectualClub.Tools.BindingResolver do
     {left.source_priority, left.sequence, left.id} >
       {right.source_priority, right.sequence, right.id}
   end
-
-  defp missing_per_user_aliases(bot_bindings, entries) when is_list(bot_bindings) do
-    provided_aliases =
-      entries
-      |> Enum.filter(&(&1.source in [:user, :chat]))
-      |> Enum.map(& &1.alias)
-      |> MapSet.new()
-
-    bot_bindings
-    |> Enum.filter(&(Map.get(&1, :sharing_mode) == :per_user))
-    |> Enum.map(&normalized_alias/1)
-    |> Enum.filter(&(&1 != "" and not MapSet.member?(provided_aliases, &1)))
-    |> Enum.uniq()
-    |> Enum.sort()
-  end
-
-  defp missing_per_user_aliases(_bot_bindings, _entries), do: []
 
   defp alias_entries(entries) when is_list(entries) do
     Enum.map(entries, &{&1.alias, &1.tool_instance})
@@ -604,121 +582,42 @@ defmodule IntellectualClub.Tools.BindingResolver do
     end
   end
 
-  defp load_bot_bindings(bot_id, actor) when is_integer(bot_id) do
-    BotToolBinding
-    |> Ash.Query.filter(bot_id == ^bot_id and enabled == true)
-    |> Ash.Query.sort(sequence: :asc, id: :asc)
-    |> Ash.Query.load(
-      [
+  defp tool_binding_load do
+    [
+      :alias,
+      tool_instance: [
+        :owner_id,
+        :name,
+        :description,
         :alias,
-        tool_instance: [
-          :owner_id,
-          :name,
-          :description,
-          :alias,
-          :type,
-          :config,
-          :secrets,
-          :max_output_tokens,
-          :outlet_online,
-          :can_edit,
-          driver_secret_bindings: [
-            :env_name,
-            :enabled,
-            secret: [:encrypted_value]
-          ],
-          secret_bindings: [
-            :id,
-            :external_id,
-            :env_name,
-            :sequence,
-            :enabled,
-            secret: [:id, :name, :description]
-          ]
+        :type,
+        :config,
+        :secrets,
+        :max_output_tokens,
+        :outlet_online,
+        :can_edit,
+        driver_secret_bindings: [
+          :env_name,
+          :enabled,
+          secret: [:encrypted_value]
+        ],
+        secret_bindings: [
+          :id,
+          :external_id,
+          :env_name,
+          :sequence,
+          :enabled,
+          secret: [:id, :name, :description]
         ]
-      ],
-      strict?: true
-    )
-    |> Ash.read!(actor: actor)
+      ]
+    ]
   end
-
-  defp load_bot_bindings(_bot_id, _actor), do: []
-
-  defp load_user_bindings(bot_id, actor) when is_integer(bot_id) do
-    BotUserToolBinding
-    |> Ash.Query.filter(bot_id == ^bot_id and enabled == true)
-    |> Ash.Query.sort(sequence: :asc, id: :asc)
-    |> Ash.Query.load(
-      [
-        :alias,
-        tool_instance: [
-          :owner_id,
-          :name,
-          :description,
-          :alias,
-          :type,
-          :config,
-          :secrets,
-          :max_output_tokens,
-          :outlet_online,
-          :can_edit,
-          driver_secret_bindings: [
-            :env_name,
-            :enabled,
-            secret: [:encrypted_value]
-          ],
-          secret_bindings: [
-            :id,
-            :external_id,
-            :env_name,
-            :sequence,
-            :enabled,
-            secret: [:id, :name, :description]
-          ]
-        ]
-      ],
-      strict?: true
-    )
-    |> Ash.read!(actor: actor)
-  end
-
-  defp load_user_bindings(_bot_id, _actor), do: []
 
   defp load_chat_bindings(chat_id, actor) when is_integer(chat_id) do
     ChatToolBinding
     |> Ash.Query.filter(chat_id == ^chat_id and enabled == true)
     |> Ash.Query.sort(sequence: :asc, id: :asc)
-    |> Ash.Query.load(
-      [
-        :alias,
-        tool_instance: [
-          :owner_id,
-          :name,
-          :description,
-          :alias,
-          :type,
-          :config,
-          :secrets,
-          :max_output_tokens,
-          :outlet_online,
-          :can_edit,
-          driver_secret_bindings: [
-            :env_name,
-            :enabled,
-            secret: [:encrypted_value]
-          ],
-          secret_bindings: [
-            :id,
-            :external_id,
-            :env_name,
-            :sequence,
-            :enabled,
-            secret: [:id, :name, :description]
-          ]
-        ]
-      ],
-      strict?: true
-    )
+    |> Ash.Query.load(tool_binding_load(), strict?: true)
     |> Ash.read!(actor: actor)
   end
 

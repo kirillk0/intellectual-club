@@ -7,7 +7,7 @@ defmodule IntellectualClub.Generation.Context do
   """
 
   alias IntellectualClub.Accounts.UserKnowledgeBlock
-  alias IntellectualClub.Bots.BotKnowledgeBlock
+  alias IntellectualClub.Chat.{BindingOverrides, BotBindings}
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatKnowledgeBlock
   alias IntellectualClub.Chat.ChatMessage
@@ -97,12 +97,15 @@ defmodule IntellectualClub.Generation.Context do
     actor = Keyword.get(opts, :actor)
     chat = load_prompt_snapshot_chat!(chat_or_id, actor)
 
-    prompt_sources = load_prompt_sources(chat, actor)
+    overrides =
+      Keyword.get_lazy(opts, :binding_overrides, fn -> BindingOverrides.for_chat(chat, actor) end)
+
+    prompt_sources = load_prompt_sources(chat, chat.llm_configuration_id, actor, overrides)
     prompt_blocks = ordered_prompt_blocks(prompt_sources)
 
     tool_resolution =
       Keyword.get_lazy(opts, :tool_resolution, fn ->
-        BindingResolver.resolve_for_chat(chat, actor)
+        BindingResolver.resolve_for_chat(chat, actor, overrides)
       end)
 
     system_prompt =
@@ -205,7 +208,8 @@ defmodule IntellectualClub.Generation.Context do
          {:ok, request_payload} <- retry_request_payload(retry_step.id, actor),
          {:ok, chat} <- load_retry_chat(message),
          {:ok, llm_configuration} <- resolve_retry_configuration(message, chat, actor) do
-      tool_resolution = BindingResolver.resolve_for_chat(chat, actor)
+      overrides = BindingOverrides.for_chat(chat, actor)
+      tool_resolution = BindingResolver.resolve_for_chat(chat, actor, overrides)
       tool_instances_by_alias = tool_resolution.tool_instances_by_alias
 
       tools_payload =
@@ -215,11 +219,11 @@ defmodule IntellectualClub.Generation.Context do
       # the chat selector has moved on, so prompt-block grants must follow it too.
       configuration_id = llm_configuration && llm_configuration.id
 
-      available_file_external_ids =
-        available_file_external_ids_for_chat(chat, configuration_id, actor, tool_resolution)
+      prompt_blocks =
+        chat |> load_prompt_sources(configuration_id, actor, overrides) |> ordered_prompt_blocks()
 
-      available_secret_binding_external_ids =
-        available_secret_binding_external_ids_for_chat(chat, configuration_id, actor)
+      available_file_external_ids = available_file_external_ids(prompt_blocks, tool_resolution)
+      available_secret_binding_external_ids = available_secret_binding_external_ids(prompt_blocks)
 
       provider = llm_configuration && Map.get(llm_configuration, :provider)
 
@@ -358,7 +362,8 @@ defmodule IntellectualClub.Generation.Context do
           raise "Failed to resolve prepared generation configuration: #{inspect(reason)}"
       end
 
-    tool_resolution = BindingResolver.resolve_for_chat(chat, actor)
+    overrides = BindingOverrides.for_chat(chat, actor)
+    tool_resolution = BindingResolver.resolve_for_chat(chat, actor, overrides)
     provider = llm_configuration && Map.get(llm_configuration, :provider)
     provider_type = provider_type_for_configuration(llm_configuration)
     adapter_module = ProviderRegistry.fetch_or_missing(provider_type)
@@ -383,7 +388,8 @@ defmodule IntellectualClub.Generation.Context do
             chat,
             llm_configuration && llm_configuration.id,
             actor,
-            tool_resolution
+            tool_resolution,
+            overrides
           )
       end
 
@@ -400,7 +406,8 @@ defmodule IntellectualClub.Generation.Context do
           available_secret_binding_external_ids_for_chat(
             chat,
             llm_configuration && llm_configuration.id,
-            actor
+            actor,
+            overrides
           )
       end
 
@@ -795,10 +802,18 @@ defmodule IntellectualClub.Generation.Context do
         }
       end)
 
-    tool_resolution = BindingResolver.resolve_for_chat(chat, actor)
+    overrides = BindingOverrides.for_chat(chat, actor)
+    tool_resolution = BindingResolver.resolve_for_chat(chat, actor, overrides)
     tools_payload = generation_tools_payload(tool_resolution, opts)
     tool_instances_by_alias = tool_resolution.tool_instances_by_alias
-    prompt_snapshot = prompt_snapshot!(chat, actor: actor, tool_resolution: tool_resolution)
+
+    prompt_snapshot =
+      prompt_snapshot!(chat,
+        actor: actor,
+        tool_resolution: tool_resolution,
+        binding_overrides: overrides
+      )
+
     system_prompt = prompt_snapshot.system_prompt
     available_file_external_ids = prompt_snapshot.available_file_external_ids
 
@@ -955,8 +970,14 @@ defmodule IntellectualClub.Generation.Context do
   defp persist_initial_generation!(%__MODULE__{} = draft, parent_id, actor, opts) do
     private_attrs =
       %{}
-      |> maybe_put_private_id(:lifecycle_parent_message_id, Keyword.get(opts, :lifecycle_parent_message_id))
-      |> maybe_put_private_id(:source_tool_call_item_id, Keyword.get(opts, :source_tool_call_item_id))
+      |> maybe_put_private_id(
+        :lifecycle_parent_message_id,
+        Keyword.get(opts, :lifecycle_parent_message_id)
+      )
+      |> maybe_put_private_id(
+        :source_tool_call_item_id,
+        Keyword.get(opts, :source_tool_call_item_id)
+      )
 
     generating_message =
       ChatMessage
@@ -1613,30 +1634,19 @@ defmodule IntellectualClub.Generation.Context do
     end
   end
 
-  defp load_prompt_sources(chat, actor),
-    do: load_prompt_sources(chat, chat.llm_configuration_id, actor)
+  # Recovery reads the pinned generation's configuration, not the current selector.
+  defp load_prompt_sources(chat, configuration_id, actor, overrides) do
+    selection = {:active, overrides}
+    load = prompt_source_binding_load()
 
-  # `configuration_id` is explicit so callers resuming a pinned generation can
-  # resolve configuration blocks independently of the chat's current selection.
-  defp load_prompt_sources(chat, configuration_id, actor) do
     %{
-      bot: load_bot_prompt_bindings(chat.bot_id, actor),
+      bot: BotBindings.list(chat, actor, :bot_block, selection, load),
+      personal: BotBindings.list(chat, actor, :personal_block, selection, load),
       chat: load_chat_prompt_bindings(chat.id, actor),
       configuration: load_configuration_prompt_bindings(configuration_id, actor),
-      user: load_user_prompt_bindings(actor)
+      user: load_user_prompt_bindings(chat, actor)
     }
   end
-
-  defp load_bot_prompt_bindings(bot_id, actor) when is_integer(bot_id) do
-    BotKnowledgeBlock
-    |> Ash.Query.filter(bot_id == ^bot_id and enabled == true)
-    |> Ash.Query.sort(sequence: :asc, id: :asc)
-    |> Ash.Query.select([:id, :bot_id, :knowledge_block_id, :enabled, :sequence])
-    |> Ash.Query.load(prompt_source_binding_load(), strict?: true)
-    |> Ash.read!(actor: actor)
-  end
-
-  defp load_bot_prompt_bindings(_bot_id, _actor), do: []
 
   defp load_chat_prompt_bindings(chat_id, actor) when is_integer(chat_id) do
     ChatKnowledgeBlock
@@ -1668,7 +1678,8 @@ defmodule IntellectualClub.Generation.Context do
 
   defp load_configuration_prompt_bindings(_configuration_id, _actor), do: []
 
-  defp load_user_prompt_bindings(%{id: owner_id} = actor) when is_integer(owner_id) do
+  defp load_user_prompt_bindings(%{owner_id: owner_id}, %{id: owner_id} = actor)
+       when is_integer(owner_id) do
     UserKnowledgeBlock
     |> Ash.Query.filter(owner_id == ^owner_id and enabled == true)
     |> Ash.Query.sort(sequence: :asc, id: :asc)
@@ -1677,7 +1688,7 @@ defmodule IntellectualClub.Generation.Context do
     |> Ash.read!(actor: actor)
   end
 
-  defp load_user_prompt_bindings(_actor), do: []
+  defp load_user_prompt_bindings(_chat, _actor), do: []
 
   defp prompt_source_binding_load do
     [knowledge_block: prompt_source_knowledge_block_load()]
@@ -1720,6 +1731,7 @@ defmodule IntellectualClub.Generation.Context do
     [
       prompt_block_entries(config_top, :config),
       prompt_block_entries(Map.get(prompt_sources, :bot, []), :bot),
+      prompt_block_entries(Map.get(prompt_sources, :personal, []), :personal),
       prompt_block_entries(Map.get(prompt_sources, :chat, []), :chat),
       prompt_block_entries(config_bottom, :config),
       prompt_block_entries(Map.get(prompt_sources, :user, []), :user)
@@ -1772,9 +1784,9 @@ defmodule IntellectualClub.Generation.Context do
 
   defp prompt_block_entries(_bindings, _source), do: []
 
-  defp available_secret_binding_external_ids_for_chat(chat, configuration_id, actor) do
+  defp available_secret_binding_external_ids_for_chat(chat, configuration_id, actor, overrides) do
     chat
-    |> load_prompt_sources(configuration_id, actor)
+    |> load_prompt_sources(configuration_id, actor, overrides)
     |> ordered_prompt_blocks()
     |> available_secret_binding_external_ids()
   end
@@ -1809,9 +1821,15 @@ defmodule IntellectualClub.Generation.Context do
 
   defp block_secret_binding_external_ids(_block), do: []
 
-  defp available_file_external_ids_for_chat(chat, configuration_id, actor, tool_resolution) do
+  defp available_file_external_ids_for_chat(
+         chat,
+         configuration_id,
+         actor,
+         tool_resolution,
+         overrides
+       ) do
     chat
-    |> load_prompt_sources(configuration_id, actor)
+    |> load_prompt_sources(configuration_id, actor, overrides)
     |> ordered_prompt_blocks()
     |> available_file_external_ids(tool_resolution)
   end

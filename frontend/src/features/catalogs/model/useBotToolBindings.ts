@@ -13,9 +13,7 @@ import {
   type BaseToolBinding,
 } from '@/features/tools/model/toolBindings';
 
-export type BotToolBindingRow = BaseToolBinding & {
-  sharing_mode: string;
-};
+export type BotToolBindingRow = BaseToolBinding;
 
 export function parseBotToolBindingRow(
   resource: JsonApiResource,
@@ -38,7 +36,6 @@ export function parseBotToolBindingRow(
     id,
     alias,
     tool_instance_id: toolInstanceId,
-    sharing_mode: String(attrs.sharing_mode || 'shared'),
     enabled: Boolean(attrs.enabled),
     sequence: typeof attrs.sequence === 'number' ? attrs.sequence : Number(attrs.sequence || 0),
   };
@@ -53,22 +50,9 @@ export function useBotToolBindings() {
   let tempToolBindingId = -1;
 
   const sortedToolBindings = computed(() => sortToolBindings(toolBindings.value || []));
-  const perUserBaseBindings = computed(() =>
-    sortedToolBindings.value.filter((binding) => binding.sharing_mode === 'per_user')
-  );
-
-  const dirty = computed(
-    () =>
-      JSON.stringify(
-        normalizeToolBindingsForCompare(originalToolBindings.value, (binding) => ({
-          sharing_mode: binding.sharing_mode || 'shared',
-        }))
-      ) !==
-      JSON.stringify(
-        normalizeToolBindingsForCompare(toolBindings.value, (binding) => ({
-          sharing_mode: binding.sharing_mode || 'shared',
-        }))
-      )
+  const dirty = computed(() =>
+    JSON.stringify(normalizeToolBindingsForCompare(originalToolBindings.value)) !==
+    JSON.stringify(normalizeToolBindingsForCompare(toolBindings.value))
   );
 
   const payload = computed(() => {
@@ -77,7 +61,6 @@ export function useBotToolBindings() {
     return sortedToolBindings.value.map((binding) => ({
       ...(binding.id > 0 ? { id: binding.id } : {}),
       tool_instance_id: binding.tool_instance_id,
-      sharing_mode: binding.sharing_mode || 'shared',
       enabled: Boolean(binding.enabled),
     }));
   });
@@ -124,7 +107,6 @@ export function useBotToolBindings() {
         id: tempToolBindingId--,
         alias: normalizedAlias,
         tool_instance_id: normalizedToolInstanceId,
-        sharing_mode: 'shared',
         enabled: true,
         sequence: next.length,
       },
@@ -154,7 +136,6 @@ export function useBotToolBindings() {
     loaded,
     error,
     sortedToolBindings,
-    perUserBaseBindings,
     dirty,
     payload,
     hydrate,

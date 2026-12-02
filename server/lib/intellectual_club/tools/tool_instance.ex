@@ -191,7 +191,7 @@ defmodule IntellectualClub.Tools.ToolInstance do
                   (exists(shares.user_group.memberships, user_id == ^actor(:id)) or
                      exists(
                        bot_bindings,
-                       enabled == true and sharing_mode == :shared and
+                       shared == true and
                          exists(bot.shares.user_group.memberships, user_id == ^actor(:id))
                      ))
               ) do
@@ -204,7 +204,7 @@ defmodule IntellectualClub.Tools.ToolInstance do
                 exists(shares) or
                   exists(
                     bot_bindings,
-                    enabled == true and sharing_mode == :shared and bot.exists(shares)
+                    shared == true and bot.exists(shares)
                   )
               ) do
       public?(true)
@@ -410,7 +410,7 @@ defmodule IntellectualClub.Tools.ToolInstance do
       authorize_if expr(
                      exists(
                        bot_bindings,
-                       enabled == true and sharing_mode == :shared and
+                       shared == true and
                          exists(bot.shares.user_group.memberships, user_id == ^actor(:id))
                      )
                    )

@@ -27,7 +27,7 @@
         <ShareToolbarButton
           v-if="!isNew && !sharedReadonly"
           :shared="hasOutgoingShares"
-          :disabled="disabled"
+          :disabled="disabled || shareOpening"
           @click="openShareModal"
         />
       </template>
@@ -80,62 +80,31 @@
 
         <div v-if="botTab === 'blocks'" class="stack">
           <BotKnowledgeBlocksSection
+            v-for="section in blockSections" :key="section.title"
+            :title="section.title" :personal="section.personal"
             :resetKey="editor.idParam.value ?? 'new'"
-            :items="bindings.draft.value"
-            :knowledgeBlocks="knowledgeBlocks"
-            :linkedBlockIds="linkedBlockIds"
-            :bindingsLoaded="bindings.loaded.value"
-            :bindingsLoading="bindings.loading.value"
-            :bindingsError="bindings.error.value"
-            :saving="saving"
-            :isNew="isNew"
-            :sharedReadonly="sharedReadonly"
-            :blockName="blockName"
-            :blockImage="blockImage"
-            :blockVersion="blockVersion"
-            :blockTokenCount="blockTokenCount"
-            @add-blocks="bindings.addBlocks"
-            @open-new-block="openNewBlock"
-            @open-block-editor="openBlockEditor"
-            @move="bindings.move"
-            @remove="bindings.remove"
-            @set-enabled="bindings.setEnabled"
+            :items="section.items" :knowledgeBlocks="section.library"
+            :linkedBlockIds="section.items.map((row) => row.block)"
+            :bindingsLoaded="bindings.loaded.value" :bindingsLoading="bindings.loading.value" :bindingsError="section.error"
+            :saving="saving" :isNew="isNew" :sharedReadonly="section.readonly"
+            :blockName="blockName" :blockImage="blockImage" :blockVersion="blockVersion" :blockTokenCount="blockTokenCount"
+            @add-blocks="section.add" @open-new-block="section.create" @open-block-editor="openBlockEditor"
+            @move="section.move" @remove="section.remove" @set-enabled="section.toggle"
           />
         </div>
 
         <div v-else-if="botTab === 'tools'" class="stack">
           <BotToolsSection
-            :isNew="isNew"
-            :sharedReadonly="sharedReadonly"
-            :resetKey="editor.idParam.value ?? 'new'"
-            :toolLibrary="toolLibrary"
-            :ownedToolLibrary="ownedToolLibrary"
-            :toolLibraryLoading="toolLibraryLoading"
-            :toolLibraryError="toolLibraryError"
-            :toolBindingsLoading="toolBindings.loading.value"
-            :toolBindingsError="toolBindings.error.value"
-            :toolBindingsSaving="toolBindingsSaving"
-            :sortedToolBindings="toolBindings.sortedToolBindings.value"
-            :perUserBaseBindings="toolBindings.perUserBaseBindings.value"
-            :userToolBindingsLoading="userToolOverrides.loading.value"
-            :userToolBindingsError="userToolOverrides.error.value"
-            :userToolBindingSavingAliases="userToolOverrides.savingAliases.value"
-            :toolBindingLabel="toolBindingLabel"
-            :toolBindingText="toolBindingText"
-            :toolBindingIsOutlet="toolBindingIsOutlet"
-            :toolBindingIsOnline="toolBindingIsOnline"
-            :userToolDraft="userToolOverrides.userToolDraft"
-            :userToolBindingLabel="userToolOverrides.label"
-            :addToolBinding="addToolBinding"
-            @load-tool-library="loadToolLibrary"
-            @open-tool-editor="openToolEditor"
-            @move-tool-binding="toolBindings.move"
-            @remove-tool-binding="removeToolBindingById"
-            @toggle-tool-binding="toolBindings.toggle"
-            @set-user-tool-draft-tool="userToolOverrides.setDraftTool"
-            @toggle-user-tool-draft-enabled="userToolOverrides.toggleDraftEnabled"
-            @save-user-tool-binding="userToolOverrides.saveOverride"
-            @remove-user-tool-binding="userToolOverrides.removeOverride"
+            v-for="section in toolSections" :key="section.title"
+            :title="section.title" :personal="section.personal"
+            :isNew="isNew" :sharedReadonly="section.readonly" :resetKey="editor.idParam.value ?? 'new'"
+            :toolLibrary="toolLibrary" :selectableTools="section.library" :personalAliases="section.personal ? undefined : personalAliases"
+            :toolLibraryLoading="toolLibraryLoading" :toolLibraryError="toolLibraryError"
+            :toolBindingsLoading="toolBindings.loading.value" :toolBindingsError="section.error" :toolBindingsSaving="saving"
+            :sortedToolBindings="section.items" :toolBindingLabel="toolBindingLabel" :toolBindingText="toolBindingText"
+            :toolBindingIsOutlet="toolBindingIsOutlet" :toolBindingIsOnline="toolBindingIsOnline" :addToolBindings="section.add"
+            @load-tool-library="loadToolLibrary" @open-tool-editor="openToolEditor"
+            @move-tool-binding="section.move" @remove-tool-binding="section.remove" @toggle-tool-binding="section.toggle"
           />
         </div>
 
@@ -428,13 +397,11 @@
     />
 
     <BotShareWizardModal
+      v-if="shareModalOpen && shareState"
       v-model:open="shareModalOpen"
-      :groups="shareGroups"
-      :selectedGroupIds="sharedGroupIds"
-      :toolBindings="shareToolBindings"
-      :loading="shareLoading"
-      :saving="shareSaving"
-      @save="saveSharing"
+      :groups="shareGroups" :initial="shareState"
+      :hasUnsavedBindings="bindings.dirty.value || toolBindings.dirty.value"
+      :saving="shareSaving" @save="saveSharing"
     />
   </div>
 
@@ -445,7 +412,7 @@ import { computed, ref, watch } from 'vue';
 import { useQuery } from '@tanstack/vue-query';
 import { useRoute } from 'vue-router';
 import { api, getApiErrorMessage } from '@/api/client';
-import BotShareWizardModal, { type BotShareToolBinding } from '@/components/BotShareWizardModal.vue';
+import BotShareWizardModal, { type BotShareState, type BotShareChanges } from '@/components/BotShareWizardModal.vue';
 import CrudHeader from '@/components/CrudHeader.vue';
 import RemoteUpdateNotice from '@/components/RemoteUpdateNotice.vue';
 import ShareToolbarButton from '@/components/ShareToolbarButton.vue';
@@ -468,10 +435,7 @@ import {
   useBotToolBindings,
   type BotToolBindingRow,
 } from '@/features/catalogs/model/useBotToolBindings';
-import {
-  parseBotUserToolBindingRow,
-  useBotUserToolOverrides,
-} from '@/features/catalogs/model/useBotUserToolOverrides';
+import { usePersonalBotBindings } from '@/features/catalogs/model/usePersonalBotBindings';
 import { useUnsavedChangesGuard } from '@/features/catalogs/model/useUnsavedChangesGuard';
 import { createRecordset } from '@/features/catalogs/model/recordsets';
 import { parseImageAsset } from '@/features/media/image';
@@ -513,11 +477,6 @@ type ConfigurationTagRow = { id: number; name: string };
 type CompatibleTagBindingRow = { id: number; llm_configuration_tag_id: number; tag_name: string };
 type LlmConfigurationOption = { id: number; model_name: string; note: string; enabled: boolean };
 
-type ShareStateResponse = {
-  group_ids?: number[];
-  tool_modes?: Record<string, string>;
-};
-
 const route = useRoute();
 const stackNav = useStackNavigation();
 
@@ -528,6 +487,7 @@ const BOT_DOCUMENT_INCLUDE = [
   'compatible_configuration_tag_bindings.llm_configuration_tag',
   'tool_bindings.tool_instance',
   'user_tool_bindings.tool_instance',
+  'user_knowledge_block_bindings.knowledge_block',
 ].join(',');
 
 function normalizeTagIds(ids: number[]) {
@@ -591,6 +551,7 @@ function parseKnowledgeBlockOption(resource: JsonApiResource | null | undefined)
   return {
     id,
     name: String(attrs.name || ''),
+    can_edit: attrs.can_edit === true,
     image: parseImageAsset(attrs.image),
     version: typeof attrs.version === 'string' ? attrs.version : null,
     token_count: typeof attrs.token_count === 'number' ? attrs.token_count : toIntId(attrs.token_count as any),
@@ -675,8 +636,8 @@ const editor = useCrudEditor<BotForm>({
     ...(compatibleTagBindingsPayload.value === undefined
       ? {}
       : { compatible_configuration_tag_bindings: compatibleTagBindingsPayload.value }),
-    ...(bindings.payload.value === undefined ? {} : { knowledge_block_bindings: bindings.payload.value }),
-    ...(toolBindings.payload.value === undefined ? {} : { tool_bindings: toolBindings.payload.value }),
+    ...(bindings.dirty.value ? { knowledge_block_bindings: bindings.payload.value } : {}),
+    ...(toolBindings.dirty.value ? { tool_bindings: toolBindings.payload.value } : {}),
   }),
   normalizeForDirty: (form) => ({
     name: form.name,
@@ -700,6 +661,8 @@ const editor = useCrudEditor<BotForm>({
 
 const bindings = useKnowledgeBlockBindingsDraft({});
 const toolBindings = useBotToolBindings();
+const personalBlocks = usePersonalBotBindings(editor.numericId, 'knowledge_block');
+const personalTools = usePersonalBotBindings(editor.numericId, 'tool_instance');
 
 const includedConfigurationTags = ref<ConfigurationTagRow[]>([]);
 const compatibleTagBindingsLoading = ref(false);
@@ -842,13 +805,15 @@ function applyBotDocument(payload: JsonApiSingleResponse) {
   ].filter((option): option is LlmConfigurationOption => Boolean(option));
 
   const knowledgeBlockBindingResources = relatedResources(root, 'knowledge_block_bindings', includedIndex);
+  const personalBlockResources = relatedResources(root, 'user_knowledge_block_bindings', includedIndex);
+  personalBlocks.hydrate(personalBlockResources);
   bindings.hydrate(
     knowledgeBlockBindingResources
       .map((resource) => parseKnowledgeBlockBindingItem(resource, includedIndex))
       .filter((item): item is KnowledgeBlockLinkItem => Boolean(item))
   );
   mergeKnowledgeBlocks(
-    knowledgeBlockBindingResources
+    [...knowledgeBlockBindingResources, ...personalBlockResources]
       .map((resource) => parseKnowledgeBlockOption(relatedResource(resource, 'knowledge_block', includedIndex)))
       .filter((block): block is KnowledgeBlock => Boolean(block))
   );
@@ -885,11 +850,7 @@ function applyBotDocument(payload: JsonApiSingleResponse) {
       .filter((binding): binding is BotToolBindingRow => Boolean(binding))
   );
 
-  userToolOverrides.hydrate(
-    userToolBindingResources
-      .map((resource) => parseBotUserToolBindingRow(resource, includedIndex))
-      .filter((binding): binding is NonNullable<ReturnType<typeof parseBotUserToolBindingRow>> => Boolean(binding))
-  );
+  personalTools.hydrate(userToolBindingResources);
 }
 
 const toggleCompatibleTag = (tagId: number) => {
@@ -909,11 +870,11 @@ const dirty = computed(
 editor.registerDirtySource(
   () => bindings.dirty.value || compatibleTagBindingsDirty.value || toolBindings.dirty.value
 );
-const saving = computed(() => editor.saving.value);
+const saving = computed(() => editor.saving.value || personalBlocks.saving.value || personalTools.saving.value);
 const duplicating = editor.duplicating;
 const deleting = editor.deleting;
 const duplicated = editor.duplicated;
-const busy = editor.busy;
+const busy = computed(() => editor.busy.value || saving.value);
 const guardDirty = computed(() => dirty.value && !busy.value);
 const headerDirty = computed(() => dirty.value && !loading.value && !loadError.value);
 
@@ -936,12 +897,12 @@ const goPrev = editor.goPrev;
 const goNext = editor.goNext;
 const sharedReadonly = computed(() => !isNew.value && form.can_edit === false);
 const botTab = useEditorTabState<'blocks' | 'firstMessages' | 'tools' | 'context' | 'configTags'>('bot', 'blocks');
-const blocksTabCount = computed(() => bindings.draft.value.length);
-const toolsTabCount = computed(() => toolBindings.sortedToolBindings.value.length);
+const blocksTabCount = computed(() => bindings.draft.value.length + personalBlocks.rows.value.length);
+const toolsTabCount = computed(() => toolBindings.sortedToolBindings.value.length + personalTools.rows.value.length);
 const configTagsTabCount = computed(() => draftCompatibleTagIds.value.length);
 const firstMessagesTabCount = computed(() => form.first_messages.length);
 const save = async () => {
-  if (busy.value) return;
+  if (busy.value || sharedReadonly.value) return;
   await editor.save();
 };
 const cancelChanges = () => {
@@ -1024,7 +985,7 @@ const knowledgeBlocksQuery = useQuery<KnowledgeBlock[]>({
   queryFn: async ({ signal }) => {
     const params = new URLSearchParams();
     params.set('sort', 'name');
-    params.set('fields[knowledge-blocks]', 'name,version,token_count,image');
+    params.set('fields[knowledge-blocks]', 'name,version,token_count,image,can_edit');
     const payload = await jsonApiList('/api/ash/knowledge-blocks', params, { signal });
     return (payload.data || [])
       .map((resource) => parseKnowledgeBlockOption(resource))
@@ -1093,7 +1054,7 @@ watch(
 );
 
 const openBlockEditor = (blockId: number) => {
-  const ids = linkedBlockIds.value;
+  const ids = [...new Set([...linkedBlockIds.value, ...personalBlocks.rows.value.map((row) => row.targetId)])];
   const recordsetKey = createRecordset(ids);
   stackNav.open({ path: `/catalogs/knowledge-blocks/${blockId}`, query: { recordsetKey } });
 };
@@ -1109,7 +1070,33 @@ const newBlockDraft = useKnowledgeBlockNewDraft({
   },
 });
 
-const openNewBlock = newBlockDraft.openNewBlock;
+const ownedKnowledgeBlocks = computed(() => (knowledgeBlocksQuery.data.value ?? []).filter((item) => item.can_edit === true));
+function addPersonalBlocks(ids: number[]) {
+  return personalBlocks.add(ids.filter((id) => ownedKnowledgeBlocks.value.some((item) => item.id === id)));
+}
+const newPersonalBlock = useKnowledgeBlockNewDraft({
+  linkedBlockIds: () => personalBlocks.rows.value.map((row) => row.targetId),
+  onBlocksCreated: async (ids) => {
+    await knowledgeBlocksQuery.refetch({ cancelRefetch: true });
+    await addPersonalBlocks(ids);
+  },
+});
+const blockSections = computed(() => {
+  const base = {
+    title: 'Knowledge blocks', personal: false, readonly: sharedReadonly.value,
+    items: bindings.draft.value, library: knowledgeBlocks.value, error: bindings.error.value,
+    add: bindings.addBlocks, create: newBlockDraft.openNewBlock,
+    move: bindings.move, remove: bindings.remove, toggle: bindings.setEnabled,
+  };
+  if (!sharedReadonly.value && !personalBlocks.rows.value.length) return [base];
+  return [base, {
+    title: 'My blocks for this bot', personal: true, readonly: false,
+    items: personalBlocks.rows.value.map((item) => ({ ...item, block: item.targetId })),
+    library: ownedKnowledgeBlocks.value, error: personalBlocks.error.value,
+    add: addPersonalBlocks, create: newPersonalBlock.openNewBlock,
+    move: personalBlocks.move, remove: personalBlocks.remove, toggle: personalBlocks.toggle,
+  }];
+});
 
 const openToolEditor = (toolInstanceId: number) => {
   if (!toolInstanceId) return;
@@ -1154,84 +1141,60 @@ async function loadToolLibrary() {
 
 const toolInstanceLibrary = useToolInstanceLibrary(toolLibrary);
 const toolLibraryById = toolInstanceLibrary.toolLibraryById;
-const ownedToolLibrary = toolInstanceLibrary.ownedToolLibrary;
-const userToolOverrides = useBotUserToolOverrides({
-  botId: editor.numericId,
-  ownedToolLibrary,
-  toolLabel: toolInstanceLibrary.toolLabel,
-});
-
-function baseToolBindingLabel(binding: BotToolBindingRow) {
-  if (sharedReadonly.value && binding.sharing_mode === 'per_user') {
-    return 'Connected per user';
-  }
-
-  return toolInstanceLibrary.toolLabel(binding.tool_instance_id);
-}
-
-const toolBindingLabel = (binding: BotToolBindingRow) => baseToolBindingLabel(binding);
-const toolBindingText = (binding: BotToolBindingRow) => {
-  if (sharedReadonly.value && binding.sharing_mode === 'per_user') {
-    return `Connected per user (${binding.alias}) - Tool`;
-  }
-
-  return toolInstanceLibrary.toolBindingText(binding.tool_instance_id, binding.alias);
-};
+const ownedToolLibrary = computed(() => (toolLibraryQuery.data.value ?? []).filter((item) => item.can_edit === true));
+const toolBindingLabel = (binding: BotToolBindingRow) => toolInstanceLibrary.toolLabel(binding.tool_instance_id);
+const toolBindingText = (binding: BotToolBindingRow) => toolInstanceLibrary.toolBindingText(binding.tool_instance_id, binding.alias);
 const toolBindingIsOutlet = (binding: BotToolBindingRow) => toolInstanceLibrary.toolIsOutlet(binding.tool_instance_id);
 const toolBindingIsOnline = (binding: BotToolBindingRow) => toolInstanceLibrary.toolIsOnline(binding.tool_instance_id);
-const linkedToolInstanceIds = computed(() =>
-  Array.from(
-    new Set(
-      toolBindings.sortedToolBindings.value
-        .map((binding) => binding.tool_instance_id)
-        .filter((id): id is number => typeof id === 'number' && id > 0)
-    )
-  )
-);
-const toolBindingsSaving = computed(() => saving.value);
+const personalToolRows = computed(() => personalTools.rows.value.map((row) => ({
+  ...row, tool_instance_id: row.targetId, alias: toolLibraryById.value.get(row.targetId)?.alias ?? '',
+})));
+const personalAliases = computed(() => new Set(personalToolRows.value.filter((row) => row.enabled).map((row) => row.alias)));
+const linkedToolInstanceIds = computed(() => [...new Set(
+  [...toolBindings.sortedToolBindings.value, ...personalToolRows.value].map((row) => row.tool_instance_id)
+)]);
 
-watch(
-  () => editor.numericId.value,
-  (botId) => {
-    if (botId) return;
-    bindings.hydrate([]);
-    resetCompatibleTagBindings([]);
-    compatibleTagBindingsLoading.value = false;
-    toolBindings.hydrate([]);
-    userToolOverrides.resetForNewBot();
-  },
-  { immediate: true }
-);
+function addBotTools(tools: ToolInstanceOption[]) {
+  if (sharedReadonly.value) return;
+  for (const tool of tools) toolBindings.add(tool.id, tool.alias);
+}
 
-watch(
-  () => editor.numericId.value,
-  () => {
-    userToolOverrides.syncDrafts(toolBindings.perUserBaseBindings.value);
-  },
-  { immediate: true }
-);
+function addPersonalTools(tools: ToolInstanceOption[]) {
+  const owned = new Set(ownedToolLibrary.value.map((tool) => tool.id));
+  return personalTools.add(tools.map((tool) => tool.id).filter((id) => owned.has(id)));
+}
 
-watch([toolBindings.perUserBaseBindings, userToolOverrides.userToolBindings], () => {
-  userToolOverrides.syncDrafts(toolBindings.perUserBaseBindings.value);
+const toolSections = computed(() => {
+  const base = {
+    title: 'Tool bindings', personal: false, readonly: sharedReadonly.value,
+    items: toolBindings.sortedToolBindings.value, library: toolLibrary.value, error: toolBindings.error.value,
+    add: addBotTools, move: toolBindings.move, remove: toolBindings.remove, toggle: toolBindings.toggle,
+  };
+  if (!sharedReadonly.value && !personalTools.rows.value.length) return [base];
+  return [base, {
+    title: 'My tools for this bot', personal: true, readonly: false,
+    items: personalToolRows.value, library: ownedToolLibrary.value, error: personalTools.error.value,
+    add: addPersonalTools, move: personalTools.move, remove: personalTools.remove, toggle: personalTools.toggle,
+  }];
 });
 
-function addToolBinding(toolInstanceId: number, alias: string) {
-  if (sharedReadonly.value) return false;
-  return toolBindings.add(toolInstanceId, alias);
-}
-
-function removeToolBindingById(id: number) {
-  const removed = toolBindings.remove(id);
-  if (!removed) return;
-  userToolOverrides.userToolBindings.value = userToolOverrides.userToolBindings.value.filter(
-    (row) => row.alias !== removed.alias
-  );
-}
-
 const shareModalOpen = ref(false);
+const shareOpening = ref(false);
 const shareSaving = ref(false);
+const shareState = ref<BotShareState | null>(null);
 const shareGroups = ref<Group[]>([]);
-const sharedGroupIds = ref<number[]>([]);
+
+watch(() => editor.numericId.value, (botId) => {
+  shareModalOpen.value = false;
+  personalBlocks.error.value = personalTools.error.value = '';
+  if (botId) return;
+  bindings.hydrate([]);
+  resetCompatibleTagBindings([]);
+  compatibleTagBindingsLoading.value = false;
+  toolBindings.hydrate([]);
+  personalBlocks.hydrate([]);
+  personalTools.hydrate([]);
+}, { immediate: true });
 
 const shareGroupsQuery = useQuery<Group[]>({
   queryKey: serverStateKeys.reference('user-groups', 'share-picker'),
@@ -1244,11 +1207,11 @@ const shareGroupsQuery = useQuery<Group[]>({
 const botSharesQueryKey = computed(() =>
   serverStateKeys.detail('bot-shares', editor.numericId.value ?? 'new', 'share-modal')
 );
-const botSharesQuery = useQuery<ShareStateResponse>({
+const botSharesQuery = useQuery<BotShareState>({
   queryKey: botSharesQueryKey,
   enabled: computed(
     () =>
-      !isNew.value &&
+      loaded.value && !isNew.value &&
       !sharedReadonly.value &&
       !editor.deleting.value &&
       editor.numericId.value != null
@@ -1256,74 +1219,43 @@ const botSharesQuery = useQuery<ShareStateResponse>({
   queryFn: ({ queryKey, signal }) => {
     const botId = toIntId(String(queryKey[3] ?? ''));
     if (!botId) throw new Error('Invalid bot id.');
-    return api.get<ShareStateResponse>(`/api/bff/bots/${botId}/shares`, { signal });
+    return api.get<BotShareState>(`/api/bff/bots/${botId}/shares`, { signal });
   },
 });
 const hasOutgoingShares = computed(() => {
   const groupIds = botSharesQuery.data.value?.group_ids;
   return Array.isArray(groupIds) ? groupIds.length > 0 : form.shared_outgoing;
 });
-const shareLoading = computed(
-  () => shareGroupsQuery.isFetching.value || botSharesQuery.isFetching.value
-);
-
-const shareToolBindings = computed<BotShareToolBinding[]>(() =>
-  toolBindings.sortedToolBindings.value.map((binding) => ({
-    id: binding.id,
-    alias: binding.alias,
-    enabled: binding.enabled,
-    sharing_mode: binding.sharing_mode,
-    tool_instance_name: toolLibraryById.value.get(binding.tool_instance_id)?.name || '',
-    tool_instance_type: toolLibraryById.value.get(binding.tool_instance_id)?.type || '',
-  }))
-);
-
-async function loadShareContext() {
-  if (isNew.value || sharedReadonly.value || editor.numericId.value == null) return;
-
-  const requestedId = editor.numericId.value;
+async function openShareModal() {
+  const id = editor.numericId.value;
+  if (!id || sharedReadonly.value || shareOpening.value) return;
+  shareOpening.value = true;
   try {
-    const [groupsResult, sharesResult] = await Promise.all([
-      shareGroupsQuery.refetch({ cancelRefetch: true }),
-      botSharesQuery.refetch({ cancelRefetch: true }),
-    ]);
-    if (editor.numericId.value !== requestedId) return;
-    if (groupsResult.error) throw groupsResult.error;
-    if (sharesResult.error) throw sharesResult.error;
-
-    shareGroups.value = groupsResult.data || [];
-    sharedGroupIds.value = Array.isArray(sharesResult.data?.group_ids)
-      ? sharesResult.data.group_ids.filter((id): id is number => typeof id === 'number')
-      : [];
+    const [groups, shares] = await Promise.all([shareGroupsQuery.refetch(), botSharesQuery.refetch()]);
+    if (editor.numericId.value !== id) return;
+    if (groups.error) throw groups.error;
+    if (shares.error) throw shares.error;
+    if (!shares.data) throw new Error('Failed to load sharing settings.');
+    shareGroups.value = groups.data ?? [];
+    shareState.value = shares.data;
+    shareModalOpen.value = true;
   } catch (error) {
-    console.error(error);
-    alert(error instanceof Error ? error.message : 'Failed to load sharing settings.');
+    alert(getApiErrorMessage(error, 'Failed to load sharing settings.'));
+  } finally {
+    shareOpening.value = false;
   }
 }
 
-async function openShareModal() {
-  await loadShareContext();
-  shareModalOpen.value = true;
-}
-
-async function saveSharing(payload: { groupIds: number[]; toolModes: Record<string, 'shared' | 'per_user'> }) {
-  if (editor.numericId.value == null) return;
-
+async function saveSharing(payload: BotShareChanges) {
+  const id = editor.numericId.value;
+  if (!id || sharedReadonly.value || shareSaving.value) return;
   shareSaving.value = true;
   try {
-    const response = await api.put<ShareStateResponse>(`/api/bff/bots/${editor.numericId.value}/shares`, {
-      group_ids: payload.groupIds,
-      tool_modes: payload.toolModes,
-    });
-
-    sharedGroupIds.value = Array.isArray(response.group_ids)
-      ? response.group_ids.filter((id): id is number => typeof id === 'number')
-      : [];
-    serverStateQueryClient.setQueryData(botSharesQueryKey.value, response);
-    shareModalOpen.value = false;
+    const response = await api.put<BotShareState>(`/api/bff/bots/${id}/shares`, payload);
+    serverStateQueryClient.setQueryData(serverStateKeys.detail('bot-shares', id, 'share-modal'), response);
+    if (editor.numericId.value === id) shareModalOpen.value = false;
   } catch (error) {
-    console.error(error);
-    alert(error instanceof Error ? error.message : 'Failed to save sharing settings.');
+    alert(getApiErrorMessage(error, 'Failed to save sharing settings.'));
   } finally {
     shareSaving.value = false;
   }

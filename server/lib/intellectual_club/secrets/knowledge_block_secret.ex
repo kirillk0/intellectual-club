@@ -113,7 +113,7 @@ defmodule IntellectualClub.Secrets.KnowledgeBlockSecret do
                      enabled == true and
                        exists(
                          knowledge_block.bot_bindings,
-                         enabled == true and
+                         shared == true and
                            exists(bot.shares.user_group.memberships, user_id == ^actor(:id))
                        )
                    )

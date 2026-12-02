@@ -22,6 +22,7 @@ type Params = {
   readOnly: ComputedRef<boolean>;
   promptSources: Ref<{
     bot: PromptBinding[];
+    personal?: PromptBinding[];
     chat: PromptBinding[];
     configuration: PromptBinding[];
     user: PromptBinding[];
@@ -43,7 +44,7 @@ const getQueryString = (value: unknown) =>
   Array.isArray(value) ? value[0] : typeof value === 'string' ? value : undefined;
 
 const normalizeBlockSource = (source: unknown): BlockSource | null => {
-  if (source === 'bot' || source === 'chat' || source === 'config' || source === 'user') {
+  if (source === 'bot' || source === 'personal' || source === 'chat' || source === 'config' || source === 'user') {
     return source;
   }
   return null;
@@ -77,6 +78,7 @@ export function useChatContextPanel(params: Params) {
     const buckets: Array<{ source: BlockSource; list: PromptBinding[] }> = [
       { source: 'config', list: configurationTop },
       { source: 'bot', list: params.promptSources.value.bot || [] },
+      { source: 'personal', list: params.promptSources.value.personal || [] },
       { source: 'chat', list: params.promptSources.value.chat || [] },
       { source: 'config', list: configurationBottom },
       { source: 'user', list: params.promptSources.value.user || [] },

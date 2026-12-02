@@ -7,7 +7,13 @@ defmodule IntellectualClubWeb.AshJsonApi.BotsTest do
 
   import IntellectualClubWeb.AshJsonApiContract
 
-  alias IntellectualClub.Bots.{Bot, BotCompatibleConfigurationTag, BotKnowledgeBlock}
+  alias IntellectualClub.Bots.{
+    Bot,
+    BotCompatibleConfigurationTag,
+    BotKnowledgeBlock,
+    BotUserKnowledgeBlock
+  }
+
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Tools.{BotToolBinding, BotUserToolBinding}
 
@@ -15,7 +21,8 @@ defmodule IntellectualClubWeb.AshJsonApi.BotsTest do
 
   @include "knowledge_block_bindings.knowledge_block," <>
              "compatible_configuration_tag_bindings.llm_configuration_tag," <>
-             "tool_bindings.tool_instance,user_tool_bindings.tool_instance"
+             "tool_bindings.tool_instance,user_tool_bindings.tool_instance," <>
+             "user_knowledge_block_bindings.knowledge_block"
 
   describe "GET /api/ash/bots" do
     test "exposes blocks_count and tools_count" do
@@ -42,7 +49,7 @@ defmodule IntellectualClubWeb.AshJsonApi.BotsTest do
   end
 
   describe "GET /api/ash/bots/:id" do
-    test "includes attached resources and only the actor's own tool overrides" do
+    test "includes only published resources and the requesting user's personal additions" do
       %{user: owner} = user_fixture()
       %{user: recipient} = recipient_fixture = user_fixture()
       %{group: group} = user_group_fixture(%{users: [owner, recipient]})
@@ -50,20 +57,33 @@ defmodule IntellectualClubWeb.AshJsonApi.BotsTest do
       tag = create_configuration_tag!(owner, name: "Compatible")
       block = create_knowledge_block!(owner)
       shared_tool = create_tool_instance!(owner, alias: "shared_tool")
-      per_user_tool = create_tool_instance!(owner, alias: "personal_tool")
+      private_tool = create_tool_instance!(owner, alias: "personal_tool")
       recipient_tool = create_tool_instance!(recipient, alias: "personal_tool")
       bot = create_bot!(owner, max_file_size_bytes: 42 * 1024 * 1024)
 
-      block_binding = bind_block!(owner, bot, block)
+      block_binding = bind_block!(owner, bot, block, shared: true, enabled: false)
+      private_block = create_knowledge_block!(owner)
+      private_block_binding = bind_block!(owner, bot, private_block)
       tag_binding = bind_compatible_tag!(owner, bot, tag)
-      shared_binding = create_bot_tool_binding!(owner, bot, shared_tool)
+      shared_binding = create_bot_tool_binding!(owner, bot, shared_tool, shared: true)
 
-      per_user_binding =
-        create_bot_tool_binding!(owner, bot, per_user_tool, sharing_mode: :per_user, sequence: 1)
+      private_binding =
+        create_bot_tool_binding!(owner, bot, private_tool, shared: false, sequence: 1)
 
-      owner_override = create_user_tool_override!(owner, bot, per_user_tool)
+      owner_override = create_user_tool_override!(owner, bot, private_tool)
       share_bot!(owner, bot, group)
       recipient_override = create_user_tool_override!(recipient, bot, recipient_tool)
+      recipient_block = create_knowledge_block!(recipient)
+
+      personal =
+        create!(
+          BotUserKnowledgeBlock,
+          %{bot_id: bot.id, knowledge_block_id: recipient_block.id},
+          recipient
+        )
+
+      _owner_personal =
+        create!(BotUserKnowledgeBlock, %{bot_id: bot.id, knowledge_block_id: block.id}, owner)
 
       response = api_get!(recipient_fixture, "/api/ash/bots/#{bot.id}?include=#{@include}")
 
@@ -73,11 +93,17 @@ defmodule IntellectualClubWeb.AshJsonApi.BotsTest do
                tag_binding.id
              ]
 
-      assert relationship_ids(response, "tool_bindings") ==
-               Enum.sort([shared_binding.id, per_user_binding.id])
+      assert relationship_ids(response, "tool_bindings") == [shared_binding.id]
+      refute private_binding.id in ids_from_included(response, "bot-tool-bindings")
+      refute private_block_binding.id in ids_from_included(response, "bot-knowledge-blocks")
+      assert relationship_ids(response, "user_knowledge_block_bindings") == [personal.id]
+      assert ids_from_included(response, "bot-user-knowledge-blocks") == [personal.id]
 
       assert relationship_ids(response, "user_tool_bindings") == [recipient_override.id]
-      assert ids_from_included(response, "knowledge-blocks") == [block.id]
+
+      assert ids_from_included(response, "knowledge-blocks") ==
+               Enum.sort([block.id, recipient_block.id])
+
       assert ids_from_included(response, "llm-configuration-tags") == [tag.id]
 
       assert ids_from_included(response, "tool-instances") ==
@@ -143,7 +169,7 @@ defmodule IntellectualClubWeb.AshJsonApi.BotsTest do
               %{
                 "tool_instance_id" => tool_id,
                 "alias" => Enum.at(["tool_one", "tool_two"], index),
-                "sharing_mode" => "shared",
+                "shared" => true,
                 "enabled" => index == 0
               }
             end,
@@ -173,7 +199,58 @@ defmodule IntellectualClubWeb.AshJsonApi.BotsTest do
     end
   end
 
+  describe "personal knowledge blocks" do
+    test "a group member can add, change and remove a personal block without editing the bot" do
+      %{user: owner} = user_fixture()
+      %{user: member} = member_fixture = user_fixture()
+      %{group: group} = user_group_fixture(%{users: [owner, member]})
+      bot = create_bot!(owner)
+      share_bot!(owner, bot, group)
+      block = create_knowledge_block!(member)
+      type = "bot-user-knowledge-blocks"
+      collection = "/api/ash/#{type}"
+
+      id =
+        member_fixture
+        |> api_create(collection, type, %{"bot_id" => bot.id, "knowledge_block_id" => block.id})
+        |> json_response(201)
+        |> response_id()
+
+      assert {:error, _} = Ash.get(BotUserKnowledgeBlock, id, actor: owner)
+
+      member_fixture
+      |> api_patch("#{collection}/#{id}", type, id, %{"enabled" => false, "sequence" => 4})
+      |> json_response(200)
+
+      assert %{enabled: false, sequence: 4} = Ash.get!(BotUserKnowledgeBlock, id, actor: member)
+
+      assert BotKnowledgeBlock |> Ash.Query.filter(bot_id == ^bot.id) |> Ash.read!(actor: owner) ==
+               []
+
+      delete!(member_fixture, "#{collection}/#{id}")
+      assert_not_found(BotUserKnowledgeBlock, id, actor: member)
+    end
+  end
+
   describe "POST /api/ash/bot-tool-bindings" do
+    test "a binding cannot transfer its publication and chat pins to a different tool" do
+      %{user: actor} = user_fixture()
+      bot = create_bot!(actor)
+      tool = create_tool_instance!(actor, alias: "one")
+      replacement = create_tool_instance!(actor, alias: "two")
+
+      binding =
+        create!(BotToolBinding, %{bot_id: bot.id, tool_instance_id: tool.id, shared: true}, actor)
+
+      assert {:error, _} =
+               Ash.update(binding, %{tool_instance_id: replacement.id},
+                 action: :update,
+                 actor: actor
+               )
+
+      assert Ash.get!(BotToolBinding, binding.id, actor: actor).tool_instance_id == tool.id
+    end
+
     test "accepts an owned tool instance and lists the binding with its tool" do
       %{user: actor} = owner = user_fixture()
       bot = create_bot!(actor)
@@ -184,7 +261,7 @@ defmodule IntellectualClubWeb.AshJsonApi.BotsTest do
         |> api_create("/api/ash/bot-tool-bindings", "bot-tool-bindings", %{
           "bot_id" => bot.id,
           "tool_instance_id" => tool.id,
-          "sharing_mode" => "shared",
+          "shared" => true,
           "enabled" => true,
           "sequence" => 1
         })
@@ -199,7 +276,7 @@ defmodule IntellectualClubWeb.AshJsonApi.BotsTest do
         api_get!(
           owner,
           "/api/ash/bot-tool-bindings?filter[bot_id]=#{bot.id}&sort=sequence" <>
-            "&fields[bot-tool-bindings]=alias,enabled,sequence,sharing_mode,tool_instance"
+            "&fields[bot-tool-bindings]=alias,enabled,sequence,shared,tool_instance"
         )
 
       assert row["attributes"]["tool_instance"]["id"] == tool.id
@@ -222,11 +299,26 @@ defmodule IntellectualClubWeb.AshJsonApi.BotsTest do
           ],
           knowledge_block_bindings: [
             %{knowledge_block_id: block_a.id, enabled: true},
-            %{knowledge_block_id: block_b.id, enabled: false}
+            %{knowledge_block_id: block_b.id, enabled: false, shared: true}
           ]
         )
 
+      personal = create_knowledge_block!(actor)
+
+      create!(
+        BotUserKnowledgeBlock,
+        %{bot_id: source.id, knowledge_block_id: personal.id, enabled: false, sequence: 7},
+        actor
+      )
+
       {copy_id, response} = duplicate!(owner, "/api/ash/bots", "bots", source.id)
+
+      assert [%{knowledge_block_id: id, enabled: false, sequence: 7}] =
+               BotUserKnowledgeBlock
+               |> Ash.Query.filter(bot_id == ^copy_id)
+               |> Ash.read!(actor: actor)
+
+      assert id == personal.id
 
       copy = Ash.get!(Bot, copy_id, actor: actor)
       assert copy.handoff_message_block_id == handoff_block.id
@@ -237,9 +329,9 @@ defmodule IntellectualClubWeb.AshJsonApi.BotsTest do
              |> Ash.Query.filter(bot_id == ^copy_id)
              |> Ash.Query.sort(sequence: :asc, id: :asc)
              |> Ash.read!(actor: actor)
-             |> Enum.map(&{&1.knowledge_block_id, &1.enabled, &1.sequence}) == [
-               {block_a.id, true, 0},
-               {block_b.id, false, 1}
+             |> Enum.map(&{&1.knowledge_block_id, &1.enabled, &1.shared, &1.sequence}) == [
+               {block_a.id, true, false, 0},
+               {block_b.id, false, true, 1}
              ]
 
       assert BotCompatibleConfigurationTag
@@ -254,10 +346,10 @@ defmodule IntellectualClubWeb.AshJsonApi.BotsTest do
       source = create_bot!(actor)
       shared_tool = create_tool_instance!(actor, alias: "shared_tool", max_output_tokens: 1000)
       private_tool = create_tool_instance!(actor, alias: "private_tool", max_output_tokens: 2000)
-      create_bot_tool_binding!(actor, source, shared_tool, sequence: 2)
+      create_bot_tool_binding!(actor, source, shared_tool, shared: true, sequence: 2)
 
       create_bot_tool_binding!(actor, source, private_tool,
-        sharing_mode: :per_user,
+        shared: false,
         enabled: false,
         sequence: 4
       )
@@ -267,12 +359,10 @@ defmodule IntellectualClubWeb.AshJsonApi.BotsTest do
       {copy_id, _response} = duplicate!(owner, "/api/ash/bots", "bots", source.id)
 
       assert bot_rows(BotToolBinding, copy_id, actor)
-             |> Enum.map(
-               &{&1.tool_instance_id, &1.alias, &1.sharing_mode, &1.enabled, &1.sequence}
-             ) ==
+             |> Enum.map(&{&1.tool_instance_id, &1.alias, &1.shared, &1.enabled, &1.sequence}) ==
                [
-                 {shared_tool.id, "shared_tool", :shared, true, 2},
-                 {private_tool.id, "private_tool", :per_user, false, 4}
+                 {shared_tool.id, "shared_tool", true, true, 2},
+                 {private_tool.id, "private_tool", false, false, 4}
                ]
 
       assert bot_rows(BotUserToolBinding, copy_id, actor)
@@ -290,13 +380,19 @@ defmodule IntellectualClubWeb.AshJsonApi.BotsTest do
       bind_block!(actor, bot, block)
       create_bot_tool_binding!(actor, bot, tool, sequence: 1)
       create_user_tool_override!(actor, bot, tool, sequence: 2)
+      create!(BotUserKnowledgeBlock, %{bot_id: bot.id, knowledge_block_id: block.id}, actor)
       chat = create_chat!(actor, bot_id: bot.id)
 
       delete!(owner, "/api/ash/bots/#{bot.id}")
 
       assert_not_found(Bot, bot.id, actor: actor)
 
-      for resource <- [BotKnowledgeBlock, BotToolBinding, BotUserToolBinding] do
+      for resource <- [
+            BotKnowledgeBlock,
+            BotToolBinding,
+            BotUserToolBinding,
+            BotUserKnowledgeBlock
+          ] do
         refute resource |> Ash.read!(actor: actor) |> Enum.any?(&(&1.bot_id == bot.id))
       end
 

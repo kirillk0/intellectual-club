@@ -39,8 +39,6 @@ const mountToolbar = (props: Record<string, unknown> = {}) =>
       canEdit: true,
       handoffPending: false,
       handoffDisabled: false,
-      showMissingToolsBanner: false,
-      missingRequiredPerUserToolAliases: [],
       setMenuRef: () => {},
       setMenuAnchorRef: () => {},
       setMenuButtonRef: () => {},

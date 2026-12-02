@@ -67,8 +67,6 @@ export function useChatHeaderControls(params: Params) {
   let resolveConfigSync: (() => void) | null = null;
   let configSyncPromise: Promise<void> = Promise.resolve();
 
-  const showMissingToolsBanner = ref(false);
-  const missingRequiredPerUserToolAliases = ref<string[]>([]);
 
   const appliedConfig = computed<number | ''>(() => params.chat.value?.llm_configuration_id ?? '');
   const isConfigSyncPending = computed(() => configSyncStatus.value === 'pending');
@@ -295,7 +293,6 @@ export function useChatHeaderControls(params: Params) {
   const hydrate = (payload: {
     selectedConfig?: number | '';
     configReadRevision?: number | null;
-    missingRequiredPerUserToolAliases?: string[];
   }) => {
     if (payload.selectedConfig !== undefined) {
       if (canApplyServerConfig(payload.configReadRevision)) {
@@ -307,11 +304,6 @@ export function useChatHeaderControls(params: Params) {
         restoreConfirmedConfig();
       }
       // A pending write owns the selection and settles it when the server responds.
-    }
-    if (payload.missingRequiredPerUserToolAliases !== undefined) {
-      missingRequiredPerUserToolAliases.value =
-        payload.missingRequiredPerUserToolAliases;
-      showMissingToolsBanner.value = missingRequiredPerUserToolAliases.value.length > 0;
     }
   };
 
@@ -509,16 +501,6 @@ export function useChatHeaderControls(params: Params) {
     params.closeMenu();
   };
 
-  const openBotTools = () => {
-    if (!params.canEdit.value) return;
-    window.alert('Not implemented yet.');
-    params.closeMenu();
-  };
-
-  const dismissMissingToolsBanner = () => {
-    showMissingToolsBanner.value = false;
-  };
-
   const removeChat = async () => {
     if (!params.canEdit.value) return;
     if (!params.chatId.value || params.deleting.value) return;
@@ -569,8 +551,6 @@ export function useChatHeaderControls(params: Params) {
     fileInputAccept,
     fileAttachTitle,
     fileDropHint,
-    showMissingToolsBanner,
-    missingRequiredPerUserToolAliases,
     hydrate,
     noteModalOpen,
     noteModalValue,
@@ -595,8 +575,6 @@ export function useChatHeaderControls(params: Params) {
     updateConfig,
     openConfigEditor,
     openBotEditor,
-    openBotTools,
-    dismissMissingToolsBanner,
     removeChat,
   };
 }

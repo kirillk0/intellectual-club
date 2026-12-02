@@ -196,6 +196,10 @@ defmodule IntellectualClub.Knowledge.KnowledgeBlock do
       destination_attribute(:knowledge_block_id)
     end
 
+    has_many :bot_user_bindings, IntellectualClub.Bots.BotUserKnowledgeBlock do
+      destination_attribute(:knowledge_block_id)
+    end
+
     has_many :handoff_message_bots, IntellectualClub.Bots.Bot do
       destination_attribute(:handoff_message_block_id)
     end
@@ -255,7 +259,7 @@ defmodule IntellectualClub.Knowledge.KnowledgeBlock do
                   (exists(shares.user_group.memberships, user_id == ^actor(:id)) or
                      exists(
                        bot_bindings,
-                       enabled == true and
+                       shared == true and
                          exists(bot.shares.user_group.memberships, user_id == ^actor(:id))
                      ) or
                      exists(
@@ -278,7 +282,7 @@ defmodule IntellectualClub.Knowledge.KnowledgeBlock do
               :boolean,
               expr(
                 exists(shares) or
-                  exists(bot_bindings, enabled == true and bot.exists(shares)) or
+                  exists(bot_bindings, shared == true and bot.exists(shares)) or
                   exists(handoff_message_bots, exists(shares)) or
                   exists(
                     llm_configuration_bindings,
@@ -487,6 +491,7 @@ defmodule IntellectualClub.Knowledge.KnowledgeBlock do
     # incorrectly report that such blocks were unused.
     links = [
       bots: :bot_bindings,
+      personal_bot_blocks: :bot_user_bindings,
       bot_handoffs: :handoff_message_bots,
       llm_configurations: :llm_configuration_bindings,
       chats: :chat_bindings,
@@ -540,7 +545,7 @@ defmodule IntellectualClub.Knowledge.KnowledgeBlock do
       authorize_if expr(
                      exists(
                        bot_bindings,
-                       enabled == true and
+                       shared == true and
                          exists(bot.shares.user_group.memberships, user_id == ^actor(:id))
                      )
                    )

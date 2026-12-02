@@ -23,11 +23,10 @@ defmodule IntellectualClub.Tools.BotToolBinding do
   attributes do
     integer_primary_key(:id)
 
-    attribute :sharing_mode, :atom do
+    attribute :shared, :boolean do
       allow_nil?(false)
       public?(true)
-      default(:shared)
-      constraints(one_of: [:shared, :per_user])
+      default(false)
     end
 
     attribute :enabled, :boolean do
@@ -81,7 +80,7 @@ defmodule IntellectualClub.Tools.BotToolBinding do
     defaults([:read, :destroy])
 
     create :create do
-      accept([:bot_id, :tool_instance_id, :sharing_mode, :enabled, :sequence])
+      accept([:bot_id, :tool_instance_id, :shared, :enabled, :sequence])
 
       argument :alias, :string do
         allow_nil?(true)
@@ -96,7 +95,7 @@ defmodule IntellectualClub.Tools.BotToolBinding do
     end
 
     update :update do
-      accept([:tool_instance_id, :sharing_mode, :enabled, :sequence])
+      accept([:tool_instance_id, :shared, :enabled, :sequence])
       require_atomic?(false)
 
       argument :alias, :string do
@@ -104,14 +103,23 @@ defmodule IntellectualClub.Tools.BotToolBinding do
         public?(true)
       end
 
-      change({RequireToolInstanceUsableByActor, []}, where: [changing(:tool_instance_id)])
+      change({RequireToolInstanceUsableByActor, []}, where: [changing(:shared, to: true)])
+
+      # An existing pin and publication decision must never silently transfer to another tool.
+      validate(negate(changing(:tool_instance_id)),
+        message: "Remove this binding and add the new tool instead."
+      )
     end
   end
 
   policies do
     policy action_type(:read) do
       authorize_if relates_to_actor_via(:owner)
-      authorize_if expr(exists(bot.shares.user_group.memberships, user_id == ^actor(:id)))
+
+      authorize_if expr(
+                     shared == true and
+                       exists(bot.shares.user_group.memberships, user_id == ^actor(:id))
+                   )
     end
 
     policy action_type(:create) do

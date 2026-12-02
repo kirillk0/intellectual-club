@@ -1,8 +1,9 @@
 defmodule IntellectualClub.Chat.ChatSettingsCopy do
   @moduledoc """
-  Copies chat-level knowledge block and tool bindings between chats.
+  Copies chat-local bindings and explicit bot/personal binding pins between chats.
   """
 
+  alias IntellectualClub.Chat.BindingOverrides
   alias IntellectualClub.Chat.ChatKnowledgeBlock
   alias IntellectualClub.Tools.ChatToolBinding
 
@@ -13,7 +14,7 @@ defmodule IntellectualClub.Chat.ChatSettingsCopy do
       when is_integer(source_chat_id) and is_integer(target_chat_id) do
     copy_knowledge_block_bindings!(source_chat_id, target_chat_id, actor)
     copy_tool_bindings!(source_chat_id, target_chat_id, actor)
-    :ok
+    BindingOverrides.copy!(source_chat_id, target_chat_id, actor)
   end
 
   @spec knowledge_block_binding_attrs(integer(), map()) :: [map()]

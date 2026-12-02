@@ -2,7 +2,7 @@
   <div class="stack tool-bindings-card">
     <div v-if="showHeader && title" class="flex" style="justify-content: space-between; align-items: center">
       <strong v-if="title">{{ title }}</strong>
-      <div class="flex tool-bindings-header-actions">
+      <div v-if="showHeaderActions" class="flex tool-bindings-header-actions">
         <slot name="header-actions">
           <button
             class="icon-button icon-button--labeled crud-icon-button list-header-action"
@@ -48,7 +48,10 @@
           />
         </template>
 
-        <template v-if="showActions" #actions>
+        <template v-if="slots['item-actions']" #actions>
+          <slot name="item-actions" :item="item"></slot>
+        </template>
+        <template v-else-if="showActions" #actions>
           <button
             class="tool-binding-action-button"
             type="button"
@@ -121,6 +124,7 @@ const props = withDefaults(
   defineProps<{
     title?: string;
     showHeader?: boolean;
+    showHeaderActions?: boolean;
     items: T[];
     toolLabel: (item: T) => string;
     toolText?: (item: T) => string;
@@ -142,6 +146,7 @@ const props = withDefaults(
   {
     title: '',
     showHeader: true,
+    showHeaderActions: true,
     emptyText: 'No tools attached.',
     toggleLabel: 'enabled',
     readonly: false,
