@@ -5,7 +5,9 @@ defmodule IntellectualClub.Chat.SubagentTest do
   alias IntellectualClub.BackgroundTasks.TaskRef
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatMessage
+  alias IntellectualClub.Chat.ChatMessageStep
   alias IntellectualClub.Chat.Subagent
+  alias IntellectualClub.Generation.RuntimeTrace
   alias IntellectualClub.Generation.Worker, as: GenerationWorker
   alias IntellectualClub.Tools.ExecutionContext
 
@@ -142,6 +144,237 @@ defmodule IntellectualClub.Chat.SubagentTest do
       assert message_id == message.id
       assert :not_found == IntellectualClub.Generation.Supervisor.get_generation_state(message.id)
       assert {:ok, %{status: :generating}} = Ash.get(ChatMessage, message.id, actor: actor)
+    end
+
+    test "running subchat snapshots map worker phases to readable status labels" do
+      %{user: actor} = user_fixture()
+      parent_chat = create_empty_chat!(actor, subagent: false)
+      child_chat = create_subchat!(actor, parent_chat, :spawn)
+
+      child_message =
+        create_generating_message!(actor, child_chat, user_text: "Work", step: :waiting_provider)
+
+      [persisted_step] = Ash.load!(child_message, [:steps], actor: actor).steps
+      ref_id = TaskRef.format_subchat(child_chat.id)
+      now = DateTime.utc_now()
+
+      base_step = RuntimeTrace.new_step(id: persisted_step.id, sequence: 1, started_at: now)
+
+      stub =
+        start_supervised!(
+          {__MODULE__.SnapshotWorkerStub,
+           {child_message.id,
+            %{
+              status: :generating,
+              phase: :provider,
+              first_token_at: nil,
+              last_activity_at: now,
+              step: RuntimeTrace.snapshot(base_step)
+            }}}
+        )
+
+      assert {:ok, waiting_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert waiting_snap.text =~ "[#{ref_id} | running (waiting for model) | step 1 |"
+
+      # Chat Completions reserves an empty answer item while streaming reasoning; phase stays thinking.
+      thinking_step =
+        base_step
+        |> RuntimeTrace.apply_event({:ensure_item, "reasoning", :reasoning, 1})
+        |> RuntimeTrace.apply_event({:ensure_item, "answer", :answer, 2})
+        |> RuntimeTrace.apply_event({:append_text, "reasoning", :reasoning, 1, "Analyzing..."})
+
+      GenServer.call(
+        stub,
+        {:set_snapshot,
+         %{
+           status: :generating,
+           phase: :provider,
+           first_token_at: thinking_step.first_token_at,
+           last_activity_at: thinking_step.last_token_at,
+           step: RuntimeTrace.snapshot(thinking_step)
+         }}
+      )
+
+      assert {:ok, thinking_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert thinking_snap.text =~ "[#{ref_id} | running (thinking) | step 1 |"
+
+      writing_step =
+        thinking_step
+        |> RuntimeTrace.apply_event({:append_text, "answer", :answer, 1, "Drafting reply."})
+
+      GenServer.call(
+        stub,
+        {:set_snapshot,
+         %{
+           status: :generating,
+           phase: :provider,
+           first_token_at: writing_step.first_token_at,
+           last_activity_at: writing_step.last_token_at,
+           step: RuntimeTrace.snapshot(writing_step)
+         }}
+      )
+
+      assert {:ok, writing_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert writing_snap.text =~ "[#{ref_id} | running (writing) | step 1 |"
+      assert writing_snap.text =~ "Drafting reply."
+
+      GenServer.call(
+        stub,
+        {:set_snapshot,
+         %{
+           status: :generating,
+           phase: :tools,
+           first_token_at: writing_step.first_token_at,
+           last_activity_at: writing_step.last_token_at,
+           step: RuntimeTrace.snapshot(%{writing_step | status: :waiting_tools})
+         }}
+      )
+
+      assert {:ok, tools_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert tools_snap.text =~ "[#{ref_id} | running (running tools) | step 1 |"
+
+      GenServer.call(
+        stub,
+        {:set_snapshot,
+         %{
+           status: :generating,
+           phase: :backoff,
+           first_token_at: nil,
+           last_activity_at: now,
+           step: RuntimeTrace.snapshot(base_step)
+         }}
+      )
+
+      assert {:ok, backoff_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert backoff_snap.text =~ "[#{ref_id} | running (retrying) | step 1 |"
+
+      GenServer.call(
+        stub,
+        {:set_snapshot,
+         %{
+           status: :generating,
+           phase: :initializing,
+           first_token_at: nil,
+           last_activity_at: now,
+           step: RuntimeTrace.snapshot(base_step)
+         }}
+      )
+
+      assert {:ok, init_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert init_snap.text =~ "[#{ref_id} | running | step 1 |"
+    end
+
+    test "running subchat last activity reflects runtime streaming and persisted active-step items" do
+      %{user: actor} = user_fixture()
+      parent_chat = create_empty_chat!(actor, subagent: false)
+      child_chat = create_subchat!(actor, parent_chat, :spawn)
+
+      child_message =
+        create_generating_message!(actor, child_chat, user_text: "Work", step: :waiting_provider)
+
+      [persisted_step] = Ash.load!(child_message, [:steps], actor: actor).steps
+      now = DateTime.utc_now()
+      stale_ts = DateTime.add(now, -120, :second)
+
+      child_message
+      |> Ash.Changeset.for_update(:set_generation_state, %{}, actor: actor)
+      |> Ash.Changeset.force_change_attributes(%{created_at: stale_ts, updated_at: stale_ts})
+      |> Ash.update!(actor: actor)
+
+      persisted_step
+      |> Ash.Changeset.for_update(:update, %{}, actor: actor)
+      |> Ash.Changeset.force_change_attributes(%{created_at: stale_ts, updated_at: stale_ts})
+      |> Ash.update!(actor: actor)
+
+      stale_runtime_step =
+        RuntimeTrace.new_step(id: persisted_step.id, sequence: 1, started_at: stale_ts)
+        |> RuntimeTrace.apply_event({:append_text, "answer", :answer, 1, "Streaming"})
+
+      recent_token_ts = DateTime.add(now, -2, :second)
+
+      stub =
+        start_supervised!(
+          {__MODULE__.SnapshotWorkerStub,
+           {child_message.id,
+            %{
+              status: :generating,
+              phase: :provider,
+              first_token_at: recent_token_ts,
+              last_activity_at: recent_token_ts,
+              step: RuntimeTrace.snapshot(stale_runtime_step)
+            }}}
+        )
+
+      # Active token stream refreshes last activity even when the persisted step started 2 minutes ago.
+      assert {:ok, streaming_snap} =
+               Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+
+      assert streaming_snap.text =~ ~r/elapsed 2m\d+s/
+      assert streaming_snap.text =~ ~r/last activity [0-5]s ago/
+
+      # When last_activity_at is absent, ISO8601 timestamps on runtime_step are still parsed.
+      recent_iso_step =
+        RuntimeTrace.new_step(
+          id: persisted_step.id,
+          sequence: 1,
+          started_at: DateTime.add(now, -3, :second)
+        )
+
+      GenServer.call(
+        stub,
+        {:set_snapshot,
+         %{
+           status: :generating,
+           phase: :provider,
+           step: RuntimeTrace.snapshot(recent_iso_step)
+         }}
+      )
+
+      assert {:ok, iso_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert iso_snap.text =~ ~r/last activity [0-6]s ago/
+
+      # Persisted tool results on the active step refresh last activity during tool execution.
+      tool_step =
+        RuntimeTrace.new_step(
+          id: persisted_step.id,
+          sequence: 1,
+          started_at: stale_ts,
+          status: :waiting_tools
+        )
+
+      GenServer.call(
+        stub,
+        {:set_snapshot,
+         %{
+           status: :generating,
+           phase: :tools,
+           last_activity_at: stale_ts,
+           step: RuntimeTrace.snapshot(tool_step)
+         }}
+      )
+
+      tool_call_item =
+        create_item!(actor, persisted_step, sequence: 9, type: :tool_call)
+        |> Ash.Changeset.for_update(:update, %{}, actor: actor)
+        |> Ash.Changeset.force_change_attributes(%{created_at: stale_ts, updated_at: stale_ts})
+        |> Ash.update!(actor: actor)
+
+      create_item!(actor, persisted_step,
+        sequence: 10,
+        type: :tool_result,
+        tool_call_item_id: tool_call_item.id
+      )
+
+      # Re-stale the step updated_at so only the newly persisted tool_result item is recent.
+      persisted_step
+      |> then(&Ash.get!(ChatMessageStep, &1.id, actor: actor))
+      |> Ash.Changeset.for_update(:update, %{}, actor: actor)
+      |> Ash.Changeset.force_change_attributes(%{updated_at: stale_ts})
+      |> Ash.update!(actor: actor)
+
+      assert {:ok, tools_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert tools_snap.text =~ "running (running tools)"
+      assert tools_snap.text =~ ~r/last activity [0-5]s ago/
     end
   end
 
@@ -620,5 +853,26 @@ defmodule IntellectualClub.Chat.SubagentTest do
       alias: "bot_subagent_#{System.unique_integer([:positive])}",
       config: Map.put(config, "bot_id", bot.id)
     )
+  end
+
+  defmodule SnapshotWorkerStub do
+    @moduledoc false
+    use GenServer
+
+    def start_link({message_id, snapshot}),
+      do: GenServer.start_link(__MODULE__, {message_id, snapshot})
+
+    @impl true
+    def init({message_id, snapshot}) do
+      Registry.register(IntellectualClub.Generation.Registry, {:message, message_id}, %{})
+      {:ok, snapshot}
+    end
+
+    @impl true
+    def handle_call({:set_snapshot, snapshot}, _from, _state),
+      do: {:reply, :ok, snapshot}
+
+    def handle_call({:poll, _cursor, _opts}, _from, state),
+      do: {:reply, state, state}
   end
 end

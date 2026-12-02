@@ -1027,7 +1027,11 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
       gate = await_gated_generation!()
       wait_ctx = %ExecutionContext{owner_id: actor.id, chat_id: parent.chat.id}
 
-      # Non-blocking wait while running reports activity summary and unread partial answer.
+      assert {:ok, runtime_snap} = GenerationSupervisor.get_generation_state(generation_message_id)
+      assert %DateTime{} = runtime_snap.first_token_at
+      assert %DateTime{} = runtime_snap.last_activity_at
+
+      # Non-blocking wait while running reports activity summary, live phase, and unread partial answer.
       running_first =
         Executor.execute_llm_tool(
           bg_tools(),
@@ -1041,7 +1045,8 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
       assert first_item["id"] == subchat_ref
       assert first_item["status"] == "running"
       assert first_item["step"] >= 1
-      assert running_first.text =~ "[#{subchat_ref} | running | step"
+      assert running_first.text =~ "[#{subchat_ref} | running (writing) | step"
+      assert running_first.text =~ ~r/last activity \d+s ago/
       assert running_first.text =~ partial_answer()
 
       # Immediate second check while nothing new arrived does not repeat partial_answer().

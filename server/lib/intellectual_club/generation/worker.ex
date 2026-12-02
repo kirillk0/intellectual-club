@@ -3519,8 +3519,35 @@ defmodule IntellectualClub.Generation.Worker do
     # Initialization is an active generation; phase carries its progress while
     # the public message status keeps polling and generation controls active.
     status = if state.status == :initializing, do: :generating, else: state.status
+
     %{status: status, phase: state.phase, step: runtime_snapshot(state)}
+    |> maybe_put_snapshot_field(
+      :first_token_at,
+      runtime_step_timestamp(state.runtime_step, :first_token_at)
+    )
+    |> maybe_put_snapshot_field(:last_activity_at, runtime_last_activity_at(state.runtime_step))
   end
+
+  defp maybe_put_snapshot_field(map, _key, nil), do: map
+  defp maybe_put_snapshot_field(map, key, value), do: Map.put(map, key, value)
+
+  defp runtime_step_timestamp(%RuntimeTrace.Step{} = step, key) when is_atom(key),
+    do: Map.get(step, key)
+
+  defp runtime_step_timestamp(_step, _key), do: nil
+
+  defp runtime_last_activity_at(%RuntimeTrace.Step{} = step) do
+    item_timestamps =
+      step.items_by_key
+      |> Map.values()
+      |> Enum.map(& &1.created_at)
+
+    ([step.started_at, step.first_token_at, step.last_token_at] ++ item_timestamps)
+    |> Enum.filter(&match?(%DateTime{}, &1))
+    |> Enum.max(DateTime, fn -> nil end)
+  end
+
+  defp runtime_last_activity_at(_step), do: nil
 
   defp request_step_options(state) do
     [

@@ -1566,9 +1566,14 @@ defmodule IntellectualClub.Chat.Subagent do
           :status,
           :created_at,
           :updated_at,
+          :first_token_at,
+          :last_token_at,
+          :finished_at,
           items: [
             :sequence,
             :type,
+            :created_at,
+            :updated_at,
             contents: [
               :sequence,
               :kind,
@@ -2294,21 +2299,39 @@ defmodule IntellectualClub.Chat.Subagent do
   end
 
   defp extract_subagent_answers_and_metrics(%ChatMessage{} = message) do
-    {runtime_step, phase} =
+    {runtime_step, raw_phase, runtime_first_token_at, runtime_last_activity_at} =
       case GenerationSupervisor.get_generation_state(message.id) do
-        {:ok, %{step: %{} = step} = snap} -> {step, Map.get(snap, :phase)}
-        {:ok, snap} when is_map(snap) -> {nil, Map.get(snap, :phase)}
-        {:busy, snap} when is_map(snap) -> {Map.get(snap, :step), Map.get(snap, :phase)}
-        _other -> {nil, nil}
+        {kind, snap} when kind in [:ok, :busy] and is_map(snap) ->
+          step =
+            case Map.get(snap, :step) do
+              %{} = step_map -> step_map
+              _other -> nil
+            end
+
+          {
+            step,
+            Map.get(snap, :phase),
+            Map.get(snap, :first_token_at),
+            Map.get(snap, :last_activity_at)
+          }
+
+        _other ->
+          {nil, nil, nil, nil}
       end
 
     runtime_step_id = trace_value(runtime_step, :id)
     fork_step_sequence = fork_instruction_step_sequence(message)
 
-    persisted_steps =
+    all_persisted_subagent_steps =
       message.steps
       |> List.wrap()
-      |> Enum.reject(&(is_integer(runtime_step_id) and &1.id == runtime_step_id))
+      |> subagent_steps(fork_step_sequence)
+
+    persisted_steps =
+      Enum.reject(
+        all_persisted_subagent_steps,
+        &(is_integer(runtime_step_id) and &1.id == runtime_step_id)
+      )
 
     ordered_steps =
       (persisted_steps ++ List.wrap(runtime_step))
@@ -2322,7 +2345,17 @@ defmodule IntellectualClub.Chat.Subagent do
 
     full_answer = Enum.join(step_answers, "\n\n")
     last_step_answer = List.last(step_answers) || ""
-    metrics = build_activity_metrics(message, ordered_steps, runtime_step, phase)
+    phase = resolve_subchat_phase(raw_phase, runtime_step, runtime_first_token_at)
+
+    metrics =
+      build_activity_metrics(
+        message,
+        ordered_steps,
+        all_persisted_subagent_steps,
+        runtime_step,
+        runtime_last_activity_at,
+        phase
+      )
 
     {full_answer, last_step_answer, metrics}
   end
@@ -2332,7 +2365,14 @@ defmodule IntellectualClub.Chat.Subagent do
     metrics
   end
 
-  defp build_activity_metrics(%ChatMessage{} = message, ordered_steps, runtime_step, phase) do
+  defp build_activity_metrics(
+         %ChatMessage{} = message,
+         ordered_steps,
+         persisted_subagent_steps,
+         runtime_step,
+         runtime_last_activity_at,
+         phase
+       ) do
     now = DateTime.utc_now()
     step_count = length(ordered_steps)
 
@@ -2352,16 +2392,16 @@ defmodule IntellectualClub.Chat.Subagent do
     last_activity_seconds =
       if message.status == :generating do
         latest_ts =
-          ([message.updated_at, message.created_at] ++
-             Enum.flat_map(ordered_steps, fn step ->
-               [trace_value(step, :updated_at), trace_value(step, :created_at)]
-             end))
+          ([message.updated_at, message.created_at, runtime_last_activity_at] ++
+             step_activity_timestamps(persisted_subagent_steps) ++
+             step_activity_timestamps(List.wrap(runtime_step)))
+          |> Enum.map(&parse_timestamp/1)
           |> Enum.filter(&match?(%DateTime{}, &1))
           |> Enum.max(DateTime, fn -> nil end)
 
-        case {latest_ts, runtime_step} do
-          {%DateTime{} = ts, _} -> max(DateTime.diff(now, ts, :second), 0)
-          {nil, _} -> elapsed_seconds
+        case latest_ts do
+          %DateTime{} = ts -> max(DateTime.diff(now, ts, :second), 0)
+          nil -> elapsed_seconds
         end
       else
         nil
@@ -2375,6 +2415,129 @@ defmodule IntellectualClub.Chat.Subagent do
     }
   end
 
+  defp resolve_subchat_phase(raw_phase, runtime_step, first_token_at) do
+    case raw_phase do
+      :provider ->
+        provider_stream_phase(runtime_step, first_token_at)
+
+      phase when phase in [:tools, :waiting_tools, :executing_tools] ->
+        :executing_tools
+
+      :backoff ->
+        :backoff
+
+      phase when phase in [:waiting_provider, :thinking, :streaming] ->
+        phase
+
+      _other ->
+        nil
+    end
+  end
+
+  defp provider_stream_phase(runtime_step, first_token_at) do
+    latest_output_type = latest_provider_output_item_type(runtime_step)
+
+    cond do
+      latest_output_type in [:reasoning, "reasoning"] ->
+        :thinking
+
+      latest_output_type != nil ->
+        :streaming
+
+      match?(%DateTime{}, parse_timestamp(first_token_at)) ->
+        :streaming
+
+      is_integer(trace_value(runtime_step, :time_to_first_token_ms)) ->
+        :streaming
+
+      true ->
+        :waiting_provider
+    end
+  end
+
+  defp latest_provider_output_item_type(step) when is_map(step) do
+    items =
+      case trace_value(step, :items) do
+        list when is_list(list) -> list
+        _other -> []
+      end
+
+    items
+    |> Enum.sort_by(&(trace_value(&1, :sequence) || 0))
+    |> Enum.filter(&active_provider_output_item?/1)
+    |> Enum.map(&trace_value(&1, :type))
+    |> List.last()
+  end
+
+  defp latest_provider_output_item_type(_step), do: nil
+
+  defp active_provider_output_item?(item) when is_map(item) do
+    case trace_value(item, :type) do
+      type when type in [:reasoning, "reasoning", :tool_call, "tool_call"] ->
+        true
+
+      type
+      when type in [:answer, "answer", :handoff_summary, "handoff_summary", :artifact, "artifact"] ->
+        item_has_content?(item)
+
+      _other ->
+        false
+    end
+  end
+
+  defp active_provider_output_item?(_item), do: false
+
+  defp item_has_content?(item) when is_map(item) do
+    contents =
+      case trace_value(item, :contents) do
+        list when is_list(list) -> list
+        _other -> []
+      end
+
+    Enum.any?(contents, fn content ->
+      text = trace_value(content, :content_text)
+      json = trace_value(content, :content_json)
+      kind = trace_value(content, :kind)
+
+      (is_binary(text) and text != "") or not is_nil(json) or kind in [:media, "media"]
+    end)
+  end
+
+  defp step_activity_timestamps(steps) when is_list(steps) do
+    Enum.flat_map(steps, fn step ->
+      items =
+        case trace_value(step, :items) do
+          list when is_list(list) -> list
+          _other -> []
+        end
+
+      [
+        trace_value(step, :updated_at),
+        trace_value(step, :created_at),
+        trace_value(step, :started_at),
+        trace_value(step, :first_token_at),
+        trace_value(step, :last_token_at),
+        trace_value(step, :finished_at)
+      ] ++
+        Enum.flat_map(items, fn item ->
+          [trace_value(item, :updated_at), trace_value(item, :created_at)]
+        end)
+    end)
+  end
+
+  defp step_activity_timestamps(_other), do: []
+
+  defp parse_timestamp(%DateTime{} = dt), do: dt
+
+  defp parse_timestamp(value) when is_binary(value) do
+    case DateTime.from_iso8601(value) do
+      {:ok, dt, _offset} -> dt
+      _other -> nil
+    end
+  end
+
+  defp parse_timestamp(_other), do: nil
+
   defp completed_header(chat_id, %ChatMessage{} = message, header_note) do
     metrics = subagent_activity_metrics(message)
     format_subchat_header(chat_id, :completed, metrics, :unread, header_note)
@@ -2382,9 +2545,11 @@ defmodule IntellectualClub.Chat.Subagent do
 
   defp format_subchat_header(chat_id, status, metrics, read_mode, header_note) do
     ref_id = TaskRef.format_subchat(chat_id)
+
     status_label =
       case {status, metrics.phase} do
-        {:running, phase} when phase in [:waiting_provider, :streaming, :executing_tools] ->
+        {:running, phase}
+        when phase in [:waiting_provider, :thinking, :streaming, :executing_tools, :backoff] ->
           "running (#{format_phase(phase)})"
 
         _other ->
@@ -2423,8 +2588,10 @@ defmodule IntellectualClub.Chat.Subagent do
   end
 
   defp format_phase(:waiting_provider), do: "waiting for model"
+  defp format_phase(:thinking), do: "thinking"
   defp format_phase(:streaming), do: "writing"
   defp format_phase(:executing_tools), do: "running tools"
+  defp format_phase(:backoff), do: "retrying"
 
   defp format_duration(seconds) when is_integer(seconds) and seconds < 60, do: "#{seconds}s"
 
