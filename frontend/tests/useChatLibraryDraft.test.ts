@@ -244,10 +244,11 @@ describe('chat library binding controls', () => {
     ]);
     const sections = wrapper.findAll('.panel-section');
     expect(sections.map((section) => section.get('strong').text())).toEqual([
-      'Блоки бота', 'Инструменты бота', 'Блоки чата', 'Инструменты чата',
+      'Блоки чата', 'Инструменты чата', 'Блоки бота', 'Инструменты бота',
     ]);
-    const blocks = sections[0].findAll('.kb-list-item');
-    const tools = sections[1].findAll('.tool-binding-list-item');
+    const [chatBlocks, chatTools, botBlocks, botTools] = sections;
+    const blocks = botBlocks.findAll('.kb-list-item');
+    const tools = botTools.findAll('.tool-binding-list-item');
     expect(blocks.map((row) => row.get('.kb-list-item__title').text())).toEqual(['Bot guide', 'My guide']);
     expect(blocks[0].find('.kb-list-item__version').text()).toBe('v2');
     expect(blocks[0].find('.kb-list-item__tokens').text()).toContain('123');
@@ -257,12 +258,12 @@ describe('chat library binding controls', () => {
     expect(tools[0].get('.tool-binding-list-item__shadowed').attributes('title')).toContain('алиасом имеет приоритет');
     expect(tools[1].find('.tool-type-badge').exists()).toBe(true);
     expect(tools[1].find('.status-dot.success').exists()).toBe(true);
-    expect(sections[2].find('.kb-list-item').exists()).toBe(true);
-    expect(sections[3].find('.tool-binding-list-item').exists()).toBe(true);
-    for (const section of sections.slice(0, 2)) {
+    expect(chatBlocks.find('.kb-list-item').exists()).toBe(true);
+    expect(chatTools.find('.tool-binding-list-item').exists()).toBe(true);
+    for (const section of [botBlocks, botTools]) {
       expect(section.find('.list-header-action, [aria-label="Delete"], [aria-label="Move up"]').exists()).toBe(false);
     }
-    for (const section of sections.slice(2)) {
+    for (const section of [chatBlocks, chatTools]) {
       expect(section.find('.list-header-action').exists()).toBe(true);
       expect(section.find('[aria-label="Delete"]').exists()).toBe(true);
     }
@@ -288,8 +289,11 @@ describe('chat library binding controls', () => {
     await wrapper.setProps({ chatBlocks: [], chatToolBindings: [] });
     const sections = wrapper.findAll('.panel-section');
     expect(sections).toHaveLength(4);
-    expect(sections[0].text()).toContain('Задано в этом чате · Включено');
-    expect(sections.slice(1).every((section) => section.find('.list .muted').exists())).toBe(true);
+    const [chatBlocks, chatTools, botBlocks, botTools] = sections;
+    expect(botBlocks.text()).toContain('Задано в этом чате · Включено');
+    for (const section of [chatBlocks, chatTools, botTools]) {
+      expect(section.find('.list .muted').exists()).toBe(true);
+    }
     expect(wrapper.find('.panel-section input, .panel-section button, .panel-actions').exists()).toBe(false);
     wrapper.unmount();
   });

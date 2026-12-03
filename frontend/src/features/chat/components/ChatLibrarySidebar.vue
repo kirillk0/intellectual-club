@@ -30,6 +30,62 @@
 
         <div class="panel-section">
           <KnowledgeBlockLinksCard
+            :title="translate('Chat blocks')"
+            :show-header-actions="!readonly"
+            :items="chatBlocks"
+            :blockName="chatBlockName"
+            :blockImage="chatBlockImage"
+            :blockVersion="chatBlockVersion"
+            :blockTokenCount="chatBlockTokenCount"
+            :metaText="chatBlockMeta"
+            :openable="true"
+            :readonly="readonly"
+            :show-toggle="!readonly"
+            :show-actions="!readonly"
+            :addDisabled="readonly || savingChatChanges"
+            :newDisabled="readonly || savingChatChanges"
+            @add="emit('open-chat-blocks-picker')"
+            @new="emit('open-new-block')"
+            @open="(blockId) => emit('open-chat-block-editor', blockId)"
+            @move="(block, delta) => emit('move-chat-block', block, delta)"
+            @remove="(id) => emit('remove-chat-block', id)"
+            @toggle="(block, enabled) => emit('set-chat-block-enabled', block.id, enabled)"
+          />
+        </div>
+
+        <div class="panel-section">
+          <ToolBindingsCard
+            :title="translate('Chat tools')"
+            :show-header-actions="!readonly"
+            :items="chatToolBindings"
+            :toolLabel="toolBindingLabel"
+            :toolText="toolBindingText"
+            :toolType="toolBindingType"
+            :toolIsOutlet="toolBindingIsOutlet"
+            :toolIsOnline="toolBindingIsOnline"
+            emptyText="No tools linked."
+            toggleLabel="enabled"
+            :readonly="readonly"
+            :show-toggle="!readonly"
+            :show-actions="!readonly"
+            :openable="true"
+            :addDisabled="readonly || savingChatChanges || !toolLibrary.length"
+            @add="openToolBindingPicker"
+            @open="(toolInstanceId) => emit('open-chat-tool-editor', toolInstanceId)"
+            :toggleDisabled="() => readonly || savingChatChanges"
+            :actionsDisabled="() => readonly || savingChatChanges"
+            @toggle="(binding, enabled) => emit('set-chat-tool-binding-enabled', binding.id, enabled)"
+            @move="(binding, delta) => emit('move-chat-tool-binding', binding, delta)"
+            @remove="(id) => emit('remove-chat-tool-binding', id)"
+          >
+            <template #note>
+              <p v-if="!readonly && !toolLibrary.length" class="muted" style="margin: 0">No editable tools available.</p>
+            </template>
+          </ToolBindingsCard>
+        </div>
+
+        <div class="panel-section">
+          <KnowledgeBlockLinksCard
             :title="translate('Blocks from bot')"
             :items="botBlocks"
             :item-key="(item) => `${item.kind}:${item.binding_id}`"
@@ -85,62 +141,6 @@
                 @click="setOverride(item, null)">
                 <SvgIcon name="undo" size="15" />
               </button>
-            </template>
-          </ToolBindingsCard>
-        </div>
-
-        <div class="panel-section">
-          <KnowledgeBlockLinksCard
-            :title="translate('Chat blocks')"
-            :show-header-actions="!readonly"
-            :items="chatBlocks"
-            :blockName="chatBlockName"
-            :blockImage="chatBlockImage"
-            :blockVersion="chatBlockVersion"
-            :blockTokenCount="chatBlockTokenCount"
-            :metaText="chatBlockMeta"
-            :openable="true"
-            :readonly="readonly"
-            :show-toggle="!readonly"
-            :show-actions="!readonly"
-            :addDisabled="readonly || savingChatChanges"
-            :newDisabled="readonly || savingChatChanges"
-            @add="emit('open-chat-blocks-picker')"
-            @new="emit('open-new-block')"
-            @open="(blockId) => emit('open-chat-block-editor', blockId)"
-            @move="(block, delta) => emit('move-chat-block', block, delta)"
-            @remove="(id) => emit('remove-chat-block', id)"
-            @toggle="(block, enabled) => emit('set-chat-block-enabled', block.id, enabled)"
-          />
-        </div>
-
-        <div class="panel-section">
-          <ToolBindingsCard
-            :title="translate('Chat tools')"
-            :show-header-actions="!readonly"
-            :items="chatToolBindings"
-            :toolLabel="toolBindingLabel"
-            :toolText="toolBindingText"
-            :toolType="toolBindingType"
-            :toolIsOutlet="toolBindingIsOutlet"
-            :toolIsOnline="toolBindingIsOnline"
-            emptyText="No tools linked."
-            toggleLabel="enabled"
-            :readonly="readonly"
-            :show-toggle="!readonly"
-            :show-actions="!readonly"
-            :openable="true"
-            :addDisabled="readonly || savingChatChanges || !toolLibrary.length"
-            @add="openToolBindingPicker"
-            @open="(toolInstanceId) => emit('open-chat-tool-editor', toolInstanceId)"
-            :toggleDisabled="() => readonly || savingChatChanges"
-            :actionsDisabled="() => readonly || savingChatChanges"
-            @toggle="(binding, enabled) => emit('set-chat-tool-binding-enabled', binding.id, enabled)"
-            @move="(binding, delta) => emit('move-chat-tool-binding', binding, delta)"
-            @remove="(id) => emit('remove-chat-tool-binding', id)"
-          >
-            <template #note>
-              <p v-if="!readonly && !toolLibrary.length" class="muted" style="margin: 0">No editable tools available.</p>
             </template>
           </ToolBindingsCard>
         </div>
