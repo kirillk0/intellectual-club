@@ -8,6 +8,7 @@ defmodule IntellectualClub.Chat.QueuedMessages do
 
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatDraft
+  alias IntellectualClub.Chat.ChatDraftAttachment
   alias IntellectualClub.Chat.ChatMessage
   alias IntellectualClub.Chat.QueuedMessage
   alias IntellectualClub.Chat.QueuedMessageContent
@@ -16,7 +17,14 @@ defmodule IntellectualClub.Chat.QueuedMessages do
   require Ash.Query
 
   @active_statuses [:pending, :blocked]
-  @transaction_resources [Chat, ChatMessage, QueuedMessage, QueuedMessageContent, ChatDraft]
+  @transaction_resources [
+    Chat,
+    ChatMessage,
+    QueuedMessage,
+    QueuedMessageContent,
+    ChatDraft,
+    ChatDraftAttachment
+  ]
 
   @type enqueue_attrs :: %{
           optional(:content) => String.t(),
@@ -249,9 +257,11 @@ defmodule IntellectualClub.Chat.QueuedMessages do
     end
   end
 
-  @doc "Cancels an entry that has not been delivered and releases its queued files."
-  @spec cancel(integer(), map()) :: {:ok, QueuedMessage.t()} | {:error, term()}
-  def cancel(id, actor) when is_integer(id) and is_map(actor) do
+  @doc "Cancels an undelivered entry, optionally transferring its files to the owner's draft."
+  @spec cancel(integer(), map(), keyword()) :: {:ok, QueuedMessage.t()} | {:error, term()}
+  def cancel(id, actor, opts \\ []) when is_integer(id) and is_map(actor) do
+    restore? = Keyword.get(opts, :restore_attachments?, false)
+
     with {:ok, preliminary} <- get(id, actor) do
       transact(fn ->
         with {:ok, %Chat{} = chat} <- lock_owned_chat(preliminary.chat_id, actor),
@@ -259,7 +269,11 @@ defmodule IntellectualClub.Chat.QueuedMessages do
              :ok <- ensure_mutable(queued_message),
              {:ok, contents} <- load_contents(queued_message, actor) do
           was_head? = follow_up_head?(queued_message, chat.id, actor)
-          Enum.each(contents, &destroy_content!(&1, :destroy, actor))
+          file_ids = for %{kind: :media, file_id: file_id} <- contents, do: file_id
+
+          if restore?, do: ChatDraftAttachment.restore_queued_files!(chat.id, file_ids, actor)
+          action = if restore?, do: :destroy_after_transfer, else: :destroy
+          Enum.each(contents, &destroy_content!(&1, action, actor))
 
           canceled =
             queued_message
@@ -269,9 +283,17 @@ defmodule IntellectualClub.Chat.QueuedMessages do
             )
 
           if was_head?, do: pause_follow_up_backlog!(chat.id, actor)
-          load_queue!(canceled, actor)
+          {load_queue!(canceled, actor), restore? and file_ids != []}
         end
       end)
+      |> case do
+        {:ok, {canceled, draft_changed?}} ->
+          if draft_changed?, do: ChatDraft.publish_current(canceled.chat_id, actor)
+          {:ok, canceled}
+
+        error ->
+          error
+      end
     end
   end
 

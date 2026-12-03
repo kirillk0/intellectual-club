@@ -187,6 +187,18 @@ defmodule IntellectualClub.Chat.ChatDraftAttachment do
 
   def load_file(_, _, _, _), do: {:error, :not_found}
 
+  @doc "Takes ownership of queued files inside the cancellation transaction holding the chat lock."
+  def restore_queued_files!(chat_id, file_ids, actor) do
+    Enum.each(file_ids, fn file_id ->
+      __MODULE__
+      |> Ash.Changeset.for_create(:create, %{chat_id: chat_id, status: :ready}, actor: actor)
+      |> Ash.Changeset.force_change_attribute(:original_file_id, file_id)
+      |> Ash.create!(actor: actor)
+    end)
+
+    if file_ids != [], do: touch_draft(chat_id, actor)
+  end
+
   @doc "Copies logical file records for a submitted snapshot without copying payload bytes."
   def copy_files(chat_id, specs, policy, actor) do
     Enum.reduce_while(specs, {:ok, []}, fn spec, {:ok, ids} ->

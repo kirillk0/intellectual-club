@@ -82,10 +82,13 @@ defmodule IntellectualClubWeb.Bff.ChatQueuedMessagesController do
     end
   end
 
-  def delete(conn, %{"id" => id}) do
+  def delete(conn, %{"id" => id} = params) do
     with {:ok, actor} <- Helpers.require_actor(conn),
          {:ok, queued_message_id} <- ChatParams.resource_id(id),
-         {:ok, canceled} <- QueuedMessages.cancel(queued_message_id, actor) do
+         {:ok, canceled} <-
+           QueuedMessages.cancel(queued_message_id, actor,
+             restore_attachments?: params["restore_attachments"] == "true"
+           ) do
       json(conn, %{queued_message: ChatQueuedMessagePayload.queued_message(canceled)})
     else
       {:error, error} -> render_error(conn, error)

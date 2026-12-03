@@ -1585,6 +1585,7 @@ export function useChatComposerRuntime(params: Params) {
     draftSyncState: draftSync.state,
     draftConflict: draftSync.conflict,
     refreshDraft: () => Promise.all([draftSync.refresh(), draftAttachments.refresh()]),
+    refreshDraftAttachments: draftAttachments.refresh,
     retryDraft: draftSync.flush,
     resolveDraft: draftSync.resolve,
     sending,

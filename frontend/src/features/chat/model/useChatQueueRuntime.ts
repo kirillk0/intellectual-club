@@ -19,6 +19,7 @@ type Params = {
   chatId: ComputedRef<number>;
   queuedMessages: Ref<ChatQueuedMessage[]>;
   composerDraft: Ref<string>;
+  refreshDraftAttachments: () => Promise<void>;
   readOnly: ComputedRef<boolean>;
   activeGenerationId: Ref<number | null>;
   cancelingGenerationId: Ref<number | null>;
@@ -320,12 +321,12 @@ export function useChatQueueRuntime(params: Params) {
     params.loadError.value = '';
     try {
       const payload = await api.del<QueuedMessageMutationPayload>(
-        `/api/bff/chat-queued-messages/${message.id}`
+        `/api/bff/chat-queued-messages/${message.id}?restore_attachments=true`
       );
       upsertQueuedMessage(payload.queued_message);
-      if (payload.queued_message.chat_id === params.chatId.value && params.composerDraft.value === '') {
-        params.composerDraft.value = text;
-      }
+      if (payload.queued_message.chat_id !== params.chatId.value) return;
+      if (params.composerDraft.value === '') params.composerDraft.value = text;
+      await params.refreshDraftAttachments();
     } catch (error) {
       console.error(error);
       params.loadError.value = mutationError(error, 'Failed to remove queued message.');

@@ -59,6 +59,11 @@ stale attachment selections reject acceptance. Failed acceptance preserves both
 variants. Explicit deletion and chat deletion release the draft's logical files;
 message/queue copies have independent lifetimes.
 
+The composer's “Remove from queue” action calls
+`DELETE /api/bff/chat-queued-messages/:id?restore_attachments=true`. Cancellation
+transfers each queued file into the owner's draft in queue order, alongside any
+existing attachments. The saved variant is ready to preview or resend immediately.
+
 Pending transfers still depend on the source browser. Navigation within the app can
 finish an in-flight transfer against its original chat. Closing the browser before
 completion cannot preserve unsent bytes: a restored pending entry explains that the

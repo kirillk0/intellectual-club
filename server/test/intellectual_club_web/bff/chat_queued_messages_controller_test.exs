@@ -34,6 +34,45 @@ defmodule IntellectualClubWeb.Bff.ChatQueuedMessagesControllerTest do
     end
   end
 
+  test "removing a queued message returns its files to the draft for resubmission", %{conn: conn} do
+    %{user: actor} = fixture = user_fixture()
+    conn = sign_in_conn(conn, fixture)
+    bot = create_artifact_bot!(actor, "Queue attachments")
+    chat = create_chat!(actor, bot_id: bot.id)
+    create_generating_message!(actor, chat, user_text: "Question")
+    queue = ~p"/api/bff/chat-generation/#{chat.id}/queue"
+    draft = ~p"/api/bff/chat-drafts/#{chat.id}/attachments"
+    existing = create_chat_draft_attachment!(actor, chat.id)
+    files = for name <- ["b", "a"], do: plug_upload("#{name}.txt", "text/plain", name)
+
+    queued =
+      conn |> post(queue, %{files: files}) |> json_response(201) |> Map.fetch!("queued_message")
+
+    remove = ~p"/api/bff/chat-queued-messages/#{queued["id"]}?restore_attachments=true"
+
+    assert %{"queued_message" => %{"contents" => [], "status" => "canceled"}} =
+             conn |> delete(remove) |> json_response(200)
+
+    assert %{"code" => "already_dispatched"} = conn |> delete(remove) |> json_response(409)
+
+    assert %{"attachments" => [kept, first, second]} = conn |> get(draft) |> json_response(200)
+    assert kept["id"] == existing.id
+    assert first["original"]["name"] == "b.txt"
+    assert second["original"]["name"] == "a.txt"
+    assert conn |> get(first["original"]["url"]) |> response(200) == "b"
+    assert conn |> get(second["original"]["url"]) |> response(200) == "a"
+
+    specs = Enum.map([first, second], &Map.take(&1, ["id", "revision"]))
+    resent = conn |> post(queue, %{draft_attachments: specs}) |> json_response(201)
+
+    assert Enum.map(resent["queued_message"]["contents"], & &1["file"]["filename"]) == [
+             "b.txt",
+             "a.txt"
+           ]
+
+    assert %{"attachments" => [^kept]} = conn |> get(draft) |> json_response(200)
+  end
+
   test "accepted queued text consumes only its submitted draft version", %{conn: conn} do
     %{user: actor} = fixture = user_fixture()
     conn = sign_in_conn(conn, fixture)

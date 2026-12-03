@@ -458,6 +458,7 @@ export function useChatViewModel() {
     chatId,
     queuedMessages,
     composerDraft: composerRuntime.draft,
+    refreshDraftAttachments: composerRuntime.refreshDraftAttachments,
     readOnly: sharedReadonly,
     activeGenerationId,
     cancelingGenerationId,

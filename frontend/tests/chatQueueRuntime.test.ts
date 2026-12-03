@@ -67,6 +67,7 @@ const createRuntime = (
   const activeGenerationId = ref<number | null>(8);
   const cancelingGenerationId = ref<number | null>(null);
   const refreshChat = vi.fn().mockResolvedValue(undefined);
+  const refreshDraftAttachments = vi.fn().mockResolvedValue(undefined);
   const ensurePendingFilesUploaded = vi.fn().mockResolvedValue(['upload-1']);
   const clearPendingFilesCollection = vi.fn(async (files: { value: unknown[] }) => {
     files.value = [];
@@ -78,6 +79,7 @@ const createRuntime = (
     cancelingGenerationId,
     queuedMessages,
     composerDraft,
+    refreshDraftAttachments,
     readOnly: computed(() => readOnly),
     loadError,
     fileUploadPolicy: computed(() => ({
@@ -93,7 +95,7 @@ const createRuntime = (
     waitForConfigSync,
   });
 
-  return { runtime, queuedMessages, composerDraft, loadError, refreshChat, chatId, activeGenerationId, cancelingGenerationId };
+  return { runtime, queuedMessages, composerDraft, loadError, refreshChat, refreshDraftAttachments, chatId, activeGenerationId, cancelingGenerationId };
 };
 
 describe('chat queue runtime', () => {
@@ -154,7 +156,7 @@ describe('chat queue runtime', () => {
     expect(runtime.editingQueuedMessage.value).toBeNull();
   });
 
-  it('restores removed text to an empty composer after the server clears queued contents', async () => {
+  it('restores text and reloads the transferred attachments after queue removal', async () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     apiMocks.del.mockResolvedValueOnce({
       queued_message: {
@@ -163,11 +165,12 @@ describe('chat queue runtime', () => {
         contents: [],
       },
     });
-    const { runtime, queuedMessages, composerDraft } = createRuntime();
+    const { runtime, queuedMessages, composerDraft, refreshDraftAttachments } = createRuntime();
 
     await runtime.removeFromQueue(followUp());
 
-    expect(apiMocks.del).toHaveBeenCalledWith('/api/bff/chat-queued-messages/10');
+    expect(apiMocks.del).toHaveBeenCalledWith('/api/bff/chat-queued-messages/10?restore_attachments=true');
+    expect(refreshDraftAttachments).toHaveBeenCalledOnce();
     expect(queuedMessages.value).toEqual([]);
     expect(composerDraft.value).toBe('First\nfollow-up');
   });
@@ -175,13 +178,14 @@ describe('chat queue runtime', () => {
   it.each(['Existing draft', ' \n'])('preserves nonempty composer text %j when removing a queued item', async (text) => {
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     apiMocks.del.mockResolvedValueOnce({ queued_message: { ...followUp(), status: 'canceled' } });
-    const { runtime, queuedMessages, composerDraft } = createRuntime();
+    const { runtime, queuedMessages, composerDraft, refreshDraftAttachments } = createRuntime();
     composerDraft.value = text;
 
     await runtime.removeFromQueue(followUp());
 
     expect(queuedMessages.value).toEqual([]);
     expect(composerDraft.value).toBe(text);
+    expect(refreshDraftAttachments).toHaveBeenCalledOnce();
   });
 
   it('preserves text entered while removing a queued item', async () => {
@@ -206,7 +210,7 @@ describe('chat queue runtime', () => {
     apiMocks.del.mockReturnValueOnce(new Promise((resolve) => {
       finishRemoval = () => resolve({ queued_message: { ...followUp(), status: 'canceled' } });
     }));
-    const { runtime, composerDraft, chatId } = createRuntime();
+    const { runtime, composerDraft, chatId, refreshDraftAttachments } = createRuntime();
 
     const removing = runtime.removeFromQueue(followUp());
     chatId.value = 3;
@@ -214,19 +218,21 @@ describe('chat queue runtime', () => {
     await removing;
 
     expect(composerDraft.value).toBe('');
+    expect(refreshDraftAttachments).not.toHaveBeenCalled();
   });
 
   it('leaves the composer empty when queue removal fails', async () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     apiMocks.del.mockRejectedValueOnce(new Error('refused'));
-    const { runtime, queuedMessages, composerDraft, loadError } = createRuntime();
+    const { runtime, queuedMessages, composerDraft, loadError, refreshDraftAttachments } = createRuntime();
 
     await runtime.removeFromQueue(followUp());
 
     expect(queuedMessages.value).toEqual([followUp()]);
     expect(composerDraft.value).toBe('');
     expect(loadError.value).toBe('Failed to remove queued message.');
+    expect(refreshDraftAttachments).not.toHaveBeenCalled();
   });
 
   it('sends only the follow-up head and refreshes server generation state', async () => {
