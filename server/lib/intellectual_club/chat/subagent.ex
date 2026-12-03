@@ -544,7 +544,11 @@ defmodule IntellectualClub.Chat.Subagent do
         full_answer = message_answer_text(message)
 
         if is_integer(Keyword.get(opts, :parent_chat_id)) do
-          ReadCursor.mark_subchat_read(Keyword.get(opts, :parent_chat_id), message.id, full_answer)
+          ReadCursor.mark_subchat_read(
+            Keyword.get(opts, :parent_chat_id),
+            message.id,
+            full_answer
+          )
         end
 
         body =
@@ -585,7 +589,13 @@ defmodule IntellectualClub.Chat.Subagent do
   """
   @spec followup(ToolInstance.t(), term(), String.t(), ExecutionContext.t(), User.t()) ::
           {:ok, ExecutionResult.t()} | {:error, term()}
-  def followup(%ToolInstance{} = tool_instance, subchat_id, prompt, %ExecutionContext{} = context, %User{} = actor)
+  def followup(
+        %ToolInstance{} = tool_instance,
+        subchat_id,
+        prompt,
+        %ExecutionContext{} = context,
+        %User{} = actor
+      )
       when is_binary(prompt) do
     with {:ok, reference} <-
            start_followup(tool_instance, subchat_id, prompt, context, actor, background?: false),
@@ -638,7 +648,13 @@ defmodule IntellectualClub.Chat.Subagent do
   """
   @spec steer(ToolInstance.t(), term(), String.t(), ExecutionContext.t(), User.t()) ::
           {:ok, ExecutionResult.t()} | {:error, term()}
-  def steer(%ToolInstance{} = tool_instance, subchat_id, message_text, %ExecutionContext{} = context, %User{} = actor)
+  def steer(
+        %ToolInstance{} = tool_instance,
+        subchat_id,
+        message_text,
+        %ExecutionContext{} = context,
+        %User{} = actor
+      )
       when is_binary(message_text) do
     message_text = String.trim(message_text)
 
@@ -1747,7 +1763,13 @@ defmodule IntellectualClub.Chat.Subagent do
     end
   end
 
-  defp prepare_followup(%Chat{} = child, prompt, %ExecutionContext{} = context, actor, background?) do
+  defp prepare_followup(
+         %Chat{} = child,
+         prompt,
+         %ExecutionContext{} = context,
+         actor,
+         background?
+       ) do
     case fetch_followup_message_by_tool_call(child.id, context.tool_call_item_id, actor) do
       %ChatMessage{} = existing ->
         {:ok, existing_followup_prepared(child, existing)}
@@ -1819,7 +1841,8 @@ defmodule IntellectualClub.Chat.Subagent do
     error -> recover_followup_preparation({:error, error}, child, context, actor)
   end
 
-  defp recover_followup_preparation({:ok, prepared}, _child, _context, _actor), do: {:ok, prepared}
+  defp recover_followup_preparation({:ok, prepared}, _child, _context, _actor),
+    do: {:ok, prepared}
 
   defp recover_followup_preparation({:error, error}, child, context, actor) do
     if source_tool_call_unique_constraint_error?(error) do
@@ -1832,7 +1855,11 @@ defmodule IntellectualClub.Chat.Subagent do
     end
   end
 
-  defp launch_prepared_followup(%{state: :new, generation_context: gen_ctx} = prepared, parent_context, actor) do
+  defp launch_prepared_followup(
+         %{state: :new, generation_context: gen_ctx} = prepared,
+         parent_context,
+         actor
+       ) do
     reference = followup_reference(prepared)
 
     start_invocation(
@@ -1923,7 +1950,8 @@ defmodule IntellectualClub.Chat.Subagent do
        when is_integer(chat_id) and is_integer(tool_call_item_id) do
     ChatMessage
     |> Ash.Query.filter(
-      chat_id == ^chat_id and source_tool_call_item_id == ^tool_call_item_id and role == :assistant
+      chat_id == ^chat_id and source_tool_call_item_id == ^tool_call_item_id and
+        role == :assistant
     )
     |> Ash.Query.limit(1)
     |> Ash.read_one!(actor: actor)
@@ -1974,7 +2002,12 @@ defmodule IntellectualClub.Chat.Subagent do
     end
   end
 
-  defp fetch_scoped_subchat(chat_id, %ToolInstance{} = tool_instance, %ExecutionContext{} = context, actor) do
+  defp fetch_scoped_subchat(
+         chat_id,
+         %ToolInstance{} = tool_instance,
+         %ExecutionContext{} = context,
+         actor
+       ) do
     with {:ok, %Chat{} = child} <- fetch_parent_subchat(chat_id, context.chat_id, actor) do
       cond do
         is_integer(child.parent_tool_instance_id) and
@@ -2614,10 +2647,17 @@ defmodule IntellectualClub.Chat.Subagent do
 
   defp validate_followup_context(%ExecutionContext{} = context) do
     cond do
-      not is_integer(context.chat_id) -> {:error, "chat_id is required"}
-      not is_integer(context.assistant_message_id || context.message_id) -> {:error, "assistant_message_id is required"}
-      not is_integer(context.tool_call_item_id) -> {:error, "tool_call_item_id is required"}
-      true -> :ok
+      not is_integer(context.chat_id) ->
+        {:error, "chat_id is required"}
+
+      not is_integer(context.assistant_message_id || context.message_id) ->
+        {:error, "assistant_message_id is required"}
+
+      not is_integer(context.tool_call_item_id) ->
+        {:error, "tool_call_item_id is required"}
+
+      true ->
+        :ok
     end
   end
 

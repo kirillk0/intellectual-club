@@ -231,7 +231,9 @@ defmodule IntellectualClub.Chat.Relations do
 
           fallback_chat_ids =
             chats
-            |> Enum.filter(&MapSet.member?(source_tool_call_item_ids, &1.parent_tool_call_item_id))
+            |> Enum.filter(
+              &MapSet.member?(source_tool_call_item_ids, &1.parent_tool_call_item_id)
+            )
             |> Enum.map(& &1.id)
 
           MapSet.new(target_chat_ids ++ fallback_chat_ids)

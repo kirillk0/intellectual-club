@@ -306,6 +306,13 @@ jobs:
           mix local.rebar --force
           mix deps.get --only test
 
+      - name: Check formatting
+        working-directory: server
+        run: |
+          mix format --check-formatted
+          (cd vendor/pdf_text && mix format --check-formatted)
+          (cd vendor/image_check && mix format --check-formatted)
+
       - name: Run tests
         working-directory: server
         # Partitions run in parallel on separate databases; --all includes the

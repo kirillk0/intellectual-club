@@ -131,23 +131,35 @@ defmodule IntellectualClub.Tools.ExecutorTest do
 
   test "background_tasks quasi-alias requires binding resolution and routes wait and cancel when enabled" do
     # Without background_tasks enabled in the resolved map, calls are rejected.
-    disabled_wait = Executor.execute_llm_tool(%{}, "background_tasks__wait", %{"ids" => ["chat:1"]}, nil)
+    disabled_wait =
+      Executor.execute_llm_tool(%{}, "background_tasks__wait", %{"ids" => ["chat:1"]}, nil)
+
     assert disabled_wait.raw["isError"] == true
     assert disabled_wait.text == "Unknown tool alias"
 
-    disabled_cancel = Executor.execute_llm_tool(%{}, "background_tasks__cancel", %{"id" => "chat:1"}, nil)
+    disabled_cancel =
+      Executor.execute_llm_tool(%{}, "background_tasks__cancel", %{"id" => "chat:1"}, nil)
+
     assert disabled_cancel.raw["isError"] == true
     assert disabled_cancel.text == "Unknown tool alias"
 
     bg_tools = %{BackgroundTasksTool.alias_name() => BackgroundTasksTool.builtin_marker()}
 
-    wait_result = Executor.execute_llm_tool(bg_tools, "background_tasks__wait", %{"ids" => ["chat:1"]}, nil)
-    assert wait_result.raw["isError"] == true
-    assert wait_result.text == "Waiting for background tasks requires generation execution context."
+    wait_result =
+      Executor.execute_llm_tool(bg_tools, "background_tasks__wait", %{"ids" => ["chat:1"]}, nil)
 
-    cancel_result = Executor.execute_llm_tool(bg_tools, "background_tasks__cancel", %{"id" => "chat:1"}, nil)
+    assert wait_result.raw["isError"] == true
+
+    assert wait_result.text ==
+             "Waiting for background tasks requires generation execution context."
+
+    cancel_result =
+      Executor.execute_llm_tool(bg_tools, "background_tasks__cancel", %{"id" => "chat:1"}, nil)
+
     assert cancel_result.raw["isError"] == true
-    assert cancel_result.text == "Canceling background tasks requires generation execution context."
+
+    assert cancel_result.text ==
+             "Canceling background tasks requires generation execution context."
 
     unknown_result = Executor.execute_llm_tool(bg_tools, "background_tasks__unknown", %{}, nil)
     assert unknown_result.raw["isError"] == true

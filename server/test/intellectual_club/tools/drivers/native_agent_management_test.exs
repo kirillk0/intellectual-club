@@ -146,7 +146,8 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
           {"spawn", %{"brief" => "Research", "prompt" => "Check one thing."}},
           {"spawn_background", %{"brief" => "Research", "prompt" => "Check one thing."}},
           {"followup_subchat", %{"subchat_id" => "chat:1", "prompt" => "More details."}},
-          {"followup_subchat_background", %{"subchat_id" => "chat:1", "prompt" => "More details."}},
+          {"followup_subchat_background",
+           %{"subchat_id" => "chat:1", "prompt" => "More details."}},
           {"steer_subchat", %{"subchat_id" => "chat:1", "message" => "Focus on X."}}
         ] do
       test "#{name} is rejected by the executor while disabled by default" do
@@ -431,12 +432,14 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
     test "oversized terminal output paginates losslessly via the virtual read cursor" do
       %{user: actor} = user_fixture()
       chat = create_empty_chat!(actor)
+
       tool =
         create_tool_instance!(actor,
           type: "ssh",
           config: %{"host" => "127.0.0.1", "username" => "test"},
           max_output_tokens: 200
         )
+
       context = %ExecutionContext{owner_id: actor.id, chat_id: chat.id}
 
       task =
@@ -578,7 +581,9 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
 
       # Only poll IDs that still have unread data so completed tasks don't switch into final_output re-read.
       collected_by_id =
-        Enum.reduce_while(1..20, {multi_tasks, Map.new(multi_tasks, &{&1, ""})}, fn _, {remaining, acc} ->
+        Enum.reduce_while(1..20, {multi_tasks, Map.new(multi_tasks, &{&1, ""})}, fn _,
+                                                                                    {remaining,
+                                                                                     acc} ->
           if remaining == [] do
             {:halt, acc}
           else
@@ -691,11 +696,16 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
 
       long_payload =
         "BEGIN_" <>
-          Enum.map_join(1..23, "_", fn i -> "P#{String.pad_leading(Integer.to_string(i), 2, "0")}xxx" end) <>
+          Enum.map_join(1..23, "_", fn i ->
+            "P#{String.pad_leading(Integer.to_string(i), 2, "0")}xxx"
+          end) <>
           "_END_175!"
 
       assert byte_size(long_payload) == 175
-      assert {:ok, _} = BackgroundTasks.mark_completed(long_task, %ExecutionResult{text: long_payload})
+
+      assert {:ok, _} =
+               BackgroundTasks.mark_completed(long_task, %ExecutionResult{text: long_payload})
+
       long_ref = TaskRef.format_task(long_task.id)
 
       {reassembled, calls} =
@@ -717,7 +727,8 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
             |> Enum.reject(&(&1 == "[truncated]" or String.starts_with?(&1, "[output truncated")))
             |> Enum.join("\n")
 
-          assert byte_size(chunk) > 0, "Expected forward progress on call #{step}, got: #{inspect(res.text)}"
+          assert byte_size(chunk) > 0,
+                 "Expected forward progress on call #{step}, got: #{inspect(res.text)}"
 
           next_acc = acc <> chunk
 
@@ -887,7 +898,9 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
           context
         )
 
-      assert get_in(reread_subchat_wait.raw, ["items", Access.at(0), "read_mode"]) == "final_answer"
+      assert get_in(reread_subchat_wait.raw, ["items", Access.at(0), "read_mode"]) ==
+               "final_answer"
+
       assert reread_subchat_wait.text =~ "final answer"
       assert reread_subchat_wait.text =~ "Final completed subchat answer"
     end
@@ -1104,7 +1117,10 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
       chat = create_empty_chat!(actor)
       failed = create_test_task!(actor, :failed, chat.id)
       completed = create_test_task!(actor, :running, chat.id)
-      assert {:ok, _} = BackgroundTasks.mark_completed(completed, %ExecutionResult{text: "All green"})
+
+      assert {:ok, _} =
+               BackgroundTasks.mark_completed(completed, %ExecutionResult{text: "All green"})
+
       canceled = create_test_task!(actor, :canceled, chat.id)
       tasks = [failed, completed, canceled]
       ids = Enum.map(tasks, &TaskRef.format_task(&1.id))
@@ -1223,6 +1239,7 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
                  )
 
         assert result.raw["timed_out"] == false
+
         assert Enum.map(result.raw["items"], &{&1["id"], &1["status"]}) == [
                  {active_ref, "running"},
                  {finished_ref, Atom.to_string(status)}
@@ -1335,7 +1352,18 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
     test "background wait validates typed ids, wait mode, timeout and execution context" do
       context = %ExecutionContext{owner_id: 1, chat_id: 10}
 
-      for value <- [nil, [], "invalid", [123], [nil], [%{}], ["invalid"], ["chat:0"], ["chat:-1"], ["task:nope"]] do
+      for value <- [
+            nil,
+            [],
+            "invalid",
+            [123],
+            [nil],
+            [%{}],
+            ["invalid"],
+            ["chat:0"],
+            ["chat:-1"],
+            ["task:nope"]
+          ] do
         assert {:error, message} =
                  BackgroundTasksTool.execute("wait", %{"ids" => value}, context)
 

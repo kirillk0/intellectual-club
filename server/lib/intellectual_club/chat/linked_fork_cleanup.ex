@@ -227,9 +227,7 @@ defmodule IntellectualClub.Chat.LinkedForkCleanup do
 
           messages == [] ->
             ChatMessage
-            |> Ash.Query.filter(
-              status == :generating and source_tool_call_item_id in ^items
-            )
+            |> Ash.Query.filter(status == :generating and source_tool_call_item_id in ^items)
             |> Ash.Query.select([:id])
             |> Ash.read!(actor: actor)
             |> Enum.map(& &1.id)

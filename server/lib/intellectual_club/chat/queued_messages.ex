@@ -919,8 +919,11 @@ defmodule IntellectualClub.Chat.QueuedMessages do
     end
   end
 
-  defp validate_steering_target_state(%ChatMessage{role: :assistant, status: :generating}, _fallback?),
-    do: :ok
+  defp validate_steering_target_state(
+         %ChatMessage{role: :assistant, status: :generating},
+         _fallback?
+       ),
+       do: :ok
 
   defp validate_steering_target_state(%ChatMessage{role: :assistant, status: status}, true)
        when status in [:done, :error, :canceled],

@@ -1219,7 +1219,10 @@ defmodule IntellectualClub.Generation.Worker do
            effect = durable_completion_effect!(state)
            Persistence.persist_completed_from_step!(state.context.message_id, step_id)
            _ = BackgroundTasks.request_cancel_for_lifecycle_message!(state.context.message_id)
-           result = if effect == :ok, do: {:queue_boundary, settle_done_queue!(state)}, else: effect
+
+           result =
+             if effect == :ok, do: {:queue_boundary, settle_done_queue!(state)}, else: effect
+
            record_terminal_event!(state, :done, completion_suppressed?(result))
            result
          end

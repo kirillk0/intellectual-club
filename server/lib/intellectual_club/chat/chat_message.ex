@@ -466,7 +466,8 @@ defmodule IntellectualClub.Chat.ChatMessage do
           :done when changeset.data.lifecycle_cancel_requested == true ->
             Ash.Changeset.add_error(changeset,
               field: :status,
-              message: "cannot complete a generation with a pending lifecycle cancellation request"
+              message:
+                "cannot complete a generation with a pending lifecycle cancellation request"
             )
 
           status when status in [:done, :canceled, :error] ->

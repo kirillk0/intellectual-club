@@ -198,7 +198,9 @@ defmodule IntellectualClub.Generation.WorkerSteeringTest do
 
     test "steering stops waiting for background tasks without canceling them" do
       fixture = generation_fixture!()
-      task = create_background_task!(fixture.actor, status: :running, source_chat_id: fixture.chat.id)
+
+      task =
+        create_background_task!(fixture.actor, status: :running, source_chat_id: fixture.chat.id)
 
       gen =
         start_generation!(fixture,

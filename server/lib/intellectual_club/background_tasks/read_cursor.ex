@@ -135,7 +135,14 @@ defmodule IntellectualClub.BackgroundTasks.ReadCursor do
           atom(),
           keyword()
         ) :: {String.t(), subchat_read_mode(), boolean()}
-  def read_subchat(parent_chat_id, child_message_id, full_answer, last_step_answer, status, opts \\ [])
+  def read_subchat(
+        parent_chat_id,
+        child_message_id,
+        full_answer,
+        last_step_answer,
+        status,
+        opts \\ []
+      )
       when is_integer(parent_chat_id) and is_integer(child_message_id) and
              is_binary(full_answer) and is_binary(last_step_answer) and is_atom(status) and
              is_list(opts) do
@@ -446,7 +453,9 @@ defmodule IntellectualClub.BackgroundTasks.ReadCursor do
   defp maybe_put(_key, _state, true), do: :ok
   defp maybe_put(key, state, false), do: put(key, state)
 
-  defp subchat_key(parent_chat_id, child_message_id), do: {:subchat, parent_chat_id, child_message_id}
+  defp subchat_key(parent_chat_id, child_message_id),
+    do: {:subchat, parent_chat_id, child_message_id}
+
   defp task_key(parent_chat_id, task_id), do: {:bg_task, parent_chat_id, task_id}
 
   defp valid_prefix_offset(%{offset: offset, digest: expected_digest}, full_answer)

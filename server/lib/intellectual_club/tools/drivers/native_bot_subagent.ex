@@ -241,7 +241,8 @@ defmodule IntellectualClub.Tools.Drivers.NativeBotSubagent do
     with {:ok, brief, prompt} <- SubagentArguments.parse(args, "spawn"),
          :ok <- Subagent.preflight_creation_allowed(tool_instance, context),
          {:ok, actor} <- required_actor(context),
-         {:ok, result} <- AgentSpawn.start_background(tool_instance, brief, prompt, context, actor) do
+         {:ok, result} <-
+           AgentSpawn.start_background(tool_instance, brief, prompt, context, actor) do
       {:ok, result}
     else
       {:error, reason} -> {:error, error_message(reason)}

@@ -1010,7 +1010,11 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
       assert subchat_ref == TaskRef.format_subchat(child_chat_id)
       assert launch.text =~ "Started #{subchat_ref}"
       assert launch.raw["background_task_id"] == nil
-      assert [] = BackgroundTask |> Ash.Query.filter(target_chat_id == ^child_chat_id) |> Ash.read!(actor: actor)
+
+      assert [] =
+               BackgroundTask
+               |> Ash.Query.filter(target_chat_id == ^child_chat_id)
+               |> Ash.read!(actor: actor)
 
       child_chat = Ash.get!(Chat, child_chat_id, actor: actor)
       assert child_chat.note == "Background summary"
@@ -1022,12 +1026,18 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
 
       relations = Relations.relations(parent.chat, [parent.message], actor)
       child_entries = relations.children_by_message_id[Integer.to_string(parent.message.id)] || []
-      assert Enum.any?(child_entries, &(&1.chat.id == child_chat_id and &1.background_task == true))
+
+      assert Enum.any?(
+               child_entries,
+               &(&1.chat.id == child_chat_id and &1.background_task == true)
+             )
 
       gate = await_gated_generation!()
       wait_ctx = %ExecutionContext{owner_id: actor.id, chat_id: parent.chat.id}
 
-      assert {:ok, runtime_snap} = GenerationSupervisor.get_generation_state(generation_message_id)
+      assert {:ok, runtime_snap} =
+               GenerationSupervisor.get_generation_state(generation_message_id)
+
       assert %DateTime{} = runtime_snap.first_token_at
       assert %DateTime{} = runtime_snap.last_activity_at
 
@@ -1154,7 +1164,9 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
       _gate_two = await_gated_generation!()
       msg_two_id = launch_two.raw["generation_message_id"]
 
-      assert :canceled = QueueCoordinator.cancel_generation(parent_two.message.id, error_detail: nil)
+      assert :canceled =
+               QueueCoordinator.cancel_generation(parent_two.message.id, error_detail: nil)
+
       wait_for_status!(msg_two_id, actor, :canceled)
     end
 
@@ -1204,14 +1216,18 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
           )
         end)
 
-      assert {:ok, _} = BackgroundTasks.mark_completed(durable_task, %ExecutionResult{text: "SSH OK"})
+      assert {:ok, _} =
+               BackgroundTasks.mark_completed(durable_task, %ExecutionResult{text: "SSH OK"})
+
       any_result = Task.await(any_waiter, 5_000)
 
       assert any_result.raw["timed_out"] == false
+
       assert Enum.map(any_result.raw["items"], &{&1["id"], &1["status"]}) == [
                {subchat_ref, "running"},
                {task_ref, "completed"}
              ]
+
       assert any_result.text =~ "SSH OK"
 
       # wait_mode: "all" waits until the subchat finishes as well.
@@ -1229,6 +1245,7 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
       all_result = Task.await(all_waiter, 5_000)
 
       assert all_result.raw["timed_out"] == false
+
       assert Enum.map(all_result.raw["items"], &{&1["id"], &1["status"]}) == [
                {subchat_ref, "completed"},
                {task_ref, "completed"}
@@ -1436,7 +1453,8 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
           parent_id: handoff_req.id
         )
 
-      assert {:ok, %{message: checkpoint}} = Handoff.complete_manual_generation(handoff_summary.id, actor)
+      assert {:ok, %{message: checkpoint}} =
+               Handoff.complete_manual_generation(handoff_summary.id, actor)
 
       # Next parent turn after handoff continues the same subchat.
       next_parent_msg =
@@ -1556,7 +1574,9 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
       child_chat = Ash.get!(Chat, child_chat_id, actor: actor)
 
       child_chat
-      |> Ash.Changeset.for_update(:update, %{llm_configuration_id: configuration.id}, actor: actor)
+      |> Ash.Changeset.for_update(:update, %{llm_configuration_id: configuration.id},
+        actor: actor
+      )
       |> Ash.update!(actor: actor)
 
       assert {:ok, bg_followup} =
@@ -1690,7 +1710,9 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
       child_chat = Ash.get!(Chat, child_chat_id, actor: actor)
 
       child_chat
-      |> Ash.Changeset.for_update(:update, %{llm_configuration_id: configuration.id}, actor: actor)
+      |> Ash.Changeset.for_update(:update, %{llm_configuration_id: configuration.id},
+        actor: actor
+      )
       |> Ash.update!(actor: actor)
 
       # Second parent turn launches a synchronous follow-up into the earlier subchat.
@@ -1762,7 +1784,9 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
       child_chat = Ash.get!(Chat, child_chat_id, actor: actor)
 
       child_chat
-      |> Ash.Changeset.for_update(:update, %{llm_configuration_id: configuration.id}, actor: actor)
+      |> Ash.Changeset.for_update(:update, %{llm_configuration_id: configuration.id},
+        actor: actor
+      )
       |> Ash.update!(actor: actor)
 
       parent_turn2 =
@@ -1822,9 +1846,7 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
 
         followup_msg =
           ChatMessage
-          |> Ash.Query.filter(
-            chat_id == ^child_chat_id and source_tool_call_item_id == ^call2.id
-          )
+          |> Ash.Query.filter(chat_id == ^child_chat_id and source_tool_call_item_id == ^call2.id)
           |> Ash.read_one!(actor: actor)
 
         assert followup_msg.status == :canceled
@@ -1843,8 +1865,15 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
     test "tool steering never converts to a follow-up on completion and is idempotent per tool call" do
       %{user: actor} = user_fixture()
       parent = spawn_parent!(actor, "Steer invariants", "Work")
-      child = create_subchat!(actor, parent.chat, :spawn, parent_tool_instance_id: parent.tool_instance.id)
-      child_msg = create_generating_message!(actor, child, user_text: "Run", step: :waiting_provider)
+
+      child =
+        create_subchat!(actor, parent.chat, :spawn,
+          parent_tool_instance_id: parent.tool_instance.id
+        )
+
+      child_msg =
+        create_generating_message!(actor, child, user_text: "Run", step: :waiting_provider)
+
       subchat_ref = TaskRef.format_subchat(child.id)
 
       steer_step = create_step!(actor, parent.message, sequence: 2, status: :waiting_tools)
@@ -1921,7 +1950,12 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
     test "replaying a canceled steer_subchat returns the original target generation instead of a later turn" do
       %{user: actor} = user_fixture()
       parent = spawn_parent!(actor, "Steer replay", "Initial")
-      child = create_subchat!(actor, parent.chat, :spawn, parent_tool_instance_id: parent.tool_instance.id)
+
+      child =
+        create_subchat!(actor, parent.chat, :spawn,
+          parent_tool_instance_id: parent.tool_instance.id
+        )
+
       subchat_ref = TaskRef.format_subchat(child.id)
 
       first_turn =
@@ -1985,7 +2019,12 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
     test "replaying an already-finished steer_subchat never enqueues steering onto a later active generation" do
       %{user: actor} = user_fixture()
       parent = spawn_parent!(actor, "Steer already done", "Initial")
-      child = create_subchat!(actor, parent.chat, :spawn, parent_tool_instance_id: parent.tool_instance.id)
+
+      child =
+        create_subchat!(actor, parent.chat, :spawn,
+          parent_tool_instance_id: parent.tool_instance.id
+        )
+
       subchat_ref = TaskRef.format_subchat(child.id)
 
       {:ok, first_turn} =
@@ -2064,7 +2103,11 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
       count_before = count_messages!(child_chat_id, actor)
 
       assert {:ok, queued_user_msg} =
-               QueuedMessages.enqueue_follow_up(child_chat_id, %{content: "User queued prompt"}, actor)
+               QueuedMessages.enqueue_follow_up(
+                 child_chat_id,
+                 %{content: "User queued prompt"},
+                 actor
+               )
 
       step = create_step!(actor, parent.message, sequence: 2, status: :waiting_tools)
       call_item = create_item!(actor, step, sequence: 1, type: :tool_call)
@@ -2106,16 +2149,22 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
 
       level1 = create_subchat!(actor, root, :spawn, parent_tool_instance_id: tool.id)
       level2 = create_subchat!(actor, level1, :spawn, parent_tool_instance_id: tool.id)
-      _level2_msg = create_generating_message!(actor, level2, user_text: "Work", step: :waiting_provider)
 
-      level1_msg = create_generating_message!(actor, level1, user_text: "Parent", step: :waiting_tools)
+      _level2_msg =
+        create_generating_message!(actor, level2, user_text: "Work", step: :waiting_provider)
+
+      level1_msg =
+        create_generating_message!(actor, level1, user_text: "Parent", step: :waiting_tools)
+
       step = create_step!(actor, level1_msg, sequence: 2, status: :waiting_tools)
       call_item = create_item!(actor, step, sequence: 1, type: :tool_call)
 
       # Reduce nested_subchats_limit to 0 so level1 is now disallowed from managing nested subchats.
       tool =
         tool
-        |> Ash.Changeset.for_update(:update, %{config: %{"nested_subchats_limit" => 0}}, actor: actor)
+        |> Ash.Changeset.for_update(:update, %{config: %{"nested_subchats_limit" => 0}},
+          actor: actor
+        )
         |> Ash.update!(actor: actor)
 
       ctx = %ExecutionContext{

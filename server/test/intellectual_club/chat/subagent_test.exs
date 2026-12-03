@@ -173,7 +173,9 @@ defmodule IntellectualClub.Chat.SubagentTest do
             }}}
         )
 
-      assert {:ok, waiting_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert {:ok, waiting_snap} =
+               Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+
       assert waiting_snap.text =~ "[#{ref_id} | running (waiting for model) | step 1 |"
 
       # Chat Completions reserves an empty answer item while streaming reasoning; phase stays thinking.
@@ -195,7 +197,9 @@ defmodule IntellectualClub.Chat.SubagentTest do
          }}
       )
 
-      assert {:ok, thinking_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert {:ok, thinking_snap} =
+               Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+
       assert thinking_snap.text =~ "[#{ref_id} | running (thinking) | step 1 |"
 
       writing_step =
@@ -214,7 +218,9 @@ defmodule IntellectualClub.Chat.SubagentTest do
          }}
       )
 
-      assert {:ok, writing_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert {:ok, writing_snap} =
+               Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+
       assert writing_snap.text =~ "[#{ref_id} | running (writing) | step 1 |"
       assert writing_snap.text =~ "Drafting reply."
 
@@ -230,7 +236,9 @@ defmodule IntellectualClub.Chat.SubagentTest do
          }}
       )
 
-      assert {:ok, tools_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert {:ok, tools_snap} =
+               Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+
       assert tools_snap.text =~ "[#{ref_id} | running (running tools) | step 1 |"
 
       GenServer.call(
@@ -245,7 +253,9 @@ defmodule IntellectualClub.Chat.SubagentTest do
          }}
       )
 
-      assert {:ok, backoff_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert {:ok, backoff_snap} =
+               Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+
       assert backoff_snap.text =~ "[#{ref_id} | running (retrying) | step 1 |"
 
       GenServer.call(
@@ -260,7 +270,9 @@ defmodule IntellectualClub.Chat.SubagentTest do
          }}
       )
 
-      assert {:ok, init_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert {:ok, init_snap} =
+               Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+
       assert init_snap.text =~ "[#{ref_id} | running | step 1 |"
     end
 
@@ -372,7 +384,9 @@ defmodule IntellectualClub.Chat.SubagentTest do
       |> Ash.Changeset.force_change_attributes(%{updated_at: stale_ts})
       |> Ash.update!(actor: actor)
 
-      assert {:ok, tools_snap} = Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+      assert {:ok, tools_snap} =
+               Subagent.read_unread_snapshot(child_chat.id, parent_chat.id, actor)
+
       assert tools_snap.text =~ "running (running tools)"
       assert tools_snap.text =~ ~r/last activity [0-5]s ago/
     end
@@ -726,7 +740,13 @@ defmodule IntellectualClub.Chat.SubagentTest do
 
       # Subchat: read once completely, then re-read with a 4-byte limit.
       assert {"12345678", :unread, false} =
-               ReadCursor.read_subchat(parent_chat_id, child_message_id, "12345678", "12345678", :completed)
+               ReadCursor.read_subchat(
+                 parent_chat_id,
+                 child_message_id,
+                 "12345678",
+                 "12345678",
+                 :completed
+               )
 
       assert {"1234", :final_answer, true} =
                ReadCursor.read_subchat(
@@ -750,7 +770,9 @@ defmodule IntellectualClub.Chat.SubagentTest do
 
       # Background task: read once completely, then re-read with a 4-byte limit.
       snapshot = %{"status" => "completed", "result" => %{"text" => "ABCDEFGH"}}
-      assert {"ABCDEFGH", :unread, false} = ReadCursor.read_task(parent_chat_id, task_id, snapshot)
+
+      assert {"ABCDEFGH", :unread, false} =
+               ReadCursor.read_task(parent_chat_id, task_id, snapshot)
 
       assert {"ABCD", :final_answer, true} =
                ReadCursor.read_task(parent_chat_id, task_id, snapshot, max_bytes: 4)
@@ -787,13 +809,19 @@ defmodule IntellectualClub.Chat.SubagentTest do
         "result" => nil
       }
 
-      assert {"stderr page 1\n", :unread, true} = ReadCursor.read_task(parent_chat_id, task_id, page1)
+      assert {"stderr page 1\n", :unread, true} =
+               ReadCursor.read_task(parent_chat_id, task_id, page1)
+
       assert ReadCursor.task_backend_cursor(parent_chat_id, task_id) == "10"
 
-      assert {"stderr page 2\n", :unread, true} = ReadCursor.read_task(parent_chat_id, task_id, page2)
+      assert {"stderr page 2\n", :unread, true} =
+               ReadCursor.read_task(parent_chat_id, task_id, page2)
+
       assert ReadCursor.task_backend_cursor(parent_chat_id, task_id) == "20"
 
-      assert {"stderr page 3\n", :unread, false} = ReadCursor.read_task(parent_chat_id, task_id, page3)
+      assert {"stderr page 3\n", :unread, false} =
+               ReadCursor.read_task(parent_chat_id, task_id, page3)
+
       assert ReadCursor.task_backend_cursor(parent_chat_id, task_id) == "30"
     end
 
@@ -802,12 +830,18 @@ defmodule IntellectualClub.Chat.SubagentTest do
       parent_chat = create_empty_chat!(actor, subagent: false)
 
       done_parent =
-        create_generating_message!(actor, parent_chat, user_text: "Finished", step: :waiting_provider)
+        create_generating_message!(actor, parent_chat,
+          user_text: "Finished",
+          step: :waiting_provider
+        )
 
       set_message_status!(actor, done_parent, :done)
 
       active_parent =
-        create_generating_message!(actor, parent_chat, user_text: "Running", step: :waiting_provider)
+        create_generating_message!(actor, parent_chat,
+          user_text: "Running",
+          step: :waiting_provider
+        )
 
       orphan_child_chat = create_subchat!(actor, parent_chat, :spawn)
       live_child_chat = create_subchat!(actor, parent_chat, :spawn)

@@ -207,7 +207,8 @@ defmodule IntellectualClub.Tools.BackgroundTasksTool do
         end
 
       _other ->
-        {:error, "ids must be a non-empty list of typed IDs such as \"chat:123\" or \"task:<uuid>\""}
+        {:error,
+         "ids must be a non-empty list of typed IDs such as \"chat:123\" or \"task:<uuid>\""}
     end
   end
 
@@ -250,7 +251,9 @@ defmodule IntellectualClub.Tools.BackgroundTasksTool do
     end
   end
 
-  defp remaining_wait_ms(timeout_ms, %ExecutionContext{tool_call_created_at: %DateTime{} = started_at})
+  defp remaining_wait_ms(timeout_ms, %ExecutionContext{
+         tool_call_created_at: %DateTime{} = started_at
+       })
        when is_integer(timeout_ms) and timeout_ms >= 0 do
     elapsed_ms =
       DateTime.utc_now()
@@ -415,7 +418,14 @@ defmodule IntellectualClub.Tools.BackgroundTasksTool do
     end
   end
 
-  defp render_wait_result(refs, parent_chat_id, actor, timed_out?, requested_timeout, max_output_tokens) do
+  defp render_wait_result(
+         refs,
+         parent_chat_id,
+         actor,
+         timed_out?,
+         requested_timeout,
+         max_output_tokens
+       ) do
     total_budget = total_text_byte_budget(max_output_tokens)
 
     timeout_suffix =
@@ -427,7 +437,10 @@ defmodule IntellectualClub.Tools.BackgroundTasksTool do
 
     separator_bytes = max(length(refs) - 1, 0) * 2
     prepared_entries = Enum.map(refs, &prepare_ref(&1, parent_chat_id, actor))
-    suffix_minimums = future_reserved_sums(prepared_entries, separator_bytes + byte_size(timeout_suffix))
+
+    suffix_minimums =
+      future_reserved_sums(prepared_entries, separator_bytes + byte_size(timeout_suffix))
+
     total_count = length(prepared_entries)
 
     {blocks, raw_items, file_refs, _used_bytes} =
@@ -618,8 +631,11 @@ defmodule IntellectualClub.Tools.BackgroundTasksTool do
 
   defp cancel_ref({:subchat, chat_id}, parent_chat_id, actor, max_output_tokens) do
     with {:ok, prepared} <-
-           Subagent.cancel_subchat_and_prepare(chat_id, parent_chat_id, actor, reread_final?: false) do
-      {max_bytes, hint} = choose_budget_and_hint(prepared, total_text_byte_budget(max_output_tokens))
+           Subagent.cancel_subchat_and_prepare(chat_id, parent_chat_id, actor,
+             reread_final?: false
+           ) do
+      {max_bytes, hint} =
+        choose_budget_and_hint(prepared, total_text_byte_budget(max_output_tokens))
 
       Subagent.render_prepared_snapshot(prepared, parent_chat_id, max_bytes,
         truncation_hint: hint

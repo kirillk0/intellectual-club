@@ -293,7 +293,8 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagement do
          :ok <- Subagent.preflight_creation_allowed(tool_instance, context),
          {:ok, owner_id} <- required_integer(context.owner_id, "owner_id"),
          actor = %User{id: owner_id},
-         {:ok, result} <- AgentSpawn.start_background(tool_instance, brief, prompt, context, actor) do
+         {:ok, result} <-
+           AgentSpawn.start_background(tool_instance, brief, prompt, context, actor) do
       {:ok, result}
     else
       {:error, reason} -> {:error, error_message(reason)}
