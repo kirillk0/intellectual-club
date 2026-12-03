@@ -580,50 +580,90 @@ const renderTexExpressions = async (root: HTMLElement) => {
   }
 };
 
-const highlightQuotes = (root: HTMLElement) => {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  const pattern = /(«[^»]+»|“[^”]+”|"[^"]+")/g;
+const speechRanges = (text: string) => {
+  const ranges: { start: number; end: number }[] = [];
+  let offset = 0;
 
-  const targets: Text[] = [];
-  while (walker.nextNode()) {
-    const node = walker.currentNode as Text;
-    const parent = node.parentElement;
-    if (parent?.closest('pre, code, math')) continue;
-    pattern.lastIndex = 0;
-    if (pattern.test(node.data)) targets.push(node);
-  }
+  for (const line of text.split('\n')) {
+    const opening = /^\s*—(?=\s)/u.exec(line);
+    let speechStart = opening ? opening[0].length - 1 : null;
 
-  targets.forEach((textNode) => {
-    const text = textNode.data;
-    const fragment = document.createDocumentFragment();
-    let lastIndex = 0;
-    pattern.lastIndex = 0;
-
-    let match: RegExpExecArray | null;
-    // eslint-disable-next-line no-cond-assign
-    while ((match = pattern.exec(text)) !== null) {
-      const [full] = match;
-      const start = match.index;
-      const end = start + full.length;
-
-      if (start > lastIndex) {
-        fragment.append(document.createTextNode(text.slice(lastIndex, start)));
+    // Consume quoted phrases as a whole so their punctuation cannot start an attribution.
+    for (const match of line.matchAll(/«[^»]+»|“[^”]+”|"[^"]+"|([,.!?…:])\s+—(?=\s)/gu)) {
+      const punctuation = match[1];
+      if (!punctuation) {
+        if (speechStart === null) {
+          ranges.push({ start: offset + match.index, end: offset + match.index + match[0].length });
+        }
+      } else if (opening) {
+        if (speechStart === null) {
+          speechStart = match.index + match[0].length - 1;
+        } else if (punctuation !== ':') {
+          ranges.push({ start: offset + speechStart, end: offset + match.index + 1 });
+          speechStart = null;
+        }
       }
+    }
 
+    if (speechStart !== null) ranges.push({ start: offset + speechStart, end: offset + line.length });
+    offset += line.length + 1;
+  }
+  return ranges;
+};
+
+const highlightQuotes = (root: HTMLElement) => {
+  if (!/[—«“"]/u.test(root.textContent ?? '')) return;
+  const nodes: { node: Text; offset: number }[] = [];
+  let text = '';
+
+  // Read rendered lines across inline markup while keeping offsets into the original text nodes.
+  const collect = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const textNode = node as Text;
+      nodes.push({ node: textNode, offset: text.length });
+      text += textNode.data;
+      return;
+    }
+    if (!(node instanceof Element)) return;
+    if (node.matches('br, pre, hr')) {
+      text += '\n';
+      return;
+    }
+    if (node.matches('code, math, img, textarea, script, style')) {
+      text += '\uFFFC';
+      return;
+    }
+
+    const block = node.matches('p, div, blockquote, li, h1, h2, h3, h4, h5, h6, td, th, details, summary');
+    if (block) text += '\n';
+    node.childNodes.forEach(collect);
+    if (block) text += '\n';
+  };
+  collect(root);
+
+  const ranges = speechRanges(text);
+  let first = 0;
+  for (const { node, offset } of nodes) {
+    const end = offset + node.length;
+    while (first < ranges.length && ranges[first].end <= offset) first++;
+    if (first === ranges.length) break;
+    if (ranges[first].start >= end) continue;
+
+    const fragment = document.createDocumentFragment();
+    let cursor = 0;
+    for (let i = first; i < ranges.length && ranges[i].start < end; i++) {
+      const start = Math.max(0, ranges[i].start - offset);
+      const stop = Math.min(node.length, ranges[i].end - offset);
+      fragment.append(node.data.slice(cursor, start));
       const span = document.createElement('span');
       span.className = 'quote-highlight';
-      span.textContent = full;
+      span.textContent = node.data.slice(start, stop);
       fragment.append(span);
-
-      lastIndex = end;
+      cursor = stop;
     }
-
-    if (lastIndex < text.length) {
-      fragment.append(document.createTextNode(text.slice(lastIndex)));
-    }
-
-    textNode.replaceWith(fragment);
-  });
+    fragment.append(node.data.slice(cursor));
+    node.replaceWith(fragment);
+  }
 };
 
 const wrapTables = (html: string) => {
@@ -744,8 +784,8 @@ export const renderChatMessageHtml = (
     resolveAttachmentReferences(wrapper);
   }
 
-  restoreMathPlaceholders(wrapper, prepared.placeholders);
   highlightQuotes(wrapper);
+  restoreMathPlaceholders(wrapper, prepared.placeholders);
   if (options?.codeCopyButtons) {
     addCodeCopyButtons(wrapper);
   }
