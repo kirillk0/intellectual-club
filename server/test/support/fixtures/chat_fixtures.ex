@@ -46,6 +46,16 @@ defmodule IntellectualClub.ChatFixtures do
     create_forcing!(Chat, :create, merge_attrs(%{note: ""}, attrs), actor)
   end
 
+  @doc "Creates a chat for generation, selecting a demo configuration unless one is specified."
+  def create_generation_chat!(actor, attrs \\ %{}) do
+    attrs =
+      Map.put_new_lazy(to_attrs(attrs), :llm_configuration_id, fn ->
+        IntellectualClub.LlmFixtures.create_configuration!(actor, context_length: nil).id
+      end)
+
+    create_chat!(actor, attrs)
+  end
+
   @doc """
   Creates a chat through `Chat`'s `:create_empty` action: no default LLM
   configuration and no first messages. Non-accepted attributes are force-set

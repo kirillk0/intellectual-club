@@ -8,7 +8,7 @@ defmodule IntellectualClub.Chat.QueuedMessagesTest do
 
   test "late steering after manual compaction targets its checkpoint in the same chat" do
     %{user: actor} = user_fixture()
-    chat = create_chat!(actor)
+    chat = create_generation_chat!(actor)
     {:ok, _input} = Threads.add_message_to_end(chat, :user, "Original work", actor: actor)
 
     {:ok, _request} =

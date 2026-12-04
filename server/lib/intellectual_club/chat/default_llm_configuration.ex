@@ -1,8 +1,9 @@
 defmodule IntellectualClub.Chat.DefaultLlmConfiguration do
   @moduledoc """
-  Selects a default LLM configuration for new chats and bot changes.
+  Selects a default LLM configuration when creating a chat, changing its bot, or deleting its selected configuration.
   """
 
+  alias IntellectualClub.Accounts.User
   alias IntellectualClub.Bots.Bot
   alias IntellectualClub.Bots.BotCompatibleConfigurationTag
   alias IntellectualClub.Chat.Chat
@@ -23,6 +24,40 @@ defmodule IntellectualClub.Chat.DefaultLlmConfiguration do
     ) ||
       bot_default_llm_configuration_id(actor, bot_id) ||
       first_available_llm_configuration_id(available_configurations)
+  end
+
+  @doc "Restores accessible bot defaults for chats referencing a configuration being deleted."
+  def restore_before_destroy(changeset, context) do
+    Ash.Changeset.before_action(changeset, fn changeset ->
+      configuration_id = changeset.data.id
+
+      # Prevent new references between collecting the affected chats and the FK cleanup.
+      LlmConfiguration
+      |> Ash.Query.filter(id == ^configuration_id)
+      |> Ash.Query.select([:id])
+      |> Ash.Query.lock("FOR UPDATE")
+      |> Ash.read_one!(actor: context.actor, authorize?: context.authorize?)
+
+      # The authorized destroy also affects private chats of users sharing this configuration.
+      # Lock their selections, then resolve and apply each replacement as the chat owner.
+      Chat
+      |> Ash.Query.filter(llm_configuration_id == ^configuration_id and not is_nil(bot_id))
+      |> Ash.Query.select([:owner_id, :bot_id, :llm_configuration_id])
+      |> Ash.Query.sort(:id)
+      |> Ash.Query.lock("FOR NO KEY UPDATE")
+      |> Ash.read!(authorize?: false)
+      |> Enum.each(fn chat ->
+        Ash.update!(chat, %{}, action: :restore_bot_default, actor: %User{id: chat.owner_id})
+      end)
+
+      changeset
+    end)
+  end
+
+  @doc false
+  def restore_bot_default(changeset, %{actor: actor}) do
+    default_id = bot_default_llm_configuration_id(actor, changeset.data.bot_id)
+    Ash.Changeset.change_attribute(changeset, :llm_configuration_id, default_id)
   end
 
   @spec maybe_put_default_on_create(Ash.Changeset.t()) :: Ash.Changeset.t()

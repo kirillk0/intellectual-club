@@ -166,6 +166,7 @@ const canSendNext = (message: ChatQueuedMessage) =>
 
 const blockedReason = (reason: string) => {
   const labels: Record<string, string> = {
+    configuration_required: 'Select a configuration for this chat before starting generation.',
     generation_error: 'The previous generation failed. The queue is paused.',
     generation_canceled: 'The previous generation was canceled. The queue is paused.',
     branch_changed: 'The active branch changed. The queue is paused.',

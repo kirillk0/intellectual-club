@@ -517,6 +517,15 @@ defmodule IntellectualClub.Generation.QueueCoordinator do
       head.status != :pending ->
         {:blocked, :queue_head_not_pending}
 
+      is_nil(chat.llm_configuration_id) ->
+        update_queue!(
+          head,
+          %{status: :blocked, blocked_reason: "configuration_required", finished_at: nil},
+          %User{id: chat.owner_id}
+        )
+
+        {:blocked, :configuration_required}
+
       head.anchor_message_id != chat.last_message_id ->
         actor = %User{id: chat.owner_id}
 

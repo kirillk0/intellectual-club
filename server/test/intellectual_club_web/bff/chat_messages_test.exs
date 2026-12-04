@@ -446,7 +446,7 @@ defmodule IntellectualClubWeb.Bff.ChatMessagesTest do
       %{user: actor, password: password} = user_fixture()
       conn = sign_in_conn(conn, actor.username, password)
 
-      chat = create_chat!(actor)
+      chat = create_generation_chat!(actor)
 
       {assistant_message, old_step} =
         create_retryable_assistant_message!(chat, actor, :error, "hello")
@@ -484,7 +484,7 @@ defmodule IntellectualClubWeb.Bff.ChatMessagesTest do
       %{user: actor, password: password} = user_fixture()
       conn = sign_in_conn(conn, actor.username, password)
 
-      chat = create_chat!(actor)
+      chat = create_generation_chat!(actor)
 
       {assistant_message, [step_1, step_2, step_3]} =
         create_retryable_assistant_message_with_steps!(chat, actor, :done, "hello", 3)

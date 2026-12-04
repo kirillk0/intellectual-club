@@ -664,6 +664,12 @@ defmodule IntellectualClub.Generation.RecoveryGateTest do
 
     test "manual retry reset rolls back with replacement and clears only on explicit retry" do
       fixture = fixture()
+
+      Ash.update!(fixture.chat, %{llm_configuration_id: create_configuration!(fixture.actor).id},
+        action: :update,
+        actor: fixture.actor
+      )
+
       assert {:ok, :recorded} = record(fixture, terminal_status: :error)
       assert {:ok, :error} = RecoveryGate.finish(fixture.message.id, nil, fixture.actor)
       guard = recovery(fixture)

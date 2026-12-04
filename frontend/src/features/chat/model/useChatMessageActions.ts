@@ -572,7 +572,7 @@ export function useChatMessageActions(params: Params) {
       void params.scrollToLastMessage({ behavior: 'smooth', block: 'end' });
     } catch (error) {
       console.error(error);
-      alert('Failed to retry the last step.');
+      alert(errorMessage(error, 'Failed to retry the last step.'));
     } finally {
       if (retryingMessageId.value === messageId) retryingMessageId.value = null;
     }

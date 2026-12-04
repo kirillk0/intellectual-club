@@ -35,7 +35,7 @@ defmodule IntellectualClub.Generation.OrphanedRecoveryTest do
   describe "recover_orphaned_generations/0 for regular generations" do
     test "restarts a generating message from its last unfinished step" do
       %{user: actor} = user_fixture()
-      chat = create_chat!(actor)
+      chat = create_generation_chat!(actor)
 
       message =
         create_generating_message!(actor, chat,
@@ -146,7 +146,7 @@ defmodule IntellectualClub.Generation.OrphanedRecoveryTest do
       %{user: actor} = user_fixture()
 
       message =
-        create_generating_message!(actor, create_chat!(actor),
+        create_generating_message!(actor, create_generation_chat!(actor),
           step: %{
             status: :done,
             raw_request: demo_request("Hello"),
@@ -168,7 +168,7 @@ defmodule IntellectualClub.Generation.OrphanedRecoveryTest do
       %{user: actor} = user_fixture()
 
       %{message: message, step_id: step_id, raw_request: raw_request} =
-        create_started_generation!(actor, create_chat!(actor), "Use the tool")
+        create_started_generation!(actor, create_generation_chat!(actor), "Use the tool")
 
       runtime_step =
         RuntimeTrace.new_step(id: step_id, sequence: 1, raw_request: raw_request)
@@ -404,7 +404,7 @@ defmodule IntellectualClub.Generation.OrphanedRecoveryTest do
 
     test "resumes a native agent sleep from the persisted call timestamp" do
       %{user: actor} = user_fixture()
-      chat = create_chat!(actor)
+      chat = create_generation_chat!(actor)
       tool_instance = create_tool_instance!(actor, type: "native-agent-management")
       create_chat_tool_binding!(actor, chat, tool_instance)
 
@@ -713,6 +713,7 @@ defmodule IntellectualClub.Generation.OrphanedRecoveryTest do
 
   defp create_fork_child!(actor, parent) do
     create_subchat!(actor, parent.chat, :fork,
+      llm_configuration_id: parent.chat.llm_configuration_id,
       note: "Recover fork",
       parent_message_id: parent.message.id,
       parent_tool_call_item_id: parent.call.item_id

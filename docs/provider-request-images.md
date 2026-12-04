@@ -151,8 +151,7 @@ same image. Each loads the facts with at most one query: hydration for all step
 bindings before traversal, checking them before the cache and the payload;
 preparation for all staged images after traversal (new images are only
 identified while traversing), then replaces rejected ones in a second in-memory
-pass and discards their staged files. Without a configuration (demo) there are
-no facts and nothing is replaced. The Worker records the facts; see *Reaction to
+pass and discards their staged files. The Worker records the facts; see *Reaction to
 provider image rejections*.
 
 To undo a wrong blame, remove facts from the console with

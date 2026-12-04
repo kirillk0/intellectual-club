@@ -222,7 +222,10 @@ defmodule IntellectualClub.Generation.Supervisor do
   end
 
   defp do_resume_orphaned_message(message_id, opts, lease) do
-    resume_opts = Keyword.put_new(opts, :allowed_statuses, @resume_retry_statuses)
+    resume_opts =
+      opts
+      |> Keyword.put_new(:allowed_statuses, @resume_retry_statuses)
+      |> Keyword.put(:resume?, true)
 
     with {:ok, context} <- Context.prepare_retry(message_id, resume_opts),
          step_sequence when is_integer(step_sequence) and step_sequence > 0 <-

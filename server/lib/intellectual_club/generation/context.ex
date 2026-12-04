@@ -16,7 +16,13 @@ defmodule IntellectualClub.Generation.Context do
   alias IntellectualClub.Chat.Relations
   alias IntellectualClub.Chat.Threads
   alias IntellectualClub.Chat.ForkHistory
-  alias IntellectualClub.Generation.Context.{Preparation, StalePreparationError}
+
+  alias IntellectualClub.Generation.Context.{
+    ConfigurationRequiredError,
+    Preparation,
+    StalePreparationError
+  }
+
   alias IntellectualClub.Generation.History
   alias IntellectualClub.Generation.Persistence
   alias IntellectualClub.Generation.StepRequests
@@ -207,6 +213,7 @@ defmodule IntellectualClub.Generation.Context do
          {:ok, retry_step} <- load_retry_step(message, opts),
          {:ok, request_payload} <- retry_request_payload(retry_step.id, actor),
          {:ok, chat} <- load_retry_chat(message),
+         :ok <- require_retry_chat_configuration(chat, opts),
          {:ok, llm_configuration} <- resolve_retry_configuration(message, chat, actor) do
       overrides = BindingOverrides.for_chat(chat, actor)
       tool_resolution = BindingResolver.resolve_for_chat(chat, actor, overrides)
@@ -217,7 +224,7 @@ defmodule IntellectualClub.Generation.Context do
 
       # Retries and recovery keep the generation's pinned configuration even when
       # the chat selector has moved on, so prompt-block grants must follow it too.
-      configuration_id = llm_configuration && llm_configuration.id
+      configuration_id = llm_configuration.id
 
       prompt_blocks =
         chat |> load_prompt_sources(configuration_id, actor, overrides) |> ordered_prompt_blocks()
@@ -225,7 +232,7 @@ defmodule IntellectualClub.Generation.Context do
       available_file_external_ids = available_file_external_ids(prompt_blocks, tool_resolution)
       available_secret_binding_external_ids = available_secret_binding_external_ids(prompt_blocks)
 
-      provider = llm_configuration && Map.get(llm_configuration, :provider)
+      provider = llm_configuration.provider
 
       provider_id =
         case provider do
@@ -263,7 +270,7 @@ defmodule IntellectualClub.Generation.Context do
 
       cache_control_enabled =
         adapter_module.supports_cache_control?() and
-          ash_boolean_true?(llm_configuration && llm_configuration.supports_cache_control) and
+          ash_boolean_true?(llm_configuration.supports_cache_control) and
           is_integer(Map.get(request_snapshot, :history_length))
 
       context = %__MODULE__{
@@ -274,7 +281,7 @@ defmodule IntellectualClub.Generation.Context do
         message_id: message.id,
         parent_message_id: message.parent_id,
         step_id: retry_step.id,
-        llm_configuration_id: llm_configuration && llm_configuration.id,
+        llm_configuration_id: llm_configuration.id,
         history_mode: history_mode_for_chat(chat),
         history: [],
         system_prompt: request_snapshot.system_prompt,
@@ -296,10 +303,8 @@ defmodule IntellectualClub.Generation.Context do
           configuration_price(llm_configuration, :cached_input_price_per_million_tokens),
         output_price_per_million_tokens:
           configuration_price(llm_configuration, :output_price_per_million_tokens),
-        supports_image_input:
-          ash_boolean_true?(llm_configuration && llm_configuration.supports_image_input),
-        fix_role_alteration:
-          ash_boolean_true?(llm_configuration && llm_configuration.fix_role_alteration),
+        supports_image_input: ash_boolean_true?(llm_configuration.supports_image_input),
+        fix_role_alteration: ash_boolean_true?(llm_configuration.fix_role_alteration),
         messages: request_snapshot.model_input,
         request_payload: request_payload,
         tools_payload: tools_payload,
@@ -358,20 +363,23 @@ defmodule IntellectualClub.Generation.Context do
         {:ok, configuration} ->
           configuration
 
+        {:error, %ConfigurationRequiredError{} = error} ->
+          raise error
+
         {:error, reason} ->
           raise "Failed to resolve prepared generation configuration: #{inspect(reason)}"
       end
 
     overrides = BindingOverrides.for_chat(chat, actor)
     tool_resolution = BindingResolver.resolve_for_chat(chat, actor, overrides)
-    provider = llm_configuration && Map.get(llm_configuration, :provider)
+    provider = llm_configuration.provider
     provider_type = provider_type_for_configuration(llm_configuration)
     adapter_module = ProviderRegistry.fetch_or_missing(provider_type)
     request_snapshot = adapter_module.request_snapshot(request_payload)
 
     cache_control_enabled =
       adapter_module.supports_cache_control?() and
-        ash_boolean_true?(llm_configuration && llm_configuration.supports_cache_control) and
+        ash_boolean_true?(llm_configuration.supports_cache_control) and
         is_integer(Map.get(request_snapshot, :history_length))
 
     available_file_external_ids =
@@ -386,7 +394,7 @@ defmodule IntellectualClub.Generation.Context do
         _other ->
           available_file_external_ids_for_chat(
             chat,
-            llm_configuration && llm_configuration.id,
+            llm_configuration.id,
             actor,
             tool_resolution,
             overrides
@@ -405,7 +413,7 @@ defmodule IntellectualClub.Generation.Context do
         _other ->
           available_secret_binding_external_ids_for_chat(
             chat,
-            llm_configuration && llm_configuration.id,
+            llm_configuration.id,
             actor,
             overrides
           )
@@ -419,7 +427,7 @@ defmodule IntellectualClub.Generation.Context do
       message_id: message.id,
       parent_message_id: message.parent_id,
       step_id: step.id,
-      llm_configuration_id: llm_configuration && llm_configuration.id,
+      llm_configuration_id: llm_configuration.id,
       history_mode: :prepared_raw,
       history: [],
       system_prompt: Map.get(request_snapshot, :system_prompt) || "",
@@ -441,10 +449,8 @@ defmodule IntellectualClub.Generation.Context do
         configuration_price(llm_configuration, :cached_input_price_per_million_tokens),
       output_price_per_million_tokens:
         configuration_price(llm_configuration, :output_price_per_million_tokens),
-      supports_image_input:
-        ash_boolean_true?(llm_configuration && Map.get(llm_configuration, :supports_image_input)),
-      fix_role_alteration:
-        ash_boolean_true?(llm_configuration && Map.get(llm_configuration, :fix_role_alteration)),
+      supports_image_input: ash_boolean_true?(llm_configuration.supports_image_input),
+      fix_role_alteration: ash_boolean_true?(llm_configuration.fix_role_alteration),
       messages: Map.get(request_snapshot, :model_input, []),
       request_payload: request_payload,
       tools_payload: RequestPayload.tools(request_payload),
@@ -532,7 +538,8 @@ defmodule IntellectualClub.Generation.Context do
         raise ArgumentError, "Generation preparation identity mismatch"
       end
 
-      if chat.last_message_id != preparation.last_message_id or
+      if chat.llm_configuration_id != preparation.context.llm_configuration_id or
+           chat.last_message_id != preparation.last_message_id or
            publication_intent(preparation.opts) != preparation.intent or
            preparation.parent_id != generation_parent_id(preparation.opts, chat) do
         raise StalePreparationError, chat_id: preparation.chat_id
@@ -762,7 +769,10 @@ defmodule IntellectualClub.Generation.Context do
     |> build_draft!(opts)
   end
 
-  defp build_draft!(%Chat{} = chat, opts) do
+  defp build_draft!(%Chat{llm_configuration: configuration}, _opts)
+       when not is_struct(configuration, LlmConfiguration), do: raise(ConfigurationRequiredError)
+
+  defp build_draft!(%Chat{llm_configuration: configuration} = chat, opts) do
     chat_id = chat.id
     actor = Keyword.get(opts, :actor)
 
@@ -782,10 +792,7 @@ defmodule IntellectualClub.Generation.Context do
       |> history_branch_for_generation()
       |> History.for_mode(history_mode, chat.llm_configuration_id)
 
-    fix_role_alteration =
-      ash_boolean_true?(
-        chat.llm_configuration && Map.get(chat.llm_configuration, :fix_role_alteration)
-      )
+    fix_role_alteration = ash_boolean_true?(configuration.fix_role_alteration)
 
     history =
       if fix_role_alteration do
@@ -820,92 +827,45 @@ defmodule IntellectualClub.Generation.Context do
     available_secret_binding_external_ids =
       prompt_snapshot.available_secret_binding_external_ids
 
-    supports_image_input =
-      ash_boolean_true?(
-        chat.llm_configuration && Map.get(chat.llm_configuration, :supports_image_input)
-      )
+    supports_image_input = ash_boolean_true?(configuration.supports_image_input)
 
-    {provider_id, provider_type, provider_base_url, provider_api_key, provider_auth_method,
-     provider_oauth_refresh_token, model_name, parameters, timeout_ms, request_payload, messages,
-     cache_control_enabled, history_length, adapter_module} =
-      case chat.llm_configuration do
-        nil ->
-          provider_type = "demo"
-          adapter_module = ProviderRegistry.fetch_or_missing(provider_type)
+    provider = configuration.provider
+    provider_type = provider_type_for_configuration(configuration)
+    adapter_module = ProviderRegistry.fetch_or_missing(provider_type)
 
-          initial_request =
-            adapter_module.build_initial_request(%{
-              history: history,
-              system_prompt: system_prompt,
-              model_name: nil,
-              parameters: %{},
-              tools: tools_payload,
-              supports_image_input: supports_image_input,
-              provider_type: provider_type,
-              chat_id: chat_id,
-              owner_id: owner_id,
-              conversation_affinity_id: conversation_affinity_id,
-              cache_control_enabled: false
-            })
+    parameters =
+      adapter_module.apply_standard_parameters(configuration.parameters || %{}, %{
+        temperature: Map.get(configuration, :temperature),
+        reasoning_effort: Map.get(configuration, :reasoning_effort),
+        web_search_enabled: Map.get(configuration, :web_search_enabled, false)
+      })
 
-          {nil, provider_type, nil, nil, nil, nil, nil, %{}, nil, initial_request.raw_request,
-           initial_request.request_snapshot.model_input, false, nil, adapter_module}
+    cache_control_enabled =
+      adapter_module.supports_cache_control?() and
+        ash_boolean_true?(Map.get(configuration, :supports_cache_control))
 
-        configuration ->
-          provider = configuration.provider
+    initial_request =
+      adapter_module.build_initial_request(%{
+        history: history,
+        system_prompt: system_prompt,
+        model_name: configuration.model_name,
+        parameters: parameters,
+        tools: tools_payload,
+        supports_image_input: supports_image_input,
+        provider_type: provider_type,
+        chat_id: chat_id,
+        owner_id: owner_id,
+        conversation_affinity_id: conversation_affinity_id,
+        cache_control_enabled: cache_control_enabled
+      })
 
-          provider_id = provider.id
-          provider_type = normalize_provider_type(provider.type)
-          adapter_module = ProviderRegistry.fetch_or_missing(provider_type)
-          provider_base_url = provider.base_url
-          provider_api_key = provider.api_key
-          provider_auth_method = provider.auth_method
-          provider_oauth_refresh_token = provider.oauth_refresh_token
-          model_name = configuration.model_name
-          raw_parameters = configuration.parameters || %{}
+    messages = initial_request.request_snapshot.model_input
 
-          parameters =
-            adapter_module.apply_standard_parameters(raw_parameters, %{
-              temperature: Map.get(configuration, :temperature),
-              reasoning_effort: Map.get(configuration, :reasoning_effort),
-              web_search_enabled: Map.get(configuration, :web_search_enabled, false)
-            })
-
-          timeout_ms = max(1, configuration.timeout_seconds || 120) * 1000
-
-          cache_control_enabled =
-            adapter_module.supports_cache_control?() and
-              ash_boolean_true?(Map.get(configuration, :supports_cache_control))
-
-          initial_request =
-            adapter_module.build_initial_request(%{
-              history: history,
-              system_prompt: system_prompt,
-              model_name: model_name,
-              parameters: parameters,
-              tools: tools_payload,
-              supports_image_input: supports_image_input,
-              provider_type: provider_type,
-              chat_id: chat_id,
-              owner_id: owner_id,
-              conversation_affinity_id: conversation_affinity_id,
-              cache_control_enabled: cache_control_enabled
-            })
-
-          request_payload = initial_request.raw_request
-          request_snapshot = initial_request.request_snapshot
-          messages = request_snapshot.model_input
-
-          history_length =
-            if cache_control_enabled do
-              length(messages)
-            else
-              nil
-            end
-
-          {provider_id, provider_type, provider_base_url, provider_api_key, provider_auth_method,
-           provider_oauth_refresh_token, model_name, parameters, timeout_ms, request_payload,
-           messages, cache_control_enabled, history_length, adapter_module}
+    history_length =
+      if cache_control_enabled do
+        length(messages)
+      else
+        nil
       end
 
     %__MODULE__{
@@ -918,35 +878,34 @@ defmodule IntellectualClub.Generation.Context do
       history_mode: history_mode,
       history: history_entries,
       system_prompt: system_prompt,
-      provider_id: provider_id,
+      provider_id: provider.id,
       provider_type: provider_type,
-      provider_base_url: provider_base_url,
-      provider_custom_headers:
-        custom_headers(chat.llm_configuration && chat.llm_configuration.provider),
-      provider_api_key: provider_api_key,
-      provider_auth_method: provider_auth_method,
-      provider_oauth_refresh_token: provider_oauth_refresh_token,
+      provider_base_url: provider.base_url,
+      provider_custom_headers: custom_headers(provider),
+      provider_api_key: provider.api_key,
+      provider_auth_method: provider.auth_method,
+      provider_oauth_refresh_token: provider.oauth_refresh_token,
       adapter_module: adapter_module,
-      model_name: model_name,
+      model_name: configuration.model_name,
       parameters: parameters,
-      timeout_ms: timeout_ms,
-      context_length: configuration_context_length(chat.llm_configuration),
+      timeout_ms: configuration_timeout_ms(configuration),
+      context_length: configuration_context_length(configuration),
       cold_input_price_per_million_tokens:
         configuration_price(
-          chat.llm_configuration,
+          configuration,
           :cold_input_price_per_million_tokens
         ),
       cached_input_price_per_million_tokens:
         configuration_price(
-          chat.llm_configuration,
+          configuration,
           :cached_input_price_per_million_tokens
         ),
       output_price_per_million_tokens:
-        configuration_price(chat.llm_configuration, :output_price_per_million_tokens),
+        configuration_price(configuration, :output_price_per_million_tokens),
       supports_image_input: supports_image_input,
       fix_role_alteration: fix_role_alteration,
       messages: messages,
-      request_payload: request_payload,
+      request_payload: initial_request.raw_request,
       tools_payload: tools_payload,
       tool_instances_by_alias: tool_instances_by_alias,
       available_file_external_ids: available_file_external_ids,
@@ -1224,6 +1183,12 @@ defmodule IntellectualClub.Generation.Context do
     end
   end
 
+  defp require_retry_chat_configuration(%Chat{llm_configuration: nil}, opts) do
+    if Keyword.get(opts, :resume?, false), do: :ok, else: {:error, %ConfigurationRequiredError{}}
+  end
+
+  defp require_retry_chat_configuration(_chat, _opts), do: :ok
+
   defp resolve_retry_configuration(message, chat, actor)
        when is_map(message) and is_map(chat) do
     config_id =
@@ -1252,7 +1217,7 @@ defmodule IntellectualClub.Generation.Context do
         end
 
       true ->
-        {:ok, nil}
+        {:error, %ConfigurationRequiredError{}}
     end
   end
 
@@ -1307,16 +1272,12 @@ defmodule IntellectualClub.Generation.Context do
     timeout_seconds * 1000
   end
 
-  defp configuration_timeout_ms(_other), do: nil
-
   defp configuration_context_length(%{} = llm_configuration) do
     case Map.get(llm_configuration, :context_length) do
       value when is_integer(value) and value > 0 -> value
       _other -> nil
     end
   end
-
-  defp configuration_context_length(_other), do: nil
 
   defp configuration_price(%{} = llm_configuration, field) when is_atom(field) do
     case Map.get(llm_configuration, field) do
@@ -1574,20 +1535,9 @@ defmodule IntellectualClub.Generation.Context do
   defp trace_history_message?(_other), do: false
 
   defp provider_type_for_configuration(%{provider: %{type: type}}) when is_binary(type),
-    do: normalize_provider_type(type)
+    do: String.trim(type)
 
-  defp provider_type_for_configuration(_other), do: "demo"
-
-  defp normalize_provider_type(value) when is_binary(value) do
-    value
-    |> String.trim()
-    |> case do
-      "" -> "demo"
-      type -> type
-    end
-  end
-
-  defp normalize_provider_type(_value), do: "demo"
+  defp provider_type_for_configuration(_configuration), do: nil
 
   defp max_tool_rounds_for_chat(chat) do
     case Map.get(chat, :bot) do

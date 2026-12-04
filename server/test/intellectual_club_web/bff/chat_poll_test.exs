@@ -24,10 +24,7 @@ defmodule IntellectualClubWeb.Bff.ChatPollTest do
       %{user: actor, password: password} = user_fixture()
       conn = sign_in_conn(conn, actor.username, password)
 
-      chat =
-        Chat
-        |> Ash.Changeset.for_create(:create, %{note: ""}, actor: actor)
-        |> Ash.create!(actor: actor)
+      chat = create_generation_chat!(actor)
 
       prompt =
         1..12
@@ -103,10 +100,7 @@ defmodule IntellectualClubWeb.Bff.ChatPollTest do
       %{user: actor, password: password} = user_fixture()
       conn = sign_in_conn(conn, actor.username, password)
 
-      chat =
-        Chat
-        |> Ash.Changeset.for_create(:create, %{note: ""}, actor: actor)
-        |> Ash.create!(actor: actor)
+      chat = create_generation_chat!(actor)
 
       {:ok, _user_message} = Threads.add_message_to_end(chat, :user, "hello", actor: actor)
 
@@ -155,14 +149,7 @@ defmodule IntellectualClubWeb.Bff.ChatPollTest do
       %{user: actor, password: password} = user_fixture()
       conn = sign_in_conn(conn, actor.username, password)
 
-      chat =
-        Chat
-        |> Ash.Changeset.for_create(
-          :create,
-          %{note: ""},
-          actor: actor
-        )
-        |> Ash.create!(actor: actor)
+      chat = create_generation_chat!(actor)
 
       {:ok, _user_message} = Threads.add_message_to_end(chat, :user, "hello", actor: actor)
 
@@ -192,14 +179,7 @@ defmodule IntellectualClubWeb.Bff.ChatPollTest do
       %{user: actor, password: password} = user_fixture()
       conn = sign_in_conn(conn, actor.username, password)
 
-      chat =
-        Chat
-        |> Ash.Changeset.for_create(
-          :create,
-          %{note: ""},
-          actor: actor
-        )
-        |> Ash.create!(actor: actor)
+      chat = create_generation_chat!(actor)
 
       {:ok, user_message} = Threads.add_message_to_end(chat, :user, "hello", actor: actor)
 

@@ -2242,7 +2242,7 @@ defmodule IntellectualClub.Chat.SubagentLifecycleTest do
   # Two fork calls in one provider response that carries reasoning details and
   # interaction steps, as Gemini-style providers return them.
   defp parallel_fork_parent!(actor, sibling_task, selected_task) do
-    chat = create_chat!(actor)
+    chat = create_generation_chat!(actor)
     tool_instance = create_tool_instance!(actor, type: "native-agent-management")
     create_tool_function!(actor, tool_instance, name: "fork", parameters_schema: %{})
     create_chat_tool_binding!(actor, chat, tool_instance)

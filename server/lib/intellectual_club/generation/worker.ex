@@ -1457,7 +1457,6 @@ defmodule IntellectualClub.Generation.Worker do
   # At most one image-rejection retry per run of the generation (see
   # `initial_retry_state/2`): a repeated rejection is not an image problem the
   # facts could fix, and must not blame more images.
-  # Without a configuration (demo) there are no facts to record.
   defp maybe_retry_rejected_images(state, error_text, meta) do
     configuration_id = Map.get(state.context, :llm_configuration_id)
     sent = current_sent_images(state)

@@ -833,6 +833,13 @@ defmodule IntellectualClub.Chat.Chat do
       change({DeleteChatSharesOnAccessBoundaryChange, []})
     end
 
+    update :restore_bot_default do
+      accept([])
+      require_atomic?(false)
+      change(&DefaultLlmConfiguration.restore_bot_default/2)
+      change({DeleteChatSharesOnAccessBoundaryChange, []})
+    end
+
     update :set_last_message do
       accept([:last_message_id])
       require_atomic?(false)

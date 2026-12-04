@@ -3,6 +3,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationFlow do
   BFF orchestration for chat generation endpoints.
   """
 
+  alias IntellectualClub.Generation.Context.ConfigurationRequiredError
   alias IntellectualClub.Chat.Branching
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatDraft
@@ -33,6 +34,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationFlow do
          upload_policy = ChatUploadPolicy.load_for_chat(chat_id, actor),
          {:ok, prepared_uploads} <- ChatAttachments.parse_prepared_uploads(params),
          :ok <- validate_send_payload(content, prepared_uploads),
+         :ok <- require_selected_configuration(chat),
          {:ok, context} <-
            prepare_user_generation_with_attachments(
              chat_id,
@@ -49,6 +51,11 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationFlow do
       {:ok, branch_generation_payload(chat_id, context, actor)}
     end
   end
+
+  defp require_selected_configuration(%Chat{llm_configuration_id: nil}),
+    do: {:error, %ConfigurationRequiredError{}}
+
+  defp require_selected_configuration(%Chat{}), do: :ok
 
   defp publish_accepted_draft(chat_id, actor, params) do
     if is_integer(params["draft_revision"]) or List.wrap(params["draft_attachments"]) != [] do
@@ -75,6 +82,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationFlow do
 
     with {:ok, chat} <- ChatAccess.fetch_owned_chat(chat_id, actor),
          :ok <- ChatAccess.ensure_append_only(chat, params),
+         :ok <- require_selected_configuration(chat),
          generation_opts =
            if(ChatForkContext.linked?(chat),
              do: Keyword.delete(generation_opts, :parent_id),
@@ -450,6 +458,10 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationFlow do
       case GenerationSupervisor.start_generation(target.id, actor: actor) do
         {:ok, context} ->
           {:ok, context}
+
+        {:error, %ConfigurationRequiredError{}} = error ->
+          cleanup_branch_target_chat(target, actor)
+          error
 
         {:error, reason} ->
           cleanup_branch_target_chat(target, actor)

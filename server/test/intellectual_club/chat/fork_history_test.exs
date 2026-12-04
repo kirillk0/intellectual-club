@@ -298,7 +298,12 @@ defmodule IntellectualClub.Chat.ForkHistoryTest do
       actor: actor
     } do
       source = create_fork_source!(actor)
-      child = create_fork_child!(actor, source)
+
+      child =
+        create_fork_child!(actor, source,
+          attrs: %{llm_configuration_id: create_configuration!(actor).id}
+        )
+
       assert {:ok, preparation} = Context.prepare(child.id, actor: actor)
       assert preparation.parent_id == nil
       assert Enum.any?(preparation.context.history, &(&1.content =~ "Parent completed response"))

@@ -61,7 +61,7 @@ defmodule IntellectualClub.SubagentFixtures do
   """
   def create_parent_call!(actor, primitive, args, opts \\ []) do
     user_prompt = Keyword.get(opts, :user_prompt, "Run subagent")
-    chat = create_chat!(actor, Keyword.get(opts, :chat, %{}))
+    chat = create_generation_chat!(actor, Keyword.get(opts, :chat, %{}))
 
     tool_instance =
       create_tool_instance!(

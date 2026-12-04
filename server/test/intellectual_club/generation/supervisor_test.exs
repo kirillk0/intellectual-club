@@ -153,7 +153,7 @@ defmodule IntellectualClub.Generation.SupervisorTest do
   describe "orphans and prepared generations" do
     test "a prepared generation preserves neighboring workers and orphans" do
       %{user: actor} = user_fixture()
-      chat = create_empty_chat!(actor)
+      chat = create_empty_chat!(actor, llm_configuration_id: create_configuration!(actor).id)
       {:ok, user_message} = Threads.add_message_to_end(chat, :user, "Prepared", actor: actor)
       attrs = %{parent_id: user_message.id, token_count: 0}
       target_message = create_generating_message!(actor, chat, attrs)
@@ -354,7 +354,7 @@ defmodule IntellectualClub.Generation.SupervisorTest do
   describe "retry_from_step/3" do
     test "retrying a completed branch preserves another active worker" do
       %{user: actor} = user_fixture()
-      chat = create_empty_chat!(actor)
+      chat = create_empty_chat!(actor, llm_configuration_id: create_configuration!(actor).id)
       {:ok, _input} = Threads.add_message_to_end(chat, :user, "Retry this", actor: actor)
       {:ok, message} = Threads.add_message_to_end(chat, :assistant, "Original", actor: actor)
 
@@ -401,7 +401,7 @@ defmodule IntellectualClub.Generation.SupervisorTest do
 
     test "retrying an ancestor of an active generation leaves its steps and worker untouched" do
       %{user: actor} = user_fixture()
-      chat = create_empty_chat!(actor)
+      chat = create_empty_chat!(actor, llm_configuration_id: create_configuration!(actor).id)
       {:ok, message} = Threads.add_message_to_end(chat, :assistant, "Original", actor: actor)
 
       step =
@@ -435,7 +435,7 @@ defmodule IntellectualClub.Generation.SupervisorTest do
 
     test "a step disappearing before cleanup preflight cannot publish a retry fence" do
       %{user: actor} = user_fixture()
-      chat = create_empty_chat!(actor)
+      chat = create_empty_chat!(actor, llm_configuration_id: create_configuration!(actor).id)
       {:ok, _input} = Threads.add_message_to_end(chat, :user, "Reply briefly", actor: actor)
 
       {:ok, message} =

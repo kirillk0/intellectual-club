@@ -347,7 +347,7 @@ defmodule IntellectualClub.Chat.QueuedSteeringQuarantineTest do
   end
 
   defp create_generation!(actor, attrs \\ %{}) do
-    chat = create_chat!(actor, attrs)
+    chat = create_generation_chat!(actor, attrs)
     {chat, create_generating_message!(actor, chat, user_text: "Question")}
   end
 

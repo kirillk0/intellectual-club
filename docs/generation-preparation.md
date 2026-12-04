@@ -21,6 +21,7 @@ boundary, not retroactively. See [Bot sharing and chat overrides](chat-data-api.
 `publish!/2` locks the owned chat and checks:
 
 - the same actor, chat and selected parent identify the draft;
+- the selected configuration still matches the prepared request;
 - the active leaf still equals the leaf observed at preparation;
 - the pending user contents and other publication intent still match the draft;
 - a non-null selected parent still exists and belongs to this chat.
@@ -78,6 +79,10 @@ fence. Pending media and native request images retain their protected fallback s
 image publication side effects remain inside the existing safe boundary.
 
 ## Pinned configuration
+
+Deleting a selected configuration restores the bot default when the chat owner can access it.
+Otherwise the selector stays empty. New turns and manual retries require a selected
+configuration. Pending follow-ups pause until the user selects one and sends the next message.
 
 A generation pins the chat configuration observed at preparation: the assistant
 message stores its `llm_configuration_id`, and the step request stores the model,

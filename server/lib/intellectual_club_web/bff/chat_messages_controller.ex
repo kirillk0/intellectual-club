@@ -8,6 +8,7 @@ defmodule IntellectualClubWeb.Bff.ChatMessagesController do
   require Ash.Query
   require Logger
 
+  alias IntellectualClub.Generation.Context.ConfigurationRequiredError
   alias IntellectualClub.Chat.ContentFiles
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatMessage
@@ -212,6 +213,9 @@ defmodule IntellectualClubWeb.Bff.ChatMessagesController do
             |> put_status(:unprocessable_entity)
             |> json(%{error: "Step request payload is unavailable."})
 
+          {:error, %ConfigurationRequiredError{} = error} ->
+            ChatAccess.render_error(conn, error)
+
           {:error, :configuration_not_found} ->
             conn
             |> put_status(:not_found)
@@ -277,6 +281,9 @@ defmodule IntellectualClubWeb.Bff.ChatMessagesController do
             conn
             |> put_status(:unprocessable_entity)
             |> json(%{error: "Step request payload is unavailable."})
+
+          {:error, %ConfigurationRequiredError{} = error} ->
+            ChatAccess.render_error(conn, error)
 
           {:error, :configuration_not_found} ->
             conn

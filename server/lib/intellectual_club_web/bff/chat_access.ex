@@ -6,6 +6,7 @@ defmodule IntellectualClubWeb.Bff.ChatAccess do
   import Phoenix.Controller, only: [json: 2]
   import Plug.Conn, only: [put_status: 2]
 
+  alias IntellectualClub.Generation.Context.ConfigurationRequiredError
   alias IntellectualClub.Chat.Chat
 
   require Ash.Query
@@ -57,6 +58,12 @@ defmodule IntellectualClubWeb.Bff.ChatAccess do
     else
       :ok
     end
+  end
+
+  def render_error(conn, %ConfigurationRequiredError{} = error) do
+    conn
+    |> put_status(:unprocessable_entity)
+    |> json(%{code: "configuration_required", error: Exception.message(error)})
   end
 
   def render_error(conn, :fork_history_read_only) do

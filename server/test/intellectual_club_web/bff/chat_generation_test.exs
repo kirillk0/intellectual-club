@@ -14,11 +14,39 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationTest do
   alias IntellectualClub.Llm.LlmProvider
 
   describe "POST /api/bff/chat-generation/:id/send" do
+    test "send and generate require a selected configuration and preserve the draft", %{
+      conn: conn
+    } do
+      %{user: actor} = fixture = user_fixture()
+      conn = sign_in_conn(conn, fixture)
+      chat = create_empty_chat!(actor)
+      draft_path = "/api/bff/chat-drafts/#{chat.id}"
+      conn |> put(draft_path, %{text: "pending", expected_revision: 0}) |> json_response(200)
+
+      for {action, params} <- [
+            {"send", %{content: "pending", draft_revision: 1}},
+            {"generate", %{}}
+          ] do
+        assert %{
+                 "code" => "configuration_required",
+                 "error" => "Select a configuration for this chat before starting generation."
+               } =
+                 conn
+                 |> post("/api/bff/chat-generation/#{chat.id}/#{action}", params)
+                 |> json_response(422)
+      end
+
+      assert Threads.all_messages(chat.id, actor) == []
+
+      assert %{"draft" => %{"text" => "pending", "revision" => 1}} =
+               conn |> get(draft_path) |> json_response(200)
+    end
+
     test "sends a saved attachment without text and consumes its draft", %{conn: conn} do
       %{user: actor} = fixture = user_fixture()
       conn = sign_in_conn(conn, fixture)
       bot = create_artifact_bot!(actor, "Draft files")
-      chat = create_chat!(actor, bot_id: bot.id)
+      chat = create_generation_chat!(actor, bot_id: bot.id)
 
       attachment =
         create_chat_draft_attachment!(actor, chat.id, %{payload: "original", compressed: "small"})
@@ -40,7 +68,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationTest do
     } do
       %{user: actor} = fixture = user_fixture()
       conn = sign_in_conn(conn, fixture)
-      chat = create_chat!(actor)
+      chat = create_generation_chat!(actor)
       path = "/api/bff/chat-drafts/#{chat.id}"
       assert conn |> put(path, %{text: "submitted", expected_revision: 0}) |> json_response(200)
 
@@ -79,7 +107,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationTest do
       %{user: actor, password: password} = user_fixture()
       conn = sign_in_conn(conn, actor.username, password)
 
-      chat = create_chat!(actor)
+      chat = create_generation_chat!(actor)
       whitespace = "   "
 
       conn = post(conn, ~p"/api/bff/chat-generation/#{chat.id}/send", %{"content" => whitespace})
@@ -129,7 +157,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationTest do
       conn = sign_in_conn(conn, actor.username, password)
 
       bot = create_artifact_bot!(actor, "File bot")
-      chat = create_chat!(actor, bot_id: bot.id)
+      chat = create_generation_chat!(actor, bot_id: bot.id)
       upload = temp_upload("attached.png", "image/png", png_1x1())
 
       conn =
@@ -165,7 +193,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationTest do
       conn = sign_in_conn(conn, actor.username, password)
 
       bot = create_artifact_bot!(actor, "Chunk send bot")
-      chat = create_chat!(actor, bot_id: bot.id)
+      chat = create_generation_chat!(actor, bot_id: bot.id)
 
       upload =
         upload_text_attachment!(
@@ -217,7 +245,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationTest do
       %{user: actor, password: password} = user_fixture()
       conn = sign_in_conn(conn, actor.username, password)
 
-      chat = create_chat!(actor)
+      chat = create_generation_chat!(actor)
       upload = temp_upload("attached.txt", "text/plain", "hello")
 
       conn =
@@ -265,7 +293,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationTest do
       %{user: actor, password: password} = user_fixture()
       conn = sign_in_conn(conn, actor.username, password)
 
-      chat = create_chat!(actor)
+      chat = create_generation_chat!(actor)
 
       tool =
         create_tool_instance!(actor,
@@ -360,7 +388,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationTest do
       bot =
         create_artifact_bot!(actor, "Small limit bot", max_file_size_bytes: 4)
 
-      chat = create_chat!(actor, bot_id: bot.id)
+      chat = create_generation_chat!(actor, bot_id: bot.id)
       upload = temp_upload("attached.txt", "text/plain", "hello")
 
       conn =
@@ -381,7 +409,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationTest do
       %{user: actor, password: password} = user_fixture()
       conn = sign_in_conn(conn, actor.username, password)
 
-      chat = create_chat!(actor)
+      chat = create_generation_chat!(actor)
       {:ok, root} = Threads.add_message(chat, :user, "Root", actor: actor, parent_id: nil)
 
       {:ok, assistant} =
@@ -423,7 +451,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationTest do
       conn = sign_in_conn(conn, actor.username, password)
 
       bot = create_artifact_bot!(actor, "Copy bot")
-      chat = create_chat!(actor, bot_id: bot.id)
+      chat = create_generation_chat!(actor, bot_id: bot.id)
 
       original_file =
         create_file!(filename: "spec.txt", mime_type: "text/plain", payload: "copied attachment")
@@ -493,7 +521,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationTest do
       %{user: actor, password: password} = user_fixture()
       conn = sign_in_conn(conn, actor.username, password)
 
-      chat = create_chat!(actor)
+      chat = create_generation_chat!(actor)
       {:ok, root} = Threads.add_message(chat, :user, "Root", actor: actor, parent_id: nil)
 
       {:ok, assistant} =
@@ -540,14 +568,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationTest do
       %{user: actor, password: password} = user_fixture()
       conn = sign_in_conn(conn, actor.username, password)
 
-      chat =
-        Chat
-        |> Ash.Changeset.for_create(
-          :create,
-          %{note: ""},
-          actor: actor
-        )
-        |> Ash.create!(actor: actor)
+      chat = create_generation_chat!(actor)
 
       {:ok, user_message} = Threads.add_message_to_end(chat, :user, "Question", actor: actor)
 
@@ -583,14 +604,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationTest do
       %{user: actor, password: password} = user_fixture()
       conn = sign_in_conn(conn, actor.username, password)
 
-      chat =
-        Chat
-        |> Ash.Changeset.for_create(
-          :create,
-          %{note: ""},
-          actor: actor
-        )
-        |> Ash.create!(actor: actor)
+      chat = create_generation_chat!(actor)
 
       {:ok, root_assistant} =
         Threads.add_message(chat, :assistant, "First root answer",
@@ -692,7 +706,13 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationTest do
       conn = sign_in_conn(conn, actor.username, password)
 
       bot = create_artifact_bot!(actor, "User branch bot", max_file_size_bytes: 500 * 1024 * 1024)
-      source = create_empty_chat!(actor, bot_id: bot.id)
+
+      source =
+        create_empty_chat!(actor,
+          llm_configuration_id: create_configuration!(actor).id,
+          bot_id: bot.id
+        )
+
       block = create_knowledge_block!(actor, name: "Branch block", content: "Knowledge")
       tool = create_tool_instance!(actor, type: "native-agent-management")
 

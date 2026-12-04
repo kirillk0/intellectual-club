@@ -243,6 +243,7 @@ defmodule IntellectualClub.Llm.LlmConfiguration do
     destroy :destroy do
       primary?(true)
       require_atomic?(false)
+      change(&IntellectualClub.Chat.DefaultLlmConfiguration.restore_before_destroy/2)
       change(cascade_destroy(:tag_bindings, after_action?: false))
     end
 

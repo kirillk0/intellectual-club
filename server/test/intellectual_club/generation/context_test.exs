@@ -248,7 +248,7 @@ defmodule IntellectualClub.Generation.ContextTest do
 
     test "builds the context up to the selected parent when parent_id is given" do
       %{user: actor} = user_fixture()
-      chat = create_chat!(actor)
+      chat = create_generation_chat!(actor)
       {:ok, root} = Threads.add_message_to_end(chat, :user, "Root", actor: actor)
 
       {:ok, assistant_a} =
@@ -308,7 +308,7 @@ defmodule IntellectualClub.Generation.ContextTest do
 
     test "reads history steps without their raw request and response payloads" do
       %{user: actor} = user_fixture()
-      chat = create_chat!(actor)
+      chat = create_generation_chat!(actor)
       {:ok, _root} = Threads.add_message_to_end(chat, :user, "hello", actor: actor)
       {:ok, assistant} = Threads.add_message_to_end(chat, :assistant, "answer", actor: actor)
 
@@ -333,7 +333,7 @@ defmodule IntellectualClub.Generation.ContextTest do
 
     test "the demo provider turns the built request into one persisted final answer" do
       %{user: actor} = user_fixture()
-      chat = create_chat!(actor)
+      chat = create_generation_chat!(actor)
       Phoenix.PubSub.subscribe(IntellectualClub.PubSub, "chat:#{chat.id}")
       {:ok, _user_message} = Threads.add_message_to_end(chat, :user, "Hello", actor: actor)
 
@@ -397,7 +397,7 @@ defmodule IntellectualClub.Generation.ContextTest do
       bot = create_bot!(actor, history_mode: :agent)
       bind_bot_block!(actor, bot, second_block, 20)
       bind_bot_block!(actor, bot, first_block, 10)
-      chat = create_chat!(actor, bot_id: bot.id)
+      chat = create_generation_chat!(actor, bot_id: bot.id)
       {:ok, _} = Threads.add_message_to_end(chat, :user, "First question", actor: actor)
       {:ok, _} = Threads.add_message_to_end(chat, :user, "Second question", actor: actor)
 
@@ -455,7 +455,7 @@ defmodule IntellectualClub.Generation.ContextTest do
         )
 
       custom = chat_with_input!(member, %{bot_id: bot.id}, "Use reference")
-      inheriting = create_chat!(member, bot_id: bot.id)
+      inheriting = create_generation_chat!(member, bot_id: bot.id)
 
       assert Context.prompt_snapshot!(custom.id, actor: member).prompt_blocks == []
       pin = %{kind: "bot_block", binding_id: binding.id, enabled: true}
@@ -995,7 +995,7 @@ defmodule IntellectualClub.Generation.ContextTest do
       mine = search_tool!(member, "My lookup", "chooser")
       mine_binding = bind_tool!(member, :user, bot, mine, %{})
       custom = chat_with_input!(member, %{bot_id: bot.id}, "Choose")
-      inheriting = create_chat!(member, bot_id: bot.id)
+      inheriting = create_generation_chat!(member, bot_id: bot.id)
 
       turn_on = %{kind: "bot_tool", binding_id: base_binding.id, enabled: true}
       turn_off = %{kind: "personal_tool", binding_id: mine_binding.id, enabled: false}
@@ -1418,7 +1418,7 @@ defmodule IntellectualClub.Generation.ContextTest do
   end
 
   defp chat_with_input!(actor, attrs, text) do
-    chat = create_chat!(actor, attrs)
+    chat = create_generation_chat!(actor, attrs)
     {:ok, _message} = Threads.add_message_to_end(chat, :user, text, actor: actor)
     chat
   end
@@ -1530,7 +1530,7 @@ defmodule IntellectualClub.Generation.ContextTest do
           %{bot_id: bot.id}
       end
 
-    chat = create_chat!(actor, chat_attrs)
+    chat = create_generation_chat!(actor, chat_attrs)
 
     for {{:chat, _kind, _alias, attrs}, tool} <- chat_specs do
       bind_tool!(actor, :chat, chat, tool, attrs)

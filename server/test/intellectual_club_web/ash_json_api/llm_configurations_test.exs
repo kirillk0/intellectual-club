@@ -229,6 +229,35 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmConfigurationsTest do
   end
 
   describe "DELETE /api/ash/llm-configurations/:id" do
+    test "replaces only the deleted selection with a bot default accessible to each chat owner" do
+      %{user: owner} = user_fixture()
+      %{user: member} = user_fixture()
+      %{group: group} = user_group_fixture(%{users: [owner, member]})
+      deleted = create_configuration!(owner)
+      default = create_configuration!(owner)
+      share_configuration!(owner, deleted, group)
+
+      bot = create_bot!(owner, default_llm_configuration_id: default.id)
+      share_bot!(owner, bot, group)
+      own_chat = create_chat!(owner, bot_id: bot.id, llm_configuration_id: deleted.id)
+      restricted = create_chat!(member, bot_id: bot.id, llm_configuration_id: deleted.id)
+      empty = create_empty_chat!(owner, bot_id: bot.id)
+      other = create_configuration!(owner)
+      unaffected = create_chat!(owner, bot_id: bot.id, llm_configuration_id: other.id)
+
+      member_default = create_configuration!(member)
+      member_bot = create_bot!(member, default_llm_configuration_id: member_default.id)
+      shared = create_chat!(member, bot_id: member_bot.id, llm_configuration_id: deleted.id)
+
+      Ash.destroy!(deleted, actor: owner)
+
+      assert Ash.get!(Chat, own_chat.id, actor: owner).llm_configuration_id == default.id
+      assert Ash.get!(Chat, shared.id, actor: member).llm_configuration_id == member_default.id
+      assert Ash.get!(Chat, restricted.id, actor: member).llm_configuration_id == nil
+      assert Ash.get!(Chat, empty.id, actor: owner).llm_configuration_id == nil
+      assert Ash.get!(Chat, unaffected.id, actor: owner).llm_configuration_id == other.id
+    end
+
     test "removes dependent bindings and clears chat and message references" do
       %{user: actor} = owner = user_fixture()
       configuration = create_configuration!(actor)
@@ -245,7 +274,7 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmConfigurationsTest do
       )
 
       bot = create_bot!(actor, default_llm_configuration_id: configuration.id)
-      chat = create_chat!(actor, llm_configuration_id: configuration.id)
+      chat = create_chat!(actor, bot_id: bot.id, llm_configuration_id: configuration.id)
       message = create_message!(actor, chat, llm_configuration_id: configuration.id)
 
       delete!(owner, "/api/ash/llm-configurations/#{configuration.id}")

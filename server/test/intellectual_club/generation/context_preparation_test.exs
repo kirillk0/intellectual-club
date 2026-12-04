@@ -153,6 +153,20 @@ defmodule IntellectualClub.Generation.ContextPreparationTest do
   end
 
   describe "publish!/2 consistency checks" do
+    test "a deleted configuration invalidates the prepared request before publication" do
+      %{user: actor} = user_fixture()
+      configuration = create_configuration!(actor)
+      {chat, _root} = chat!(actor, llm_configuration_id: configuration.id)
+      assert {:ok, preparation} = Context.prepare(chat.id, actor: actor)
+      Ash.destroy!(configuration, actor: actor)
+      assert_raise StalePreparationError, fn -> Context.publish!(preparation, actor: actor) end
+
+      assert {:error, %Context.ConfigurationRequiredError{}} =
+               Context.prepare(chat.id, actor: actor)
+
+      assert length(messages(chat.id, actor)) == 1
+    end
+
     test "rejects a changed pending publication intent" do
       %{user: actor} = user_fixture()
       {chat, _root} = chat!(actor)
@@ -330,9 +344,7 @@ defmodule IntellectualClub.Generation.ContextPreparationTest do
       |> Ash.update!(actor: actor)
 
       chat
-      |> Ash.Changeset.for_update(:update, %{llm_configuration_id: nil, note: "Changed settings"},
-        actor: actor
-      )
+      |> Ash.Changeset.for_update(:update, %{note: "Changed settings"}, actor: actor)
       |> Ash.update!(actor: actor)
 
       context = publish_snapshot!(preparation, actor)
@@ -376,10 +388,22 @@ defmodule IntellectualClub.Generation.ContextPreparationTest do
   end
 
   describe "prepare_retry/2" do
+    test "manual retry requires a selected chat configuration even when its message is pinned" do
+      %{user: actor} = user_fixture()
+      configuration = create_configuration!(actor)
+      chat = create_empty_chat!(actor)
+
+      {message, _steps} =
+        retryable_message!(actor, chat, :error, 1, llm_configuration_id: configuration.id)
+
+      assert {:error, %Context.ConfigurationRequiredError{}} =
+               Context.prepare_retry(message.id, actor: actor)
+    end
+
     for {selection, status, expected_sequence} <- [{:last, :error, 3}, {:requested, :done, 2}] do
       test "selects the #{selection} step and reads only its bounded request window" do
         %{user: actor} = user_fixture()
-        chat = create_chat!(actor)
+        chat = create_generation_chat!(actor)
         {message, steps} = retryable_message!(actor, chat, unquote(status), 3)
         step = Enum.at(steps, unquote(expected_sequence) - 1)
 
@@ -402,7 +426,7 @@ defmodule IntellectualClub.Generation.ContextPreparationTest do
 
     test "reconstructs a patch step without hydrating or rewriting either step" do
       %{user: actor} = user_fixture()
-      chat = create_chat!(actor)
+      chat = create_generation_chat!(actor)
       {message, [first]} = retryable_message!(actor, chat, :error, 1)
       base = StepRequests.request_for_step!(first.id, actor: actor)
       request = Map.put(base, "temperature", 0.75)
@@ -561,7 +585,7 @@ defmodule IntellectualClub.Generation.ContextPreparationTest do
   end
 
   defp chat!(actor, attrs \\ []) do
-    chat = create_chat!(actor, attrs)
+    chat = create_generation_chat!(actor, attrs)
     {:ok, root} = Threads.add_message_to_end(chat, :user, "Question", actor: actor)
     {chat, root}
   end

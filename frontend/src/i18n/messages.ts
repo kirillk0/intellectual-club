@@ -1233,6 +1233,7 @@ export const ruMessages: Record<string, string> = {
   'Zoom out': 'Уменьшить',
   'XHigh': 'Сверхвысокое',
   'Branch options': 'Параметры ветки',
+  'Select a configuration for this chat before starting generation.': 'Выберите конфигурацию чата перед запуском генерации.',
   'Configuration is invalid or not accessible.': 'Конфигурация указана неверно или недоступна.',
   'Current response is being generated with {label}. The selected configuration applies to the next message.':
     'Текущий ответ генерируется с {label}. Выбранная конфигурация будет использована для следующего сообщения.',

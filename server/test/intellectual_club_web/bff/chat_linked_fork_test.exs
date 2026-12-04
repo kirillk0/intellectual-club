@@ -312,6 +312,8 @@ defmodule IntellectualClubWeb.Bff.ChatLinkedForkTest do
   end
 
   test "direct follow-up send is not treated as a history mutation", f do
+    update_record!(f.actor, f.child, %{llm_configuration_id: create_configuration!(f.actor).id})
+
     payload =
       f.conn
       |> post(~p"/api/bff/chat-generation/#{f.child.id}/send", %{content: "another follow-up"})

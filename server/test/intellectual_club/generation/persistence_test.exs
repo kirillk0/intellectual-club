@@ -1591,7 +1591,9 @@ defmodule IntellectualClub.Generation.PersistenceTest do
 
     test "retrying a step promotes trailing steering into the retried provider request" do
       %{user: actor} = user_fixture()
-      assistant_message = create_generating_assistant_message!(actor)
+
+      assistant_message =
+        create_generating_message!(actor, create_generation_chat!(actor), token_count: 0)
 
       raw_request = %{
         "messages" => [%{"role" => "user", "content" => "Original request"}]

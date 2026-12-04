@@ -5,6 +5,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationController do
 
   use IntellectualClubWeb, :controller
 
+  alias IntellectualClub.Generation.Context.ConfigurationRequiredError
   alias IntellectualClubWeb.Bff.ChatAccess
   alias IntellectualClubWeb.Bff.ChatGenerationFlow
   alias IntellectualClubWeb.Bff.ChatParams
@@ -26,6 +27,9 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationController do
 
         {:error, :not_found} ->
           ChatAccess.render_error(conn, :not_found)
+
+        {:error, %ConfigurationRequiredError{} = error} ->
+          ChatAccess.render_error(conn, error)
 
         {:error, :queue_not_empty} ->
           render_queue_not_empty(conn)
@@ -60,6 +64,9 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationController do
           json(conn, payload)
 
         {:error, error} when error in [:forbidden, :not_found, :fork_history_read_only] ->
+          ChatAccess.render_error(conn, error)
+
+        {:error, %ConfigurationRequiredError{} = error} ->
           ChatAccess.render_error(conn, error)
 
         {:error, :queue_not_empty} ->

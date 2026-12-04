@@ -18,6 +18,26 @@ defmodule IntellectualClub.Generation.QueueCoordinatorTest do
   alias IntellectualClub.Test.GenerationRuntime.Barrier
 
   describe "follow-up delivery" do
+    test "keeps the queued input blocked until the owner selects a configuration and retries" do
+      %{user: actor} = user_fixture()
+      chat = create_empty_chat!(actor)
+
+      assert {:ok, queued} =
+               QueuedMessages.enqueue_follow_up(chat.id, %{content: "Still queued"}, actor)
+
+      assert {:blocked, :configuration_required} = QueueCoordinator.prepare_next(chat.id)
+
+      assert {:ok,
+              %{status: :blocked, blocked_reason: "configuration_required", user_message_id: nil}} =
+               QueuedMessages.get(queued.id, actor)
+
+      config = create_configuration!(actor)
+      Ash.update!(chat, %{llm_configuration_id: config.id}, action: :update, actor: actor)
+      assert {:ok, _pending} = QueuedMessages.send_next(queued.id, actor)
+      assert {:ok, %{llm_configuration_id: id}} = QueueCoordinator.prepare_next(chat.id)
+      assert id == config.id
+    end
+
     test "atomically delivers a follow-up and transfers its file into canonical contents" do
       %{user: actor} = user_fixture()
       {chat, _root, anchor} = create_chat_with_anchor!(actor)
@@ -995,7 +1015,7 @@ defmodule IntellectualClub.Generation.QueueCoordinatorTest do
 
   # A chat with a finished user/assistant exchange the queue anchors to.
   defp create_chat_with_anchor!(actor, configuration_id \\ nil) do
-    chat = create_chat!(actor, maybe_configuration(%{}, configuration_id))
+    chat = create_generation_chat!(actor, maybe_configuration(%{}, configuration_id))
     {:ok, root} = Threads.add_message_to_end(chat, :user, "Question", actor: actor)
     {:ok, anchor} = Threads.add_message_to_end(chat, :assistant, "Answer", actor: actor)
     {chat, root, anchor}
