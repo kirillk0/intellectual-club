@@ -183,6 +183,35 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.SessionTest do
     assert beta_headers_for(agent) == [["responses_websockets=2026-02-06"]]
   end
 
+  test "keepalives and empty updates cannot keep a stalled response open" do
+    noise = [
+      {:ping, "keepalive"},
+      {:pong, ""},
+      {:text, Jason.encode!(%{"type" => "response.in_progress"})},
+      {:text, Jason.encode!(text_delta(""))}
+    ]
+
+    batches = List.duplicate(noise, 12) ++ [[{:text, Jason.encode!(completed_event("late"))}]]
+    {base_url, _agent} = start_wss_server!([{:paced, 150, batches}])
+    events = run_session_and_capture_events!(base_url, [%{"input" => []}], 1_500)
+
+    assert_received {:pong, _, "keepalive"}
+    assert {:response_error, %{error_kind: "timeout", retryable: true}} = List.last(events)
+  end
+
+  test "output deltas renew the timeout throughout a long response" do
+    delta = {:text, Jason.encode!(text_delta("x"))}
+    batches = List.duplicate([delta], 12) ++ [[{:text, Jason.encode!(completed_event("long"))}]]
+    {base_url, _agent} = start_wss_server!([{:paced, 150, batches}])
+    events = run_session_and_capture_events!(base_url, [%{"input" => []}], 1_500)
+
+    assert {:response_complete, %{raw_response: %{"id" => "long", "output" => [message]}}} =
+             List.last(events)
+
+    assert [%{"text" => text}] = message["content"]
+    assert text == String.duplicate("x", 12)
+  end
+
   test "successful follow-up over same session sends previous_response_id and delta input" do
     input = [
       %{
@@ -740,6 +769,16 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.SessionTest do
     refute_receive {:provider_event, {:trace, {:set_step_raw_request, _}}}, 0
   end
 
+  defp text_delta(text) do
+    %{
+      "type" => "response.output_text.delta",
+      "item_id" => "msg_1",
+      "output_index" => 0,
+      "content_index" => 0,
+      "delta" => text
+    }
+  end
+
   defp completed_event(id) do
     %{
       "type" => "response.completed",
@@ -756,7 +795,8 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.SessionTest do
     }
   end
 
-  defp run_session_and_capture_events!(base_url, payloads) when is_list(payloads) do
+  defp run_session_and_capture_events!(base_url, payloads, timeout_ms \\ provider_deadline_ms())
+       when is_list(payloads) do
     parent = self()
     session = start_supervised!({Session, %{provider_type: "responses_wss"}})
 
@@ -768,7 +808,7 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.SessionTest do
             base_url: base_url,
             api_key: "test-key",
             request_payload: payload,
-            timeout_ms: provider_deadline_ms(),
+            timeout_ms: timeout_ms,
             connect_timeout_ms: provider_deadline_ms(),
             provider: "responses_wss"
           },
@@ -885,12 +925,20 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.SessionTest do
             messages = Enum.map(frames, fn frame -> {:text, Jason.encode!(frame)} end)
             {:stop, :normal, {code, reason}, messages, state}
 
+          {:paced, interval, batches} ->
+            handle_info({:paced, interval, batches}, state)
+
           frames when is_list(frames) ->
             {:push, Enum.map(frames, fn frame -> {:text, Jason.encode!(frame)} end), state}
         end
       end
 
       @impl true
+      def handle_info({:paced, interval, [frames | rest]}, state) do
+        if rest != [], do: Process.send_after(self(), {:paced, interval, rest}, interval)
+        {:push, frames, state}
+      end
+
       def handle_info({:ping, payload}, state), do: {:push, {:ping, payload}, state}
       def handle_info(:close, state), do: {:stop, :normal, state}
       def handle_info(_message, state), do: {:ok, state}

@@ -494,7 +494,9 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.Session do
   end
 
   defp receive_response(connection, logical_request, provider, timeout_ms, emit) do
-    stream_state = StreamEvents.new_state()
+    stream_state =
+      Map.put(StreamEvents.new_state(), :last_output_at, System.monotonic_time(:millisecond))
+
     key = {__MODULE__, make_ref()}
     Process.delete(key)
 
@@ -555,7 +557,7 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.Session do
   end
 
   defp receive_frames(connection, stream_state, logical_request, timeout_ms, emit) do
-    result = receive_socket(connection.conn, timeout_ms)
+    result = receive_response_socket(connection.conn, timeout_ms, stream_state.last_output_at)
 
     case process_socket_result(result, connection, stream_state, logical_request, emit) do
       {:ok, connection, %{done?: false} = stream_state} ->
@@ -563,6 +565,19 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.Session do
 
       terminal ->
         terminal
+    end
+  end
+
+  defp receive_response_socket(conn, :infinity, _last_output_at),
+    do: receive_socket(conn, :infinity)
+
+  defp receive_response_socket(conn, timeout_ms, last_output_at) do
+    remaining = last_output_at + timeout_ms - System.monotonic_time(:millisecond)
+
+    if remaining > 0 do
+      receive_socket(conn, remaining)
+    else
+      {:error, conn, :timeout, []}
     end
   end
 
@@ -637,6 +652,11 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.Session do
     case Jason.decode(text) do
       {:ok, %{} = event} ->
         stream_state =
+          if response_part?(event),
+            do: %{stream_state | last_output_at: System.monotonic_time(:millisecond)},
+            else: stream_state
+
+        stream_state =
           stream_state
           |> Map.put(:response_started?, true)
           |> StreamEvents.handle_event(event, logical_request, emit)
@@ -706,6 +726,28 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.Session do
 
     {:error, connection, error_meta}
   end
+
+  defp response_part?(%{"type" => "response." <> type} = event) do
+    cond do
+      String.ends_with?(type, ".delta") ->
+        match?(<<_, _::binary>>, event["delta"])
+
+      String.ends_with?(type, [".added", ".done"]) ->
+        Enum.any?(~w(item part annotation), &match?(%{"type" => _}, event[&1])) or
+          Enum.any?(
+            ~w(text refusal arguments input transcript code),
+            &match?(<<_, _::binary>>, event[&1])
+          )
+
+      type == "image_generation_call.partial_image" ->
+        match?(<<_, _::binary>>, event["partial_image_b64"])
+
+      true ->
+        false
+    end
+  end
+
+  defp response_part?(_event), do: false
 
   defp send_control_frame(%{conn: conn, websocket: websocket, ref: ref} = connection, frame) do
     case Mint.WebSocket.encode(websocket, frame) do

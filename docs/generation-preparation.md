@@ -97,6 +97,11 @@ configuration (`Chat.GenerationConfiguration`). Tool compaction keeps the runnin
 turn's pinned model, prompt and tools. A manual checkpoint waits for the next turn;
 that turn and queued follow-ups follow the current chat selection.
 
+For Responses over WebSocket, the configuration's `timeout_seconds` limits the
+wait for the first output and the gap between subsequent parts, including reasoning
+and tool-call arguments. A stream of pings, status events or empty deltas will
+time out if the provider stops sending output.
+
 ## Provider HTTP headers
 
 The provider owner can set custom HTTP headers in the provider settings, for example
