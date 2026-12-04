@@ -103,7 +103,7 @@
         {{ translate('Loading attachment…') }}
       </div>
       <div v-else-if="errorText" class="error-text attachment-preview-state">{{ errorText }}</div>
-      <div v-else-if="mediaError || (kind === 'pdf' && !pdfViewerEnabled)" class="attachment-preview-state muted">
+      <div v-else-if="mediaError" class="attachment-preview-state muted">
         {{ translate('This browser cannot preview this file. Download it to open it in another application.') }}
       </div>
       <OfficeAttachmentPreview
@@ -127,27 +127,31 @@
           @error="mediaError = true"
         />
       </div>
-      <object
-        v-else-if="kind === 'pdf'"
+      <PdfAttachmentPreview
+        v-else-if="open && url && kind === 'pdf'"
         :key="url"
+        :url="url"
+        :title="title"
         class="attachment-preview-pdf"
-        :data="url"
-        type="application/pdf"
-        :aria-label="title"
+      />
+      <div
+        v-else-if="kind === 'image'"
+        ref="imageWrapEl"
+        class="attachment-preview-image-wrap"
+        :class="{ 'attachment-preview-image-wrap--zoomed': imageZoom.isZoomed.value }"
       >
-        {{ translate('This browser cannot preview this file. Download it to open it in another application.') }}
-      </object>
-      <div v-else-if="kind === 'image'" class="attachment-preview-image-wrap">
         <img
+          ref="imageEl"
           class="attachment-preview-image"
-          :class="{ 'attachment-preview-image--interactive': canNavigate }"
+          :class="{ 'attachment-preview-image--interactive': canNavigate && !imageZoom.isZoomed.value }"
+          :style="imageZoom.contentStyle.value"
           :src="url"
           :alt="title"
           @click="handleImageClick"
         />
       </div>
-      <div v-else-if="kind === 'markdown'" class="attachment-preview-markdown">
-        <div class="message assistant attachment-preview-message">
+      <div v-else-if="kind === 'markdown'" ref="markdownWrapEl" class="attachment-preview-markdown">
+        <div ref="markdownContentEl" class="message assistant attachment-preview-message">
           <div class="bubble">
             <div ref="markdownEl" class="message-content chat-markdown" v-html="markdownHtml"></div>
           </div>
@@ -163,7 +167,9 @@
         allow="camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'"
         referrerpolicy="no-referrer"
       ></iframe>
-      <pre v-else-if="kind === 'text'" class="attachment-preview-text">{{ textValue || '—' }}</pre>
+      <div v-else-if="kind === 'text'" ref="textWrapEl" class="attachment-preview-text-wrap">
+        <pre ref="textContentEl" class="attachment-preview-text">{{ textValue || '—' }}</pre>
+      </div>
       <div v-else class="attachment-preview-state muted">
         {{ translate('Preview is not available for this file type.') }}
       </div>
@@ -176,10 +182,12 @@ import { computed, nextTick, onMounted, onUpdated, ref, watch } from 'vue';
 
 import ModalWindow from '@/components/ModalWindow.vue';
 import OfficeAttachmentPreview from './OfficeAttachmentPreview.vue';
+import PdfAttachmentPreview from './PdfAttachmentPreview.vue';
 import SvgIcon from '@/components/icons/SvgIcon.vue';
 import type { AttachmentPreviewKind } from '@/features/chat/attachments';
 import { translate } from '@/i18n';
 import { enhanceRenderedChatMessageHtml, renderChatMessageHtml } from '@/utils/chatMarkdown';
+import { usePanPinchZoom, useScrollPinchZoom } from '@/utils/pinchZoom';
 
 interface Props {
   open: boolean;
@@ -207,13 +215,41 @@ const textValue = computed(() => props.text ?? '');
 const htmlValue = computed(() => addHtmlPreviewNavigationGuard(textValue.value));
 const markdownHtml = computed(() => renderChatMessageHtml(textValue.value, { highlightCode: true }));
 const markdownEl = ref<HTMLElement | null>(null);
+const imageWrapEl = ref<HTMLElement | null>(null);
+const imageEl = ref<HTMLElement | null>(null);
+const markdownWrapEl = ref<HTMLElement | null>(null);
+const markdownContentEl = ref<HTMLElement | null>(null);
+const textWrapEl = ref<HTMLElement | null>(null);
+const textContentEl = ref<HTMLElement | null>(null);
+
+const imageZoom = usePanPinchZoom(imageWrapEl, imageEl);
+const markdownZoom = useScrollPinchZoom(markdownWrapEl, markdownContentEl);
+const textZoom = useScrollPinchZoom(textWrapEl, textContentEl);
+
 const fullscreen = ref(false);
 const mediaError = ref(false);
-const pdfViewerEnabled = navigator.pdfViewerEnabled !== false;
+
+const resetPreviewZoom = () => {
+  imageZoom.reset();
+  markdownZoom.reset();
+  textZoom.reset();
+};
+
 watch(
   () => [props.open, props.url, props.kind],
-  () => { mediaError.value = false; }
+  () => {
+    mediaError.value = false;
+    resetPreviewZoom();
+  }
 );
+
+watch(fullscreen, () => {
+  markdownZoom.reset();
+  textZoom.reset();
+  void nextTick(() => {
+    imageZoom.clampToBounds();
+  });
+});
 let enhanceMarkdownToken = 0;
 
 const htmlPreviewNavigationGuard = [
@@ -264,7 +300,7 @@ onMounted(scheduleEnhanceMarkdownHtml);
 onUpdated(scheduleEnhanceMarkdownHtml);
 
 const handleImageClick = () => {
-  if (props.kind !== 'image' || !props.canNavigate) return;
+  if (props.kind !== 'image' || !props.canNavigate || imageZoom.shouldIgnoreClick()) return;
   emit('next');
 };
 
@@ -284,8 +320,11 @@ const handleCancel = () => {
 </script>
 
 <style scoped>
-:global(.attachment-preview-modal) {
+:global(.modal.attachment-preview-modal) {
   width: min(980px, 96vw);
+  max-width: 100%;
+  box-sizing: border-box;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 :global(.modal-backdrop.attachment-preview-backdrop--fullscreen) {
@@ -298,6 +337,7 @@ const handleCancel = () => {
 :global(.modal.attachment-preview-modal--fullscreen) {
   position: relative;
   width: 100%;
+  max-width: none;
   height: 100dvh;
   max-height: none;
   padding: 0;
@@ -311,6 +351,9 @@ const handleCancel = () => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
+  -webkit-user-select: none;
+  user-select: none;
   margin-bottom: 12px;
 }
 
@@ -334,6 +377,7 @@ const handleCancel = () => {
 
 .attachment-preview-title {
   margin: 0;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -344,7 +388,9 @@ const handleCancel = () => {
   display: inline-flex;
   align-items: center;
   gap: 0.35em;
+  min-width: 0;
   max-width: 100%;
+  overflow: hidden;
   padding: 0;
   border: 0;
   background: transparent;
@@ -355,7 +401,12 @@ const handleCancel = () => {
   cursor: pointer;
 }
 
+.attachment-preview-title-link :deep(svg) {
+  flex: 0 0 auto;
+}
+
 .attachment-preview-filename {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -441,9 +492,11 @@ const handleCancel = () => {
   border: 1px solid var(--color-border-strong);
   border-radius: 12px;
   background: var(--color-surface-muted);
-  min-height: 320px;
+  min-height: min(320px, 70vh);
   max-height: 70vh;
-  overflow: auto;
+  overflow: hidden;
+  isolation: isolate;
+  touch-action: none;
 }
 
 .attachment-preview-image {
@@ -451,6 +504,8 @@ const handleCancel = () => {
   max-width: 100%;
   max-height: 70vh;
   object-fit: contain;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .attachment-preview-image--interactive {
@@ -470,20 +525,24 @@ const handleCancel = () => {
   max-height: 100%;
 }
 
-.attachment-preview-text {
-  margin: 0;
-  white-space: pre-wrap;
-  word-break: break-word;
+.attachment-preview-text-wrap {
+  box-sizing: border-box;
   max-height: 70vh;
   overflow: auto;
   border: 1px solid var(--color-border-strong);
   border-radius: 12px;
   padding: 14px 16px;
   background: var(--color-surface-muted);
+  touch-action: pan-x pan-y;
 }
 
-.attachment-preview-content--fullscreen .attachment-preview-text {
-  box-sizing: border-box;
+.attachment-preview-text {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.attachment-preview-content--fullscreen .attachment-preview-text-wrap {
   width: 100%;
   height: 100%;
   max-height: none;
@@ -526,15 +585,20 @@ const handleCancel = () => {
   width: 100%;
   height: min(70vh, 720px);
   min-height: min(320px, 70vh);
+  box-sizing: border-box;
   border: 1px solid var(--color-border-strong);
   border-radius: 12px;
   background: #fff;
 }
 
 .attachment-preview-office {
-  box-sizing: border-box;
   overflow: auto;
   background: var(--color-surface);
+}
+
+.attachment-preview-pdf {
+  overflow: hidden;
+  background: var(--color-surface-muted);
 }
 
 .attachment-preview-content--fullscreen .attachment-preview-office,
@@ -550,6 +614,7 @@ const handleCancel = () => {
   max-height: 70vh;
   overflow: auto;
   padding: 2px;
+  touch-action: pan-x pan-y;
 }
 
 .attachment-preview-content--fullscreen .attachment-preview-markdown {

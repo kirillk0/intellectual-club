@@ -11,6 +11,10 @@ vi.mock('@/components/chat/XlsxPreview.vue', () => ({
   __esModule: true,
   default: { name: 'XlsxPreview', props: ['file', 'title'], emits: ['ready', 'error'], template: '<div>XLSX</div>' },
 }));
+vi.mock('@/components/chat/PdfPreview.vue', () => ({
+  __esModule: true,
+  default: { name: 'PdfPreview', props: ['url', 'title'], emits: ['ready', 'error'], template: '<div>PDF</div>' },
+}));
 
 const ModalWindowStub = {
   props: ['modalClass', 'backdropClass', 'closeOnBackdrop'],
@@ -19,7 +23,12 @@ const ModalWindowStub = {
     '<div class="modal-window-stub" :class="[modalClass, backdropClass]" :data-close-on-backdrop="closeOnBackdrop"><slot /></div>',
 };
 
-function mountPreview(kind: AttachmentPreviewKind, text = '', url = '/attachment') {
+function mountPreview(
+  kind: AttachmentPreviewKind,
+  text = '',
+  url = '/attachment',
+  extraProps: Record<string, unknown> = {}
+) {
   return mount(ChatAttachmentPreviewModal, {
     props: {
       open: true,
@@ -27,6 +36,7 @@ function mountPreview(kind: AttachmentPreviewKind, text = '', url = '/attachment
       kind,
       text,
       url,
+      ...extraProps,
     },
     global: {
       stubs: {
@@ -35,6 +45,58 @@ function mountPreview(kind: AttachmentPreviewKind, text = '', url = '/attachment
       },
     },
   });
+}
+
+type TouchPoint = { clientX: number; clientY: number };
+
+function dispatchTouch(element: EventTarget, type: string, points: TouchPoint[]) {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  const touches = points.map((point, index) => ({
+    identifier: index,
+    clientX: point.clientX,
+    clientY: point.clientY,
+  }));
+  Object.defineProperty(event, 'touches', { value: touches });
+  element.dispatchEvent(event);
+  return event;
+}
+
+function mockElementBox(
+  element: HTMLElement,
+  box: {
+    left?: number;
+    top?: number;
+    width: number;
+    height: number;
+    clientWidth?: number;
+    clientHeight?: number;
+    scrollWidth?: number;
+    scrollHeight?: number;
+  }
+) {
+  const left = box.left ?? 0;
+  const top = box.top ?? 0;
+  vi.spyOn(element, 'getBoundingClientRect').mockReturnValue({
+    x: left,
+    y: top,
+    left,
+    top,
+    right: left + box.width,
+    bottom: top + box.height,
+    width: box.width,
+    height: box.height,
+    toJSON: () => ({}),
+  } as DOMRect);
+  Object.defineProperty(element, 'offsetWidth', { configurable: true, value: box.width });
+  Object.defineProperty(element, 'offsetHeight', { configurable: true, value: box.height });
+  Object.defineProperty(element, 'clientWidth', { configurable: true, value: box.clientWidth ?? box.width });
+  Object.defineProperty(element, 'clientHeight', { configurable: true, value: box.clientHeight ?? box.height });
+  if (box.scrollWidth !== undefined) {
+    Object.defineProperty(element, 'scrollWidth', { configurable: true, value: box.scrollWidth });
+  }
+  if (box.scrollHeight !== undefined) {
+    Object.defineProperty(element, 'scrollHeight', { configurable: true, value: box.scrollHeight });
+  }
 }
 
 describe('ChatAttachmentPreviewModal', () => {
@@ -95,21 +157,30 @@ describe('ChatAttachmentPreviewModal', () => {
     expect(wrapper.get('a').attributes()).toMatchObject({ href: '/attachment', download: 'book.xlsx' });
   });
 
-  it('embeds PDF using the browser viewer', () => {
-    vi.stubGlobal('navigator', { pdfViewerEnabled: true });
-    const wrapper = mountPreview('pdf');
+  it('renders PDF lazily through PdfPreview and falls back to download on errors', async () => {
+    const wrapper = mountPreview('pdf', '', '/first.pdf');
     wrappers.push(wrapper);
-    expect(wrapper.get('object').attributes()).toMatchObject({ data: '/attachment', type: 'application/pdf' });
-  });
+    await flushPromises();
 
-  it('keeps downloading available when the PDF viewer is disabled', async () => {
-    vi.stubGlobal('navigator', { pdfViewerEnabled: false });
-    const wrapper = mountPreview('pdf');
-    wrappers.push(wrapper);
-    expect(wrapper.find('object').exists()).toBe(false);
+    const pdf = wrapper.getComponent({ name: 'PdfPreview' });
+    expect(pdf.props('url')).toBe('/first.pdf');
+    expect(wrapper.text()).toContain('Loading attachment…');
+
+    pdf.vm.$emit('ready');
+    await wrapper.vm.$nextTick();
+    expect(wrapper.text()).not.toContain('Loading attachment…');
+
+    pdf.vm.$emit('error');
+    await wrapper.vm.$nextTick();
     expect(wrapper.text()).toContain('This browser cannot preview this file.');
     await wrapper.get('button[aria-label="Download preview.html"]').trigger('click');
     expect(wrapper.emitted('download')).toHaveLength(1);
+
+    await wrapper.setProps({ url: '/second.pdf' });
+    await flushPromises();
+    const nextPdf = wrapper.getComponent({ name: 'PdfPreview' });
+    expect(nextPdf.props('url')).toBe('/second.pdf');
+    expect(wrapper.text()).not.toContain('This browser cannot preview this file.');
   });
 
   it('renders HTML as an isolated script-enabled srcdoc document', () => {
@@ -219,5 +290,210 @@ describe('ChatAttachmentPreviewModal', () => {
 
     expect(wrapper.find('iframe').exists()).toBe(false);
     expect(wrapper.find(selector).exists()).toBe(true);
+  });
+
+  it('pinch-zooms and pans images inside their container without triggering navigation clicks', async () => {
+    const wrapper = mountPreview('image', '', '/photo-1.png', { canNavigate: true });
+    wrappers.push(wrapper);
+
+    const wrapEl = wrapper.get('.attachment-preview-image-wrap').element as HTMLElement;
+    const imgEl = wrapper.get('.attachment-preview-image').element as HTMLElement;
+    mockElementBox(wrapEl, { left: 0, top: 0, width: 400, height: 300 });
+    mockElementBox(imgEl, { left: 0, top: 0, width: 400, height: 300 });
+
+    // Plain tap at 1x still advances to the next attachment.
+    await wrapper.get('.attachment-preview-image').trigger('click');
+    expect(wrapper.emitted('next')).toHaveLength(1);
+
+    // Pinch to 2x centered at (300, 150) — 100px right of container center (200, 150).
+    const startEvent = dispatchTouch(wrapEl, 'touchstart', [
+      { clientX: 250, clientY: 150 },
+      { clientX: 350, clientY: 150 },
+    ]);
+    expect(startEvent.defaultPrevented).toBe(true);
+
+    const moveEvent = dispatchTouch(wrapEl, 'touchmove', [
+      { clientX: 200, clientY: 150 },
+      { clientX: 400, clientY: 150 },
+    ]);
+    expect(moveEvent.defaultPrevented).toBe(true);
+    await wrapper.vm.$nextTick();
+
+    expect(imgEl.style.transform).toBe('translate(-100px, 0px) scale(2)');
+    expect(wrapper.get('.attachment-preview-image-wrap').classes()).toContain('attachment-preview-image-wrap--zoomed');
+    expect(wrapper.get('.attachment-preview-image').classes()).not.toContain('attachment-preview-image--interactive');
+
+    // Lifting one finger transitions smoothly into single-finger pan clamped to container bounds.
+    dispatchTouch(wrapEl, 'touchend', [{ clientX: 200, clientY: 150 }]);
+    const panMove = dispatchTouch(wrapEl, 'touchmove', [{ clientX: 50, clientY: 0 }]);
+    expect(panMove.defaultPrevented).toBe(true);
+    await wrapper.vm.$nextTick();
+    // At 2x on a 400x300 image in a 400x300 box, max translation is +/-200px horizontally and +/-150px vertically.
+    expect(imgEl.style.transform).toBe('translate(-200px, -150px) scale(2)');
+
+    dispatchTouch(wrapEl, 'touchend', []);
+    await wrapper.vm.$nextTick();
+
+    // Clicks while zoomed do not trigger next-attachment navigation.
+    await wrapper.get('.attachment-preview-image').trigger('click');
+    expect(wrapper.emitted('next')).toHaveLength(1);
+
+    // Switching attachments resets the zoom transform.
+    await wrapper.setProps({ url: '/photo-2.png' });
+    await wrapper.vm.$nextTick();
+    expect(imgEl.style.transform).toBe('');
+    expect(wrapper.get('.attachment-preview-image-wrap').classes()).not.toContain('attachment-preview-image-wrap--zoomed');
+
+    await wrapper.get('.attachment-preview-image').trigger('click');
+    expect(wrapper.emitted('next')).toHaveLength(2);
+  });
+
+  it('prevents iOS gesture events on image preview and suppresses click right after pinch back to 1x', async () => {
+    const wrapper = mountPreview('image', '', '/photo-1.png', { canNavigate: true });
+    wrappers.push(wrapper);
+
+    const wrapEl = wrapper.get('.attachment-preview-image-wrap').element as HTMLElement;
+    const imgEl = wrapper.get('.attachment-preview-image').element as HTMLElement;
+    mockElementBox(wrapEl, { left: 0, top: 0, width: 300, height: 300 });
+    mockElementBox(imgEl, { left: 0, top: 0, width: 300, height: 300 });
+
+    const gesture = new Event('gesturestart', { bubbles: true, cancelable: true });
+    wrapEl.dispatchEvent(gesture);
+    expect(gesture.defaultPrevented).toBe(true);
+
+    // Pinch out then pinch back to 1x and release.
+    dispatchTouch(wrapEl, 'touchstart', [
+      { clientX: 100, clientY: 150 },
+      { clientX: 200, clientY: 150 },
+    ]);
+    dispatchTouch(wrapEl, 'touchmove', [
+      { clientX: 50, clientY: 150 },
+      { clientX: 250, clientY: 150 },
+    ]);
+    dispatchTouch(wrapEl, 'touchmove', [
+      { clientX: 100, clientY: 150 },
+      { clientX: 200, clientY: 150 },
+    ]);
+    dispatchTouch(wrapEl, 'touchend', []);
+    await wrapper.vm.$nextTick();
+
+    expect(imgEl.style.transform).toBe('');
+    // A synthetic click immediately after releasing a pinch gesture must not navigate.
+    await wrapper.get('.attachment-preview-image').trigger('click');
+    expect(wrapper.emitted('next')).toBeUndefined();
+  });
+
+  it('pinch-zooms text and markdown previews inside their scroll containers while keeping single-finger scroll native', async () => {
+    const wrapper = mountPreview('text', 'Long preview text content');
+    wrappers.push(wrapper);
+
+    const scrollEl = wrapper.get('.attachment-preview-text-wrap').element as HTMLElement;
+    const contentEl = wrapper.get('.attachment-preview-text').element as HTMLElement;
+    mockElementBox(scrollEl, { left: 0, top: 0, width: 300, height: 200 });
+    mockElementBox(contentEl, { left: 0, top: 0, width: 300, height: 400, scrollWidth: 300, scrollHeight: 400 });
+
+    // Single-finger touch events are left untouched for native scrolling.
+    const singleStart = dispatchTouch(scrollEl, 'touchstart', [{ clientX: 100, clientY: 100 }]);
+    const singleMove = dispatchTouch(scrollEl, 'touchmove', [{ clientX: 100, clientY: 60 }]);
+    expect(singleStart.defaultPrevented).toBe(false);
+    expect(singleMove.defaultPrevented).toBe(false);
+
+    // Two-finger pinch doubles scale around (150, 100) and updates scroll offsets.
+    const pinchStart = dispatchTouch(scrollEl, 'touchstart', [
+      { clientX: 100, clientY: 100 },
+      { clientX: 200, clientY: 100 },
+    ]);
+    expect(pinchStart.defaultPrevented).toBe(true);
+    dispatchTouch(scrollEl, 'touchmove', [
+      { clientX: 50, clientY: 100 },
+      { clientX: 250, clientY: 100 },
+    ]);
+    expect(contentEl.style.zoom).toBe('2');
+    expect(scrollEl.scrollLeft).toBe(150);
+    expect(scrollEl.scrollTop).toBe(100);
+
+    // Entering full-screen resets text zoom so content reflows to the full viewport width.
+    await wrapper.get('button[aria-label="Open full-screen preview"]').trigger('click');
+    await wrapper.vm.$nextTick();
+    expect(contentEl.style.zoom).toBe('');
+
+    // Markdown preview supports the same pinch-zoom and snaps cleanly back to 1x when released near 1x.
+    await wrapper.setProps({ kind: 'markdown', text: '# Heading\n\nParagraph' });
+    await wrapper.vm.$nextTick();
+    const mdScrollEl = wrapper.get('.attachment-preview-markdown').element as HTMLElement;
+    const mdContentEl = wrapper.get('.attachment-preview-message').element as HTMLElement;
+    mockElementBox(mdScrollEl, { left: 0, top: 0, width: 320, height: 240 });
+    mockElementBox(mdContentEl, { left: 0, top: 0, width: 320, height: 500, scrollWidth: 320, scrollHeight: 500 });
+
+    dispatchTouch(mdScrollEl, 'touchstart', [
+      { clientX: 110, clientY: 120 },
+      { clientX: 210, clientY: 120 },
+    ]);
+    dispatchTouch(mdScrollEl, 'touchmove', [
+      { clientX: 60, clientY: 120 },
+      { clientX: 260, clientY: 120 },
+    ]);
+    expect(mdContentEl.style.zoom).toBe('2');
+
+    // Pinch back near 1x (1.02x), lift one finger then the second — snaps cleanly to unscaled 1x.
+    dispatchTouch(mdScrollEl, 'touchmove', [
+      { clientX: 109, clientY: 120 },
+      { clientX: 211, clientY: 120 },
+    ]);
+    dispatchTouch(mdScrollEl, 'touchend', [{ clientX: 109, clientY: 120 }]);
+    dispatchTouch(mdScrollEl, 'touchend', []);
+    expect(mdContentEl.style.zoom).toBe('');
+  });
+
+  it('keeps image pinch-zoom working when document-level standalone PWA zoom prevention is active', async () => {
+    const preventDocumentPinch = (event: TouchEvent) => {
+      if (event.touches.length > 1) event.preventDefault();
+    };
+    const preventDocumentGesture = (event: Event) => {
+      event.preventDefault();
+    };
+    document.addEventListener('touchstart', preventDocumentPinch, { passive: false });
+    document.addEventListener('touchmove', preventDocumentPinch, { passive: false });
+    document.addEventListener('gesturestart', preventDocumentGesture, { passive: false });
+
+    const wrapper = mount(ChatAttachmentPreviewModal, {
+      attachTo: document.body,
+      props: {
+        open: true,
+        title: 'photo.png',
+        kind: 'image',
+        url: '/photo.png',
+      },
+      global: {
+        stubs: {
+          ModalWindow: ModalWindowStub,
+          SvgIcon: true,
+        },
+      },
+    });
+    wrappers.push(wrapper);
+
+    try {
+      const wrapEl = wrapper.get('.attachment-preview-image-wrap').element as HTMLElement;
+      const imgEl = wrapper.get('.attachment-preview-image').element as HTMLElement;
+      mockElementBox(wrapEl, { left: 0, top: 0, width: 320, height: 320 });
+      mockElementBox(imgEl, { left: 0, top: 0, width: 320, height: 320 });
+
+      dispatchTouch(wrapEl, 'touchstart', [
+        { clientX: 110, clientY: 160 },
+        { clientX: 210, clientY: 160 },
+      ]);
+      dispatchTouch(wrapEl, 'touchmove', [
+        { clientX: 60, clientY: 160 },
+        { clientX: 260, clientY: 160 },
+      ]);
+      await wrapper.vm.$nextTick();
+
+      expect(imgEl.style.transform).toBe('translate(0px, 0px) scale(2)');
+    } finally {
+      document.removeEventListener('touchstart', preventDocumentPinch);
+      document.removeEventListener('touchmove', preventDocumentPinch);
+      document.removeEventListener('gesturestart', preventDocumentGesture);
+    }
   });
 });

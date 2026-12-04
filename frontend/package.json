@@ -29,6 +29,7 @@
     "docx-preview": "0.4.1",
     "dompurify": "^3.4.10",
     "marked": "^18.0.5",
+    "pdfjs-dist": "^6.5.438",
     "prismjs": "^1.30.0",
     "read-excel-file": "^9.3.20",
     "temml": "^0.13.3",

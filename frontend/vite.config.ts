@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 
 import vue from '@vitejs/plugin-vue';
 import svgLoader from 'vite-svg-loader';
+import pdfjsPackage from 'pdfjs-dist/package.json';
 import {
   defineConfig,
   type OutputBundle,
@@ -69,6 +71,24 @@ const pwaBundleDescriptorPlugin = (
   },
 });
 
+// PDF.js requests these files by their original names when a document needs them.
+const pdfResourcesPlugin = (): PluginOption => ({
+  name: 'pdf-rendering-resources',
+  generateBundle() {
+    const root = path.dirname(createRequire(import.meta.url).resolve('pdfjs-dist/package.json'));
+    for (const dir of ['cmaps', 'standard_fonts', 'wasm', 'iccs']) {
+      for (const file of fs.readdirSync(path.join(root, dir))) {
+        if (file.startsWith('quickjs-') || file.includes('QUICKJS')) continue;
+        this.emitFile({
+          type: 'asset',
+          fileName: `pdfjs/${pdfjsPackage.version}/${dir}/${file}`,
+          source: fs.readFileSync(path.join(root, dir, file)),
+        });
+      }
+    }
+  },
+});
+
 const criticalEntryBudgetPlugin = (): PluginOption => ({
   name: 'critical-entry-budget',
   generateBundle(_options, bundle: OutputBundle) {
@@ -86,6 +106,7 @@ export default defineConfig(({ mode }) => {
   const spaAssetsDir = path.resolve(__dirname, '../server/priv/static/assets');
   const spaGeneratedPaths = [
     path.join(spaAssetsDir, 'assets'),
+    path.join(spaAssetsDir, 'pdfjs'),
     path.join(spaAssetsDir, 'code-version.json'),
     path.join(spaAssetsDir, 'pwa-bundle-descriptor.json'),
     path.join(spaAssetsDir, 'pwa-precache-manifest.js'),
@@ -111,6 +132,7 @@ export default defineConfig(({ mode }) => {
         },
       },
       vue(),
+      pdfResourcesPlugin(),
       svgLoader({ defaultImport: 'component' }),
       codeVersionPlugin(codeVersion),
       pwaBundleDescriptorPlugin(mode === 'development'),
@@ -143,6 +165,7 @@ export default defineConfig(({ mode }) => {
           assetFileNames: (assetInfo) => {
             if (assetInfo.name?.endsWith('.css')) return 'css/spa.css';
             if (assetInfo.name === 'temml.min.js') return '[name][extname]';
+            if (assetInfo.name === 'pdf.worker.min.mjs') return 'js/chunks/pdf.worker-[hash].js';
             return 'assets/[name][extname]';
           },
         },

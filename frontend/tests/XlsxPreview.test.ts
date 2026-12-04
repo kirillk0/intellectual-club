@@ -46,4 +46,70 @@ describe('XlsxPreview', () => {
     expect(wrapper.emitted('ready')).toBeUndefined();
     wrapper.unmount();
   });
+
+  it('pinch-zooms wide worksheets in and out inside the grid and resets when switching sheets', async () => {
+    vi.mocked(readExcelFile).mockResolvedValue([
+      { sheet: 'Wide', data: [['A', 'B', 'C', 'D']] },
+      { sheet: 'Second', data: [['X', 'Y']] },
+    ]);
+    const wrapper = open();
+    await flushPromises();
+
+    const gridEl = wrapper.get('.xlsx-preview__grid').element as HTMLElement;
+    const contentEl = wrapper.get('.xlsx-preview__grid table').element as HTMLElement;
+    vi.spyOn(gridEl, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 300,
+      bottom: 200,
+      width: 300,
+      height: 200,
+      toJSON: () => ({}),
+    } as DOMRect);
+    Object.defineProperty(gridEl, 'clientWidth', { configurable: true, value: 300 });
+    Object.defineProperty(gridEl, 'clientHeight', { configurable: true, value: 200 });
+    Object.defineProperty(contentEl, 'offsetWidth', { configurable: true, value: 1200 });
+    Object.defineProperty(contentEl, 'offsetHeight', { configurable: true, value: 300 });
+    Object.defineProperty(contentEl, 'scrollWidth', { configurable: true, value: 1200 });
+    Object.defineProperty(contentEl, 'scrollHeight', { configurable: true, value: 300 });
+
+    const fireTouch = (type: string, points: Array<{ clientX: number; clientY: number }>) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'touches', { value: points });
+      gridEl.dispatchEvent(event);
+      return event;
+    };
+
+    // Single-finger scrolling stays native.
+    expect(fireTouch('touchstart', [{ clientX: 50, clientY: 50 }]).defaultPrevented).toBe(false);
+
+    // Pinch out to 2x.
+    expect(
+      fireTouch('touchstart', [
+        { clientX: 100, clientY: 100 },
+        { clientX: 200, clientY: 100 },
+      ]).defaultPrevented
+    ).toBe(true);
+    fireTouch('touchmove', [
+      { clientX: 50, clientY: 100 },
+      { clientX: 250, clientY: 100 },
+    ]);
+    expect(contentEl.style.zoom).toBe('2');
+
+    // Even a sheet wider than three viewports fits at its minimum scale.
+    fireTouch('touchmove', [
+      { clientX: 145, clientY: 100 },
+      { clientX: 155, clientY: 100 },
+    ]);
+    fireTouch('touchend', []);
+    expect(contentEl.style.zoom).toBe('0.25');
+
+    // Switching sheets mounts a fresh unscaled grid.
+    await wrapper.get('select').setValue(1);
+    const nextContentEl = wrapper.get('.xlsx-preview__grid table').element as HTMLElement;
+    expect(nextContentEl.style.zoom).toBe('');
+    wrapper.unmount();
+  });
 });

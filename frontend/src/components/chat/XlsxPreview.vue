@@ -9,8 +9,11 @@
     <p v-if="truncated" class="muted" role="status">
       {{ translate('Preview limited to the first {rows} rows and {columns} columns.', { rows: MAX_ROWS, columns: MAX_COLUMNS }) }}
     </p>
-    <div v-if="columnCount" :key="selectedIndex" class="xlsx-preview__grid" tabindex="0">
-      <table :aria-label="current.sheet">
+    <div v-if="columnCount" :key="selectedIndex" ref="gridEl" class="xlsx-preview__grid" tabindex="0" @touchstart.passive="rememberColumnWidths">
+      <table ref="gridContentEl" :aria-label="current.sheet" :class="{ 'xlsx-preview__table--reduced': scale < 1 }">
+        <colgroup v-if="scale < 1">
+          <col v-for="(width, index) in columnWidths" :key="index" :style="{ width }" />
+        </colgroup>
         <thead>
           <tr>
             <td></td>
@@ -34,6 +37,7 @@ import { computed, onMounted, onScopeDispose, ref, shallowRef } from 'vue';
 import readExcelFile, { type CellValue, type Sheet } from 'read-excel-file/browser';
 
 import { translate } from '@/i18n';
+import { useScrollPinchZoom } from '@/utils/pinchZoom';
 
 const props = defineProps<{ file: Blob; title: string }>();
 const emit = defineEmits<{ ready: []; error: [] }>();
@@ -41,11 +45,25 @@ const MAX_ROWS = 200;
 const MAX_COLUMNS = 32;
 const sheets = shallowRef<Sheet[]>([]);
 const selectedIndex = ref(0);
+const gridEl = ref<HTMLElement | null>(null);
+const gridContentEl = ref<HTMLTableElement | null>(null);
+const columnWidths = shallowRef<string[]>([]);
+const { scale } = useScrollPinchZoom(gridEl, gridContentEl, { allowZoomOutToFitWidth: true });
 const current = computed(() => sheets.value[selectedIndex.value]);
 const visibleRows = computed(() => current.value?.data.slice(0, MAX_ROWS) ?? []);
 const visibleWidth = computed(() => visibleRows.value.reduce((width, row) => Math.max(width, row.length), 0));
 const columnCount = computed(() => Math.min(visibleWidth.value, MAX_COLUMNS));
 const truncated = computed(() => (current.value?.data.length ?? 0) > MAX_ROWS || visibleWidth.value > MAX_COLUMNS);
+
+// Keep the sheet's column proportions when WebKit applies its minimum font size at small zoom levels.
+function rememberColumnWidths(event: TouchEvent): void {
+  const table = gridContentEl.value;
+  if (!table || scale.value !== 1 || event.touches.length !== 2) return;
+  const width = table.getBoundingClientRect().width;
+  if (width > 0) columnWidths.value = Array.from(table.rows[0].cells, cell =>
+    `${100 * cell.getBoundingClientRect().width / width}%`
+  );
+}
 
 const columnName = (column: number): string => {
   let name = '';
@@ -99,8 +117,12 @@ onMounted(async () => {
 .xlsx-preview__sheet { display: flex; align-items: center; gap: 8px; }
 .xlsx-preview__sheet select { min-width: 0; max-width: 100%; }
 .xlsx-preview p { margin: 0; }
-.xlsx-preview__grid { overflow: auto; }
+.xlsx-preview__grid {
+  overflow: auto;
+  touch-action: pan-x pan-y;
+}
 .xlsx-preview table { border-collapse: separate; border-spacing: 0; }
+.xlsx-preview__table--reduced { table-layout: fixed; }
 .xlsx-preview th, .xlsx-preview td {
   padding: 3px 8px;
   border-right: 1px solid var(--color-border);
