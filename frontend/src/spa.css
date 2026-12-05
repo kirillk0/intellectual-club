@@ -1320,9 +1320,9 @@ input[type='search']:has(~ .search-clear-button)::-webkit-search-cancel-button {
   border-color: var(--color-border-strong);
 }
 
-.tag-tree__row.selected .tag-tree__toggle-button:hover {
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(255, 255, 255, 0.2);
+.tag-tree__row.selected .tag-tree__toggle-button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-primary-contrast) 12%, transparent);
+  border-color: color-mix(in srgb, var(--color-primary-contrast) 22%, transparent);
 }
 
 .tag-tree__toggle-spacer {
@@ -1344,7 +1344,7 @@ input[type='search']:has(~ .search-clear-button)::-webkit-search-cancel-button {
   text-overflow: ellipsis;
 }
 
-.tag-tree__label-button:hover {
+button.tag-tree__label-button:hover:not(:disabled) {
   background: transparent;
 }
 

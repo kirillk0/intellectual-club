@@ -430,20 +430,21 @@ function emitDelete() {
   line-height: 1;
 }
 
-.tag-tree__action-button:hover {
+.tag-tree__action-button:hover:not(:disabled),
+.tag-tree__row.actions-open .tag-tree__action-button,
+.tag-tree__row.actions-open .tag-tree__action-button:hover:not(:disabled) {
   background: var(--color-surface-hover);
   border-color: var(--color-border-strong);
 }
 
-.tag-tree__row.selected .tag-tree__action-button,
-.tag-tree__row.actions-open .tag-tree__action-button {
+.tag-tree__row.selected .tag-tree__action-button {
   color: var(--color-primary-contrast);
 }
 
-.tag-tree__row.selected .tag-tree__action-button:hover,
-.tag-tree__row.actions-open .tag-tree__action-button,
-.tag-tree__row.actions-open .tag-tree__action-button:hover {
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(255, 255, 255, 0.2);
+.tag-tree__row.selected .tag-tree__action-button:hover:not(:disabled),
+.tag-tree__row.selected.actions-open .tag-tree__action-button,
+.tag-tree__row.selected.actions-open .tag-tree__action-button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-primary-contrast) 12%, transparent);
+  border-color: color-mix(in srgb, var(--color-primary-contrast) 22%, transparent);
 }
 </style>

@@ -6,12 +6,14 @@
         <button
           type="button"
           class="icon-button knowledge-tags-panel__add-button"
+          :class="{ active: editorMode === 'create-root' }"
+          :aria-pressed="editorMode === 'create-root'"
           :disabled="mutationLoading"
           aria-label="Add root tag"
           title="Add root tag"
           @click="startCreateRoot"
         >
-          +
+          <SvgIcon name="plus" :size="15" />
         </button>
         <button type="button" class="link" :disabled="!hasActiveFilter || mutationLoading" @click="emit('clear-filter')">
           Clear
@@ -31,32 +33,26 @@
       <SearchClearButton v-if="tagFilter" @click="tagFilter = ''" />
     </div>
 
-    <form v-if="editorMode" class="knowledge-tags-panel__editor" @submit.prevent="submitEditor">
-      <div class="knowledge-tags-panel__editor-title">{{ editorTitle }}</div>
-      <p v-if="editorContext" class="muted knowledge-tags-panel__editor-context">{{ editorContext }}</p>
-
-      <label class="knowledge-tags-panel__editor-field">
-        <span>Name</span>
-        <input
-          ref="editorInputRef"
-          v-model="editorName"
-          type="text"
-          class="full"
-          placeholder="Tag name"
-          :disabled="mutationLoading"
-          @input="editorError = null"
-        />
-      </label>
-
-      <p v-if="editorError" class="error-text">{{ editorError }}</p>
-
-      <div class="knowledge-tags-panel__editor-actions">
-        <button type="button" :disabled="mutationLoading" @click="cancelEditor">Cancel</button>
-        <button type="submit" class="primary" :disabled="submitDisabled">
-          {{ editorSubmitLabel }}
-        </button>
-      </div>
-    </form>
+    <TagInlineForm
+      v-if="editorMode"
+      ref="editorFormRef"
+      v-model="editorName"
+      v-model:parent-id="editorParentId"
+      :mode="editorFormMode"
+      :placeholder="editorPlaceholder"
+      :aria-label="editorAriaLabel"
+      :context-prefix="editorContextPrefix"
+      :context-icon="editorContextIcon"
+      :context-value="editorContextValue"
+      :show-parent-select="editorMode === 'edit'"
+      :parent-options="editParentOptions"
+      :loading="mutationLoading"
+      :error="editorError"
+      @update:model-value="editorError = null"
+      @update:parent-id="editorError = null"
+      @submit="submitEditor"
+      @cancel="cancelEditor"
+    />
 
     <p v-if="tagsLoading" class="muted">Loading…</p>
     <p v-else-if="tagsError" class="error-text">{{ tagsError }}</p>
@@ -74,68 +70,21 @@
       :actionsDisabled="mutationLoading"
       @select="emit('select', $event)"
       @select-no-tags="emit('select-no-tags')"
-      @edit="openEditModal"
+      @edit="startEdit"
       @add-child="startCreateChild"
       @delete="deleteTag"
     />
 
     <p v-if="visibleTagsEmptyState" class="muted">{{ visibleTagsEmptyState }}</p>
   </section>
-
-  <ModalWindow
-    :open="editModalOpen"
-    modal-class="knowledge-tag-edit-modal"
-    aria-label="Edit tag"
-    :cancel-disabled="mutationLoading"
-    @cancel="cancelEditModal"
-  >
-    <form class="tag-edit-modal" @submit.prevent="submitEditModal">
-      <div class="tag-edit-modal__header">
-        <strong>Edit tag</strong>
-        <p v-if="currentEditTagPath" class="muted">{{ currentEditTagPath }}</p>
-      </div>
-
-      <label class="tag-edit-modal__field">
-        <span>Name</span>
-        <input
-          ref="editModalInputRef"
-          v-model="editModalName"
-          type="text"
-          class="full"
-          placeholder="Tag name"
-          :disabled="mutationLoading"
-          @input="editModalError = null"
-        />
-      </label>
-
-      <label class="tag-edit-modal__field">
-        <span>Parent</span>
-        <select v-model="editModalParentId" class="full" :disabled="mutationLoading" @change="editModalError = null">
-          <option :value="''">No parent (root)</option>
-          <option v-for="tag in editParentOptions" :key="tag.id" :value="tag.id">
-            {{ tag.full_name || tag.name || `Tag #${tag.id}` }}
-          </option>
-        </select>
-      </label>
-
-      <p v-if="editModalError" class="error-text">{{ editModalError }}</p>
-
-      <div class="modal-actions">
-        <div class="spacer"></div>
-        <button type="button" :disabled="mutationLoading" @click="cancelEditModal">Cancel</button>
-        <button type="submit" class="primary" :disabled="editModalSubmitDisabled">
-          {{ mutationLoading ? 'Saving…' : 'Save' }}
-        </button>
-      </div>
-    </form>
-  </ModalWindow>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue';
 import { useQuery } from '@tanstack/vue-query';
 import KnowledgeTagsTree, { type KnowledgeTagTreeItem } from '@/components/KnowledgeTagsTree.vue';
-import ModalWindow from '@/components/ModalWindow.vue';
+import SvgIcon from '@/components/icons/SvgIcon.vue';
+import TagInlineForm, { type TagParentOption } from '@/components/TagInlineForm.vue';
 import {
   fieldErrorsFromJsonApiErrors,
   formErrorsFromJsonApiErrors,
@@ -151,7 +100,7 @@ import {
 import { serverStateKeys } from '@/features/serverState/queryClient';
 import SearchClearButton from '@/components/SearchClearButton.vue';
 
-type TagEditorMode = 'create-root' | 'create-child';
+type TagEditorMode = 'create-root' | 'create-child' | 'edit';
 
 const props = withDefaults(
   defineProps<{
@@ -201,14 +150,9 @@ const tagFilter = ref('');
 const editorMode = ref<TagEditorMode | null>(null);
 const editorTagId = ref<number | null>(null);
 const editorName = ref('');
+const editorParentId = ref<number | ''>('');
 const editorError = ref<string | null>(null);
-const editorInputRef = ref<HTMLInputElement | null>(null);
-const editModalOpen = ref(false);
-const editModalTagId = ref<number | null>(null);
-const editModalName = ref('');
-const editModalParentId = ref<number | ''>('');
-const editModalError = ref<string | null>(null);
-const editModalInputRef = ref<HTMLInputElement | null>(null);
+const editorFormRef = ref<InstanceType<typeof TagInlineForm> | null>(null);
 
 function normalizeTagFilter(value: string) {
   return value.trim().toLowerCase();
@@ -250,12 +194,6 @@ function describeMutationError(error: unknown, fallbackMessage: string) {
 
 const currentEditorTag = computed(() => {
   const id = editorTagId.value;
-  if (!id) return null;
-  return tags.value.find((tag) => tag.id === id) || null;
-});
-
-const currentEditTag = computed(() => {
-  const id = editModalTagId.value;
   if (!id) return null;
   return tags.value.find((tag) => tag.id === id) || null;
 });
@@ -350,94 +288,85 @@ const visibleTagsEmptyState = computed(() => {
   if (hasTagFilter.value) return visibleTags.value.length ? '' : 'No tags match the current filter.';
   return tags.value.length ? '' : 'No tags.';
 });
-const editParentOptions = computed(() => {
-  const tag = currentEditTag.value;
+const editParentOptions = computed<TagParentOption[]>(() => {
+  if (editorMode.value !== 'edit') return [];
+  const tag = currentEditorTag.value;
   if (!tag) return [];
 
   const descendants = descendantIdSet(tag.id);
-  return sortTagsByPath(tags.value.filter((item) => item.id !== tag.id && !descendants.has(item.id)));
+  return sortTagsByPath(tags.value.filter((item) => item.id !== tag.id && !descendants.has(item.id))).map((item) => ({
+    id: item.id,
+    label: item.full_name || item.name || `Tag #${item.id}`,
+  }));
 });
 
-const currentEditTagPath = computed(() => currentEditTag.value?.full_name || currentEditTag.value?.name || '');
-
-const editorTitle = computed(() => {
-  switch (editorMode.value) {
-    case 'create-root':
-      return 'New tag';
-    case 'create-child':
-      return 'Add child tag';
-    default:
-      return '';
-  }
+const editorFormMode = computed<'create' | 'edit'>(() => (editorMode.value === 'edit' ? 'edit' : 'create'));
+const editorPlaceholder = computed(() => {
+  if (editorMode.value === 'create-child') return 'Child tag';
+  if (editorMode.value === 'edit') return 'Tag name';
+  return 'New tag';
 });
-
-const editorContext = computed(() => {
+const editorAriaLabel = computed(() => {
+  if (editorMode.value === 'create-child') return 'Add child tag';
+  if (editorMode.value === 'edit') return 'Edit tag';
+  return 'New tag';
+});
+const editorContextPrefix = computed(() => (editorMode.value === 'create-child' ? 'Parent' : null));
+const editorContextIcon = computed(() => (editorMode.value === 'edit' ? 'edit' : null));
+const editorContextValue = computed(() => {
+  if (editorMode.value !== 'create-child' && editorMode.value !== 'edit') return null;
   const tag = currentEditorTag.value;
-  if (!tag) return '';
-
-  if (editorMode.value === 'create-child') return `Parent: ${tag.full_name || tag.name}`;
-  return '';
+  if (!tag) return null;
+  return tag.full_name || tag.name || null;
 });
-
-const editorSubmitLabel = computed(() => 'Create');
-const submitDisabled = computed(() => mutationLoading.value || !editorName.value.trim());
-const editModalSubmitDisabled = computed(() => mutationLoading.value || !editModalName.value.trim() || !currentEditTag.value);
 
 async function focusEditorInput() {
   await nextTick();
-  editorInputRef.value?.focus();
-  editorInputRef.value?.select();
+  editorFormRef.value?.focus();
 }
 
 function resetEditor() {
   editorMode.value = null;
   editorTagId.value = null;
   editorName.value = '';
+  editorParentId.value = '';
   editorError.value = null;
 }
 
-function resetEditModal() {
-  editModalOpen.value = false;
-  editModalTagId.value = null;
-  editModalName.value = '';
-  editModalParentId.value = '';
-  editModalError.value = null;
-}
-
 function cancelEditor() {
+  if (mutationLoading.value) return;
   resetEditor();
 }
 
-function cancelEditModal() {
-  if (mutationLoading.value) return;
-  resetEditModal();
-}
-
 function startCreateRoot() {
+  if (editorMode.value === 'create-root') {
+    if (!editorName.value.trim()) {
+      resetEditor();
+      return;
+    }
+
+    void focusEditorInput();
+    return;
+  }
+
   editorMode.value = 'create-root';
   editorTagId.value = null;
   editorName.value = '';
+  editorParentId.value = '';
   editorError.value = null;
   void focusEditorInput();
 }
 
-async function focusEditModalInput() {
-  await nextTick();
-  editModalInputRef.value?.focus();
-  editModalInputRef.value?.select();
-}
-
-function openEditModal(tagId: number) {
+function startEdit(tagId: number) {
   const tag = tags.value.find((row) => row.id === tagId);
   if (!tag) return;
 
-  resetEditor();
-  editModalTagId.value = tagId;
-  editModalName.value = tag.name || '';
-  editModalParentId.value = tag.parent_id ?? '';
-  editModalError.value = null;
-  editModalOpen.value = true;
-  void focusEditModalInput();
+  editorMode.value = 'edit';
+  editorTagId.value = tagId;
+  editorName.value = tag.name || '';
+  editorParentId.value = tag.parent_id ?? '';
+  editorError.value = null;
+  void focusEditorInput();
 }
 
 function startCreateChild(tagId: number) {
@@ -447,6 +376,7 @@ function startCreateChild(tagId: number) {
   editorMode.value = 'create-child';
   editorTagId.value = tagId;
   editorName.value = '';
+  editorParentId.value = '';
   editorError.value = null;
   void focusEditorInput();
 }
@@ -484,46 +414,21 @@ async function submitEditor() {
         name,
         parent_id: editorTagId.value,
       });
+    } else if (editorMode.value === 'edit') {
+      const tag = currentEditorTag.value;
+      if (!tag) throw new Error('Tag not found.');
+
+      const parentId = editorParentId.value === '' ? null : Number(editorParentId.value);
+      await jsonApiUpdate('/api/ash/knowledge-tags', 'knowledge-tags', tag.id, {
+        name,
+        parent_id: parentId,
+      });
     }
 
     resetEditor();
   } catch (error) {
     console.error(error);
     editorError.value = describeMutationError(error, 'Failed to save tag.');
-  } finally {
-    mutationLoading.value = false;
-  }
-}
-
-async function submitEditModal() {
-  const tag = currentEditTag.value;
-  if (!tag) {
-    editModalError.value = 'Tag not found.';
-    return;
-  }
-
-  const name = editModalName.value.trim();
-  if (!name) {
-    editModalError.value = 'Name is required.';
-    return;
-  }
-
-  const parentId = editModalParentId.value === '' ? null : Number(editModalParentId.value);
-
-  mutationLoading.value = true;
-  editModalError.value = null;
-  tagMutationError.value = null;
-
-  try {
-    await jsonApiUpdate('/api/ash/knowledge-tags', 'knowledge-tags', tag.id, {
-      name,
-      parent_id: parentId,
-    });
-
-    resetEditModal();
-  } catch (error) {
-    console.error(error);
-    editModalError.value = describeMutationError(error, 'Failed to save tag.');
   } finally {
     mutationLoading.value = false;
   }
@@ -544,7 +449,6 @@ async function deleteTag(tagId: number) {
     await jsonApiDelete('/api/ash/knowledge-tags', tagId);
 
     if (editorTagId.value === tagId) resetEditor();
-    if (editModalTagId.value === tagId) resetEditModal();
 
     if (shouldClearFilter) {
       emit('clear-filter');
@@ -585,59 +489,14 @@ async function deleteTag(tagId: number) {
 
 .knowledge-tags-panel__add-button {
   width: 30px;
+  min-width: 30px;
   height: 30px;
-  font-size: 20px;
+  border-radius: 8px;
 }
 
-.knowledge-tags-panel__editor {
-  display: grid;
-  gap: 8px;
-  padding: 10px;
-  border: 1px solid var(--color-border);
-  border-radius: 12px;
-  background: var(--color-surface-subtle);
-}
-
-.knowledge-tags-panel__editor-title {
-  font-weight: 700;
-}
-
-.knowledge-tags-panel__editor-context {
-  margin: 0;
-}
-
-.knowledge-tags-panel__editor-field {
-  display: grid;
-  gap: 6px;
-}
-
-.knowledge-tags-panel__editor-actions {
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
-  gap: 8px;
-}
-
-:global(.knowledge-tag-edit-modal) {
-  width: min(520px, 95vw);
-}
-
-.tag-edit-modal {
-  display: grid;
-  gap: 14px;
-}
-
-.tag-edit-modal__header {
-  display: grid;
-  gap: 4px;
-}
-
-.tag-edit-modal__header p {
-  margin: 0;
-}
-
-.tag-edit-modal__field {
-  display: grid;
-  gap: 6px;
+.knowledge-tags-panel__add-button.active {
+  background: var(--color-info-bg);
+  border-color: var(--color-info-border-strong);
+  color: var(--color-info-text);
 }
 </style>

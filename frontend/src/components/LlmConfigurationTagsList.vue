@@ -266,6 +266,10 @@ watch(
   cursor: default;
 }
 
+button.llm-config-tags-list__main:hover:not(:disabled) {
+  background: transparent;
+}
+
 .llm-config-tags-list__label {
   min-width: 0;
   overflow: hidden;

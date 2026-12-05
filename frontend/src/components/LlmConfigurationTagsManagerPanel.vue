@@ -18,12 +18,14 @@
         <button
           type="button"
           class="icon-button llm-config-tags-panel__add-button"
+          :class="{ active: editorMode === 'create' && (!collapsible || expanded) }"
+          :aria-pressed="editorMode === 'create' && (!collapsible || expanded)"
           :disabled="mutationLoading"
           aria-label="Add tag"
           title="Add tag"
           @click="startCreate"
         >
-          +
+          <SvgIcon name="plus" :size="15" />
         </button>
         <button type="button" class="link" :disabled="!hasActiveFilter || mutationLoading" @click="emit('clear-filter')">
           Clear
@@ -33,30 +35,21 @@
     </div>
 
     <template v-if="!collapsible || expanded">
-      <form v-if="editorMode" class="llm-config-tags-panel__editor" @submit.prevent="submitEditor">
-        <div class="llm-config-tags-panel__editor-title">{{ editorTitle }}</div>
-        <p v-if="editorContext" class="muted llm-config-tags-panel__editor-context">{{ editorContext }}</p>
-
-        <label class="llm-config-tags-panel__editor-field">
-          <span>Name</span>
-          <input
-            ref="editorInputRef"
-            v-model="editorName"
-            type="text"
-            class="full"
-            placeholder="Tag name"
-            :disabled="mutationLoading"
-            @input="editorError = null"
-          />
-        </label>
-
-        <p v-if="editorError" class="error-text">{{ editorError }}</p>
-
-        <div class="llm-config-tags-panel__editor-actions">
-          <button type="button" :disabled="mutationLoading" @click="cancelEditor">Cancel</button>
-          <button type="submit" class="primary" :disabled="submitDisabled">{{ editorSubmitLabel }}</button>
-        </div>
-      </form>
+      <TagInlineForm
+        v-if="editorMode"
+        ref="editorFormRef"
+        v-model="editorName"
+        :mode="editorFormMode"
+        :placeholder="editorPlaceholder"
+        :aria-label="editorAriaLabel"
+        :context-icon="editorContextIcon"
+        :context-value="editorContextValue"
+        :loading="mutationLoading"
+        :error="editorError"
+        @update:model-value="editorError = null"
+        @submit="submitEditor"
+        @cancel="cancelEditor"
+      />
 
       <p v-if="tagsLoading" class="muted">Loading…</p>
       <p v-else-if="tagsError" class="error-text">{{ tagsError }}</p>
@@ -71,59 +64,21 @@
         :actionsDisabled="mutationLoading"
         @select="emit('select', $event)"
         @select-no-tags="emit('select-no-tags')"
-        @edit="openEditModal"
+        @edit="startEdit"
         @delete="deleteTag"
       />
 
       <p v-if="!tagsLoading && !tagsError && !tags.length" class="muted">No tags.</p>
     </template>
   </section>
-
-  <ModalWindow
-    :open="editModalOpen"
-    modal-class="llm-config-tag-edit-modal"
-    aria-label="Edit tag"
-    :cancel-disabled="mutationLoading"
-    @cancel="cancelEditModal"
-  >
-    <form class="tag-edit-modal" @submit.prevent="submitEditModal">
-      <div class="tag-edit-modal__header">
-        <strong>Edit tag</strong>
-        <p v-if="currentEditTag?.name" class="muted">{{ currentEditTag.name }}</p>
-      </div>
-
-      <label class="tag-edit-modal__field">
-        <span>Name</span>
-        <input
-          ref="editModalInputRef"
-          v-model="editModalName"
-          type="text"
-          class="full"
-          placeholder="Tag name"
-          :disabled="mutationLoading"
-          @input="editModalError = null"
-        />
-      </label>
-
-      <p v-if="editModalError" class="error-text">{{ editModalError }}</p>
-
-      <div class="modal-actions">
-        <div class="spacer"></div>
-        <button type="button" :disabled="mutationLoading" @click="cancelEditModal">Cancel</button>
-        <button type="submit" class="primary" :disabled="editModalSubmitDisabled">
-          {{ mutationLoading ? 'Saving…' : 'Save' }}
-        </button>
-      </div>
-    </form>
-  </ModalWindow>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue';
 import { useQuery } from '@tanstack/vue-query';
 import LlmConfigurationTagsList, { type LlmConfigurationTagListItem } from '@/components/LlmConfigurationTagsList.vue';
-import ModalWindow from '@/components/ModalWindow.vue';
 import SvgIcon from '@/components/icons/SvgIcon.vue';
+import TagInlineForm from '@/components/TagInlineForm.vue';
 import {
   fieldErrorsFromJsonApiErrors,
   formErrorsFromJsonApiErrors,
@@ -137,7 +92,7 @@ import {
 } from '@/api/jsonApi';
 import { serverStateKeys } from '@/features/serverState/queryClient';
 
-type EditorMode = 'create';
+type TagEditorMode = 'create' | 'edit';
 
 const props = withDefaults(
   defineProps<{
@@ -172,16 +127,11 @@ const emit = defineEmits<{
 const mutationError = ref<string | null>(null);
 const mutationLoading = ref(false);
 
-const editorMode = ref<EditorMode | null>(null);
+const editorMode = ref<TagEditorMode | null>(null);
 const editorTagId = ref<number | null>(null);
 const editorName = ref('');
 const editorError = ref<string | null>(null);
-const editorInputRef = ref<HTMLInputElement | null>(null);
-const editModalOpen = ref(false);
-const editModalTagId = ref<number | null>(null);
-const editModalName = ref('');
-const editModalError = ref<string | null>(null);
-const editModalInputRef = ref<HTMLInputElement | null>(null);
+const editorFormRef = ref<InstanceType<typeof TagInlineForm> | null>(null);
 
 function parseTagRow(resource: JsonApiResource): LlmConfigurationTagListItem | null {
   const id = toIntId(resource.id);
@@ -237,22 +187,15 @@ const currentEditorTag = computed(() => {
   return tags.value.find((tag) => tag.id === id) || null;
 });
 
-const currentEditTag = computed(() => {
-  const id = editModalTagId.value;
-  if (!id) return null;
-  return tags.value.find((tag) => tag.id === id) || null;
-});
-
-const editorTitle = computed(() => 'New tag');
-const editorContext = computed(() => currentEditorTag.value?.name || '');
-const editorSubmitLabel = computed(() => 'Create');
-const submitDisabled = computed(() => mutationLoading.value || !editorName.value.trim());
-const editModalSubmitDisabled = computed(() => mutationLoading.value || !editModalName.value.trim() || !currentEditTag.value);
+const editorFormMode = computed<'create' | 'edit'>(() => (editorMode.value === 'edit' ? 'edit' : 'create'));
+const editorPlaceholder = computed(() => (editorMode.value === 'edit' ? 'Tag name' : 'New tag'));
+const editorAriaLabel = computed(() => (editorMode.value === 'edit' ? 'Edit tag' : 'New tag'));
+const editorContextIcon = computed(() => (editorMode.value === 'edit' ? 'edit' : null));
+const editorContextValue = computed(() => (editorMode.value === 'edit' ? currentEditorTag.value?.name || null : null));
 
 async function focusEditorInput() {
   await nextTick();
-  editorInputRef.value?.focus();
-  editorInputRef.value?.select();
+  editorFormRef.value?.focus();
 }
 
 function resetEditor() {
@@ -262,24 +205,25 @@ function resetEditor() {
   editorError.value = null;
 }
 
-function resetEditModal() {
-  editModalOpen.value = false;
-  editModalTagId.value = null;
-  editModalName.value = '';
-  editModalError.value = null;
-}
-
 function cancelEditor() {
+  if (mutationLoading.value) return;
   resetEditor();
 }
 
-function cancelEditModal() {
-  if (mutationLoading.value) return;
-  resetEditModal();
-}
-
 function startCreate() {
-  if (props.collapsible && !props.expanded) emit('update:expanded', true);
+  const wasCollapsed = props.collapsible && !props.expanded;
+  if (wasCollapsed) emit('update:expanded', true);
+
+  if (!wasCollapsed && editorMode.value === 'create') {
+    if (!editorName.value.trim()) {
+      resetEditor();
+      return;
+    }
+
+    void focusEditorInput();
+    return;
+  }
+
   editorMode.value = 'create';
   editorTagId.value = null;
   editorName.value = '';
@@ -287,22 +231,16 @@ function startCreate() {
   void focusEditorInput();
 }
 
-async function focusEditModalInput() {
-  await nextTick();
-  editModalInputRef.value?.focus();
-  editModalInputRef.value?.select();
-}
-
-function openEditModal(tagId: number) {
+function startEdit(tagId: number) {
   const tag = tags.value.find((row) => row.id === tagId);
   if (!tag) return;
 
-  resetEditor();
-  editModalTagId.value = tagId;
-  editModalName.value = tag.name || '';
-  editModalError.value = null;
-  editModalOpen.value = true;
-  void focusEditModalInput();
+  if (props.collapsible && !props.expanded) emit('update:expanded', true);
+  editorMode.value = 'edit';
+  editorTagId.value = tagId;
+  editorName.value = tag.name || '';
+  editorError.value = null;
+  void focusEditorInput();
 }
 
 async function submitEditor() {
@@ -319,41 +257,18 @@ async function submitEditor() {
   mutationError.value = null;
 
   try {
-    await jsonApiCreate('/api/ash/llm-configuration-tags', 'llm-configuration-tags', { name });
+    if (editorMode.value === 'create') {
+      await jsonApiCreate('/api/ash/llm-configuration-tags', 'llm-configuration-tags', { name });
+    } else {
+      const tag = currentEditorTag.value;
+      if (!tag) throw new Error('Tag not found.');
+      await jsonApiUpdate('/api/ash/llm-configuration-tags', 'llm-configuration-tags', tag.id, { name });
+    }
 
     resetEditor();
   } catch (error) {
     console.error(error);
     editorError.value = describeMutationError(error, 'Failed to save tag.');
-  } finally {
-    mutationLoading.value = false;
-  }
-}
-
-async function submitEditModal() {
-  const tag = currentEditTag.value;
-  if (!tag) {
-    editModalError.value = 'Tag not found.';
-    return;
-  }
-
-  const name = editModalName.value.trim();
-  if (!name) {
-    editModalError.value = 'Name is required.';
-    return;
-  }
-
-  mutationLoading.value = true;
-  editModalError.value = null;
-  mutationError.value = null;
-
-  try {
-    await jsonApiUpdate('/api/ash/llm-configuration-tags', 'llm-configuration-tags', tag.id, { name });
-
-    resetEditModal();
-  } catch (error) {
-    console.error(error);
-    editModalError.value = describeMutationError(error, 'Failed to save tag.');
   } finally {
     mutationLoading.value = false;
   }
@@ -373,7 +288,6 @@ async function deleteTag(tagId: number) {
     await jsonApiDelete('/api/ash/llm-configuration-tags', tagId);
 
     if (editorTagId.value === tagId) resetEditor();
-    if (editModalTagId.value === tagId) resetEditModal();
 
 
     if (shouldClearFilter) emit('clear-filter');
@@ -417,8 +331,9 @@ async function deleteTag(tagId: number) {
   text-align: left;
 }
 
-.llm-config-tags-panel__section-toggle:hover,
-.llm-config-tags-panel__section-toggle:focus-visible {
+button.llm-config-tags-panel__section-toggle:hover:not(:disabled),
+button.llm-config-tags-panel__section-toggle:focus-visible {
+  background: transparent;
   color: var(--color-primary);
 }
 
@@ -432,59 +347,14 @@ async function deleteTag(tagId: number) {
 
 .llm-config-tags-panel__add-button {
   width: 30px;
+  min-width: 30px;
   height: 30px;
-  font-size: 20px;
+  border-radius: 8px;
 }
 
-.llm-config-tags-panel__editor {
-  display: grid;
-  gap: 8px;
-  padding: 10px;
-  border: 1px solid var(--color-border);
-  border-radius: 12px;
-  background: var(--color-surface-subtle);
-}
-
-.llm-config-tags-panel__editor-title {
-  font-weight: 700;
-}
-
-.llm-config-tags-panel__editor-context {
-  margin: 0;
-}
-
-.llm-config-tags-panel__editor-field {
-  display: grid;
-  gap: 6px;
-}
-
-.llm-config-tags-panel__editor-actions {
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
-  gap: 8px;
-}
-
-:global(.llm-config-tag-edit-modal) {
-  width: min(520px, 95vw);
-}
-
-.tag-edit-modal {
-  display: grid;
-  gap: 14px;
-}
-
-.tag-edit-modal__header {
-  display: grid;
-  gap: 4px;
-}
-
-.tag-edit-modal__header p {
-  margin: 0;
-}
-
-.tag-edit-modal__field {
-  display: grid;
-  gap: 6px;
+.llm-config-tags-panel__add-button.active {
+  background: var(--color-info-bg);
+  border-color: var(--color-info-border-strong);
+  color: var(--color-info-text);
 }
 </style>
