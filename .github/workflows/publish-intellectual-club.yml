@@ -115,8 +115,6 @@ jobs:
             if [ "${EVENT_NAME}" = "pull_request" ]; then
               # Pull requests check out a merge commit whose first parent is the
               # base branch tip, so this diff is exactly the pull request change.
-              # Publication jobs ignore these flags for pull requests; preview
-              # builds use shell_outlet to decide whether to rebuild the outlet.
               base="$(git rev-parse "${AFTER_SHA}^1")"
             else
               zero_sha="0000000000000000000000000000000000000000"
@@ -1056,8 +1054,6 @@ jobs:
       - prepare
       - frontend
     if: needs.prepare.outputs.preview == 'true'
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
 
     steps:
       - name: Checkout release commit
@@ -1092,8 +1088,7 @@ jobs:
             org.intellectualclub.preview.head-sha=${{ needs.prepare.outputs.preview_head_sha }}
 
       # Preview images are amd64 only to keep pull request builds short.
-      - name: Build and push image by digest
-        id: build
+      - name: Publish preview app
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -1105,120 +1100,9 @@ jobs:
             BUILD_COMMIT_SHA=${{ needs.prepare.outputs.commit_sha }}
           platforms: linux/amd64
           labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=${{ env.APP_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          push: true
+          tags: ${{ env.APP_IMAGE }}:pr-${{ needs.prepare.outputs.preview_pr_number }}
           cache-from: |
             type=gha,scope=preview-app-amd64
             type=gha,scope=app-amd64
           cache-to: type=gha,scope=preview-app-amd64,mode=max
-
-  build-preview-shell-outlet:
-    name: Build preview shell outlet image
-    permissions:
-      contents: read
-      packages: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    needs: prepare
-    if: needs.prepare.outputs.preview == 'true' && needs.prepare.outputs.shell_outlet == 'true'
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
-
-    steps:
-      - name: Checkout release commit
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.commit_sha }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.SHELL_OUTLET_IMAGE }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.intellectualclub.preview.pr=${{ needs.prepare.outputs.preview_pr_number }}
-
-      - name: Build and push image by digest
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./native_tools/outlet-shell-image/Dockerfile
-          platforms: linux/amd64
-          labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=${{ env.SHELL_OUTLET_IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: |
-            type=gha,scope=preview-shell-outlet-amd64
-            type=gha,scope=shell-outlet-amd64
-          cache-to: type=gha,scope=preview-shell-outlet-amd64,mode=max
-
-  publish-preview:
-    name: Publish preview images
-    permissions:
-      contents: read
-      packages: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs:
-      - prepare
-      - build-preview-app
-      - build-preview-shell-outlet
-    # The outlet build is skipped when the pull request does not touch it.
-    if: >-
-      ${{
-        !cancelled() &&
-        needs.prepare.outputs.preview == 'true' &&
-        needs.build-preview-app.result == 'success' &&
-        (needs.build-preview-shell-outlet.result == 'success' ||
-         needs.build-preview-shell-outlet.result == 'skipped')
-      }}
-
-    steps:
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Consumers may react as soon as the app tag moves, so the outlet tag is
-      # published first. An unchanged outlet reuses the current main image.
-      - name: Tag preview images
-        env:
-          APP_DIGEST: ${{ needs.build-preview-app.outputs.digest }}
-          OUTLET_DIGEST: ${{ needs.build-preview-shell-outlet.outputs.digest }}
-          PR_NUMBER: ${{ needs.prepare.outputs.preview_pr_number }}
-        run: |
-          set -euo pipefail
-
-          tag="pr-${PR_NUMBER}"
-          if [ -z "${APP_DIGEST}" ]; then
-            echo "Missing preview app digest" >&2
-            exit 1
-          fi
-
-          if [ -n "${OUTLET_DIGEST}" ]; then
-            outlet_source="${SHELL_OUTLET_IMAGE}@${OUTLET_DIGEST}"
-          else
-            outlet_source="${SHELL_OUTLET_IMAGE}:main"
-          fi
-
-          docker buildx imagetools create -t "${SHELL_OUTLET_IMAGE}:${tag}" "${outlet_source}"
-          docker buildx imagetools create -t "${APP_IMAGE}:${tag}" "${APP_IMAGE}@${APP_DIGEST}"
-
-          {
-            echo "### Preview images"
-            echo
-            echo "- App: \`${APP_IMAGE}:${tag}\` (${APP_DIGEST})"
-            echo "- Shell outlet: \`${SHELL_OUTLET_IMAGE}:${tag}\` (from \`${outlet_source}\`)"
-          } >>"${GITHUB_STEP_SUMMARY}"

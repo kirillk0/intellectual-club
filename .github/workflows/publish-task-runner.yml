@@ -1,0 +1,78 @@
+name: Publish task runner
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - native_tools/Cargo.toml
+      - native_tools/Cargo.lock
+      - native_tools/crates/outlet-core/**
+      - native_tools/crates/outlet-task-container/**
+      - .github/workflows/publish-task-runner.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-task-runner-main
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    env:
+      IMAGE: ghcr.io/kirillk0/intellectual-club
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.92.0"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native_tools -> target
+      - name: Test runner and Docker integration
+        working-directory: native_tools
+        run: |
+          cargo test --locked -p outlet-core -p outlet-task-container
+          docker pull python:3.12-bookworm
+          cargo test --locked -p outlet-task-container --test docker_provider -- --ignored --test-threads=1
+      - name: Compile release binary
+        working-directory: native_tools
+        run: cargo build --locked --release -p outlet-task-container
+      - name: Prepare image context
+        run: |
+          mkdir -p build/runner-image
+          install -m 755 native_tools/target/release/outlet-task-container build/runner-image/
+          cp native_tools/crates/outlet-task-container/Dockerfile build/runner-image/
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Publish runner image
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: build/runner-image
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:task-runner-main
+            ${{ env.IMAGE }}:task-runner-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Attest main runner digest
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
