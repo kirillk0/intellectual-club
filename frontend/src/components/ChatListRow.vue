@@ -112,9 +112,10 @@ function openActionsFromButton(event: MouseEvent) {
 function handleContextMenu(event: MouseEvent) {
   if (!props.actions) return;
 
-  // Keep the native context menu for nested links instead of applying row actions.
-  const link = (event.target as Element | null)?.closest('a');
-  if (link && link !== primaryLinkRef.value) return;
+  const target = event.target as Element | null;
+  const link = target?.closest('a');
+  // The primary link wraps the preview too. Only its name and the focused link use the browser menu.
+  if (link && (link !== primaryLinkRef.value || target === link || target?.closest('.chat-result-name'))) return;
 
   event.preventDefault();
 

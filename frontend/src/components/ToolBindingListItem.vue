@@ -14,13 +14,11 @@
       </div>
     </div>
 
-    <div
-      :class="['tool-binding-list-item__body', openable && 'tool-binding-list-item__body--openable']"
-      :role="openable ? 'button' : undefined"
-      :tabindex="openable ? 0 : undefined"
-      @click="emitOpen"
-      @keydown.enter.prevent="emitOpen"
-      @keydown.space.prevent="emitOpen"
+    <component
+      :is="bodyHref ? 'a' : 'div'"
+      class="tool-binding-list-item__body"
+      :href="bodyHref"
+      @click.left.exact="openBody"
     >
       <div class="tool-binding-list-item__body-main">
         <div class="tool-binding-list-item__title-line">
@@ -47,7 +45,7 @@
         <slot name="meta"></slot>
         <slot name="footer"></slot>
       </div>
-    </div>
+    </component>
 
     <div v-if="slots.secondary" class="tool-binding-list-item__secondary">
       <slot name="secondary"></slot>
@@ -67,7 +65,7 @@ const props = withDefaults(
     typeTitle?: string | null;
     isOutlet?: boolean;
     isOnline?: boolean;
-    openable?: boolean;
+    bodyHref?: string;
     shadowed?: boolean;
     shadowedReason?: string;
     as?: 'div' | 'label';
@@ -78,7 +76,6 @@ const props = withDefaults(
     typeTitle: '',
     isOutlet: false,
     isOnline: false,
-    openable: false,
     shadowed: false,
     shadowedReason: 'Another enabled tool with this alias has priority.',
     as: 'div',
@@ -97,10 +94,11 @@ const titleText = computed(() => {
   return type ? `${primary} - ${type}` : primary;
 });
 
-const emitOpen = () => {
-  if (!props.openable) return;
+function openBody(event: MouseEvent) {
+  if (!props.bodyHref) return;
+  event.preventDefault();
   emit('open');
-};
+}
 </script>
 
 <style scoped>
@@ -125,15 +123,15 @@ const emitOpen = () => {
   min-width: 0;
 }
 
-.tool-binding-list-item__body--openable {
-  cursor: pointer;
+a.tool-binding-list-item__body:hover {
+  text-decoration: none;
 }
 
-.tool-binding-list-item__body--openable:hover .tool-binding-list-item__name {
+a.tool-binding-list-item__body:hover .tool-binding-list-item__name {
   text-decoration: underline;
 }
 
-.tool-binding-list-item__body--openable:focus-visible {
+a.tool-binding-list-item__body:focus-visible {
   outline: 2px solid var(--color-focus);
   outline-offset: 2px;
   border-radius: 6px;

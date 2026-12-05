@@ -225,6 +225,22 @@ describe('chat list actions menu', () => {
     expect(apiMocks.post).not.toHaveBeenCalled();
   });
 
+  it('keeps the browser menu on the chat name and opens chat actions on the metadata', async () => {
+    await mountList();
+    const row = rows()[0];
+    const name = row.get('.chat-result-name').element;
+    expect(name.closest('a')?.getAttribute('href')).toBe('/chats/1');
+
+    const contextMenu = () => new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
+    expect(name.dispatchEvent(contextMenu())).toBe(true);
+    await flushPromises();
+    expect(menu()).toBeNull();
+
+    expect(row.get('.chat-result-meta').element.dispatchEvent(contextMenu())).toBe(false);
+    await flushPromises();
+    expect(menuItem('Edit note')).toBeTruthy();
+  });
+
   it('offers read-state actions for shared chats but restricts edit and delete', async () => {
     await mountList();
 

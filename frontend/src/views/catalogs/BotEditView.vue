@@ -254,7 +254,7 @@
                   :image="selectedHandoffBlock.image"
                   :version="selectedHandoffBlock.version"
                   :tokenCount="selectedHandoffBlock.token_count"
-                  :openable="true"
+                  :bodyHref="`/catalogs/knowledge-blocks/${selectedHandoffBlock.id}`"
                   @open="openBlockEditor(selectedHandoffBlock.id)"
                 />
               </div>

@@ -33,7 +33,7 @@
         :isOnline="toolIsOnline?.(item)"
         :shadowed="isShadowed(item)"
         :shadowedReason="shadowedReason(item)"
-        :openable="openable"
+        :bodyHref="openable && item.tool_instance_id ? `/catalogs/tools/${item.tool_instance_id}` : undefined"
         @open="handleOpen(item)"
       >
         <template v-if="showToggle" #leading>

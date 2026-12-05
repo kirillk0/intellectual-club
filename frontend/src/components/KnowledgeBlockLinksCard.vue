@@ -41,7 +41,7 @@
         :meta="blockMeta(item)"
         :version="blockVersionText(item)"
         :tokenCount="blockTokenCountValue(item)"
-        :openable="openable"
+        :bodyHref="openable ? `/catalogs/knowledge-blocks/${item.block}` : undefined"
         @open="handleOpen(item.block)"
       >
         <template v-if="showToggle" #leading>

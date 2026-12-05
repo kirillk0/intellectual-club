@@ -34,12 +34,12 @@
 
       <section v-else class="card stack">
         <div class="list catalog-list">
-          <button
+          <CatalogRecordLink
             v-for="user in visibleUsers"
             :key="user.id"
-            type="button"
             class="row catalog-row"
-            @click="openUser(user.id)"
+            :href="`/administration/users/${user.id}`"
+            :records="visibleUsers"
           >
             <div class="catalog-row__main">
               <div class="catalog-row__title">
@@ -55,7 +55,7 @@
               <span v-if="user.id === currentUser?.id" class="badge">You</span>
               <span class="catalog-row__chevron" aria-hidden="true">›</span>
             </div>
-          </button>
+          </CatalogRecordLink>
         </div>
 
         <p v-if="!visibleUsers.length" class="muted">No users found.</p>
@@ -72,6 +72,7 @@ import AdministrationNav from '@/components/AdministrationNav.vue';
 import InitialRoutePlaceholder from '@/components/InitialRoutePlaceholder.vue';
 import SvgIcon from '@/components/icons/SvgIcon.vue';
 import PullToRefresh from '@/components/PullToRefresh.vue';
+import CatalogRecordLink from '@/components/CatalogRecordLink.vue';
 import StackToolbarTeleport from '@/components/StackToolbarTeleport.vue';
 import { listAdminUsers } from '@/api/adminAshApi';
 import { createRecordset } from '@/features/catalogs/model/recordsets';
@@ -142,12 +143,6 @@ const visibleUsers = computed(() => {
     normalize(`${user.username} ${user.is_admin ? 'administrator admin' : 'standard user'}`).includes(q)
   );
 });
-
-function openUser(id: number) {
-  const ids = visibleUsers.value.map((user) => user.id);
-  const recordsetKey = createRecordset(ids);
-  stackNav.open({ path: `/administration/users/${id}`, query: { recordsetKey } });
-}
 
 function createUser() {
   const ids = visibleUsers.value.map((user) => user.id);

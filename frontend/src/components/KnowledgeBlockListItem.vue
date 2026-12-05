@@ -4,11 +4,8 @@
     class="row kb-list-item"
     :class="{
       'kb-list-item--with-controls': hasControls,
-      'kb-list-item--button': as === 'button',
       disabled,
     }"
-    :type="as === 'button' ? 'button' : undefined"
-    @click="emitRootOpen"
   >
     <div v-if="hasControls" class="kb-list-item__controls">
       <slot name="leading"></slot>
@@ -18,13 +15,11 @@
     </div>
 
     <div class="kb-list-item__content-row">
-      <div
-        :class="['kb-list-item__body', bodyOpenable && 'kb-list-item__body--openable']"
-        :role="bodyOpenable ? 'button' : undefined"
-        :tabindex="bodyOpenable ? 0 : undefined"
-        @click="emitOpen"
-        @keydown.enter.prevent="emitOpen"
-        @keydown.space.prevent="emitOpen"
+      <component
+        :is="bodyHref ? 'a' : 'div'"
+        class="kb-list-item__body"
+        :href="bodyHref"
+        @click.left.exact="openBody"
       >
         <div class="kb-list-item__title-line">
           <span class="kb-list-item__title">{{ name }}</span>
@@ -41,7 +36,7 @@
           </span>
         </div>
         <slot name="meta"></slot>
-      </div>
+      </component>
 
       <ImageThumbnail
         class="kb-list-item__thumbnail"
@@ -60,7 +55,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, useSlots } from 'vue';
+import { computed, useSlots, type Component } from 'vue';
 import ImageThumbnail from '@/components/ImageThumbnail.vue';
 import type { ImageAsset } from '@/types/api';
 import { formatEstimatedTokens, formatEstimatedTokensCompact } from '@/utils/tokens';
@@ -72,16 +67,15 @@ const props = withDefaults(
     meta?: string;
     version?: string | null;
     tokenCount?: number | string | null;
-    openable?: boolean;
+    bodyHref?: string;
     disabled?: boolean;
-    as?: 'div' | 'label' | 'button';
+    as?: 'div' | 'label' | Component;
   }>(),
   {
     image: null,
     meta: '',
     version: '',
     tokenCount: null,
-    openable: false,
     disabled: false,
     as: 'div',
   }
@@ -93,8 +87,6 @@ const emit = defineEmits<{
 
 const slots = useSlots();
 const hasControls = computed(() => Boolean(slots.leading || slots.actions));
-const isRootButton = computed(() => props.as === 'button');
-const bodyOpenable = computed(() => Boolean(props.openable && !isRootButton.value));
 const badgeText = computed(() => {
   const text = String(props.version || '').trim();
   if (!text) return '';
@@ -111,15 +103,11 @@ const compactTokenText = computed(() => {
   return formatEstimatedTokensCompact(props.tokenCount);
 });
 
-const emitOpen = () => {
-  if (!props.openable || isRootButton.value) return;
+function openBody(event: MouseEvent) {
+  if (!props.bodyHref) return;
+  event.preventDefault();
   emit('open');
-};
-
-const emitRootOpen = () => {
-  if (!props.openable || !isRootButton.value) return;
-  emit('open');
-};
+}
 </script>
 
 <style scoped>
@@ -129,25 +117,6 @@ const emitRootOpen = () => {
   align-items: stretch;
   gap: 8px;
   padding: 10px;
-}
-
-.kb-list-item--button {
-  width: 100%;
-  text-align: left;
-  background: var(--color-surface);
-  border-color: var(--color-border);
-  transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
-}
-
-.kb-list-item--button:hover {
-  background: var(--color-surface-hover);
-  border-color: var(--color-border-strong);
-  box-shadow: var(--shadow-soft);
-}
-
-.kb-list-item--button:focus-visible {
-  outline: 2px solid var(--color-primary);
-  outline-offset: 2px;
 }
 
 .kb-list-item.disabled {
@@ -194,17 +163,16 @@ const emitRootOpen = () => {
   flex: 0 0 auto;
 }
 
-.kb-list-item__body--openable,
-.kb-list-item--button {
-  cursor: pointer;
+a.kb-list-item__body:hover {
+  text-decoration: none;
 }
 
-.kb-list-item__body--openable:hover .kb-list-item__title,
-.kb-list-item--button:hover .kb-list-item__title {
+a.kb-list-item__body:hover .kb-list-item__title,
+.catalog-row:hover .kb-list-item__title {
   text-decoration: underline;
 }
 
-.kb-list-item__body--openable:focus-visible {
+a.kb-list-item__body:focus-visible {
   outline: 2px solid var(--color-focus);
   outline-offset: 2px;
   border-radius: 6px;

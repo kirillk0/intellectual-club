@@ -78,12 +78,12 @@
 
             <section v-else class="card stack">
               <div class="list catalog-list">
-                <button
+                <CatalogRecordLink
                   v-for="t in visibleTools"
                   :key="t.id"
-                  type="button"
                   class="row catalog-row"
-                  @click="openTool(t.id)"
+                  :href="`/catalogs/tools/${t.id}`"
+                  :records="visibleTools"
                 >
                   <div class="catalog-row__main">
                     <div class="catalog-row__title">
@@ -118,7 +118,7 @@
                     <span v-if="t.rps_limit !== null" class="badge">{{ t.rps_limit }} rps</span>
                     <span class="catalog-row__chevron" aria-hidden="true">›</span>
                   </div>
-                </button>
+                </CatalogRecordLink>
               </div>
 
               <p v-if="!visibleTools.length" class="muted">No tools found.</p>
@@ -198,6 +198,7 @@ import { useQuery } from '@tanstack/vue-query';
 import { useRoute, useRouter } from 'vue-router';
 import InitialRoutePlaceholder from '@/components/InitialRoutePlaceholder.vue';
 import PullToRefresh from '@/components/PullToRefresh.vue';
+import CatalogRecordLink from '@/components/CatalogRecordLink.vue';
 import StackToolbarTeleport from '@/components/StackToolbarTeleport.vue';
 import ToolTypeBadge from '@/components/ToolTypeBadge.vue';
 import { jsonApiList, toIntId, type JsonApiResource } from '@/api/jsonApi';
@@ -423,12 +424,6 @@ function selectType(type: string) {
 function clearType() {
   selectedToolType.value = '';
   if (isMobile.value) closeTypesOverlay();
-}
-
-function openTool(id: number) {
-  const ids = visibleTools.value.map((t) => t.id);
-  const recordsetKey = createRecordset(ids);
-  stackNav.open({ path: `/catalogs/tools/${id}`, query: { recordsetKey } });
 }
 
 function createTool() {

@@ -203,7 +203,7 @@
               :image="contextBlockImage(item.block)"
               :version="contextBlockVersion(item.block)"
               :tokenCount="contextBlockTokenCount(item.block)"
-              :openable="true"
+              :bodyHref="`/catalogs/knowledge-blocks/${item.block}`"
               @open="emit('open-context-block-editor', item.block)"
             />
           </div>

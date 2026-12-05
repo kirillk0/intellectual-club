@@ -46,12 +46,12 @@
 
       <section v-else class="card stack">
         <div class="list catalog-list">
-          <button
+          <CatalogRecordLink
             v-for="b in visibleBots"
             :key="b.id"
-            type="button"
             class="row catalog-row"
-            @click="openBot(b.id)"
+            :href="`/catalogs/bots/${b.id}`"
+            :records="visibleBots"
           >
             <div class="catalog-row__main">
               <div class="catalog-row__title">
@@ -65,7 +65,7 @@
             <div class="catalog-row__meta">
               <span class="catalog-row__chevron" aria-hidden="true">›</span>
             </div>
-          </button>
+          </CatalogRecordLink>
         </div>
 
         <p v-if="!visibleBots.length" class="muted">No bots found.</p>
@@ -81,6 +81,7 @@ import { useRoute, useRouter } from 'vue-router';
 import ImageThumbnail from '@/components/ImageThumbnail.vue';
 import InitialRoutePlaceholder from '@/components/InitialRoutePlaceholder.vue';
 import PullToRefresh from '@/components/PullToRefresh.vue';
+import CatalogRecordLink from '@/components/CatalogRecordLink.vue';
 import StackToolbarTeleport from '@/components/StackToolbarTeleport.vue';
 import { parseImageAsset } from '@/features/media/image';
 import { jsonApiList, toIntId, type JsonApiResource } from '@/api/jsonApi';
@@ -203,12 +204,6 @@ const visibleBots = computed(() => {
     : bots.value.filter((b) => normalize(`${b.name} ${resourcesLabel(b)}`).includes(q));
   return sortBotsByPreference(filtered, botSortMode.value);
 });
-
-function openBot(id: number) {
-  const ids = visibleBots.value.map((b) => b.id);
-  const recordsetKey = createRecordset(ids);
-  stackNav.open({ path: `/catalogs/bots/${id}`, query: { recordsetKey } });
-}
 
 function createBot() {
   const ids = visibleBots.value.map((b) => b.id);

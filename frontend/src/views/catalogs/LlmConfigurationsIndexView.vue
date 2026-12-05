@@ -174,12 +174,12 @@
 
           <section v-else class="card stack">
             <div class="list catalog-list">
-              <button
+              <CatalogRecordLink
                 v-for="c in visibleConfigs"
                 :key="c.id"
-                type="button"
                 class="row catalog-row"
-                @click="openConfig(c.id)"
+                :href="`/catalogs/llm-configurations/${c.id}`"
+                :records="visibleConfigs"
               >
                 <div class="catalog-row__main">
                   <div class="catalog-row__title">
@@ -212,7 +212,7 @@
                   <span class="status-dot" :class="c.enabled ? 'success' : 'danger'" :title="c.enabled ? 'Enabled' : 'Disabled'" />
                   <span class="catalog-row__chevron" aria-hidden="true">›</span>
                 </div>
-              </button>
+              </CatalogRecordLink>
             </div>
 
             <p v-if="!visibleConfigs.length" class="muted">No configurations found.</p>
@@ -383,6 +383,7 @@ import InitialRoutePlaceholder from '@/components/InitialRoutePlaceholder.vue';
 import LlmConfigurationNav from '@/components/LlmConfigurationNav.vue';
 import LlmConfigurationTagsManagerPanel from '@/components/LlmConfigurationTagsManagerPanel.vue';
 import PullToRefresh from '@/components/PullToRefresh.vue';
+import CatalogRecordLink from '@/components/CatalogRecordLink.vue';
 import StackToolbarTeleport from '@/components/StackToolbarTeleport.vue';
 import { jsonApiList, relationshipId, toIntId, type JsonApiResource } from '@/api/jsonApi';
 import { createRecordset } from '@/features/catalogs/model/recordsets';
@@ -724,12 +725,6 @@ function ensureSelectedProviderIsAvailable() {
   const next: LocationQueryRaw = { ...route.query };
   delete next.provider;
   router.replace({ query: next }).catch(() => {});
-}
-
-function openConfig(id: number) {
-  const ids = visibleConfigs.value.map((c) => c.id);
-  const recordsetKey = createRecordset(ids);
-  stackNav.open({ path: `/catalogs/llm-configurations/${id}`, query: { recordsetKey } });
 }
 
 function createConfig() {

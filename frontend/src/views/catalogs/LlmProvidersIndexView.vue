@@ -34,12 +34,12 @@
 
       <section v-else class="card stack">
         <div class="list catalog-list">
-          <button
+          <CatalogRecordLink
             v-for="p in visibleProviders"
             :key="p.id"
-            type="button"
             class="row catalog-row"
-            @click="openProvider(p.id)"
+            :href="`/catalogs/llm-providers/${p.id}`"
+            :records="visibleProviders"
           >
             <div class="catalog-row__main">
               <div class="catalog-row__title">
@@ -56,7 +56,7 @@
               <span class="badge">{{ providerTypeLabel(p.type) }}</span>
               <span class="catalog-row__chevron" aria-hidden="true">›</span>
             </div>
-          </button>
+          </CatalogRecordLink>
         </div>
 
         <p v-if="!visibleProviders.length" class="muted">No providers found.</p>
@@ -72,6 +72,7 @@ import { useRoute, useRouter } from 'vue-router';
 import InitialRoutePlaceholder from '@/components/InitialRoutePlaceholder.vue';
 import LlmConfigurationNav from '@/components/LlmConfigurationNav.vue';
 import PullToRefresh from '@/components/PullToRefresh.vue';
+import CatalogRecordLink from '@/components/CatalogRecordLink.vue';
 import StackToolbarTeleport from '@/components/StackToolbarTeleport.vue';
 import { jsonApiList, toIntId, type JsonApiResource } from '@/api/jsonApi';
 import { createRecordset } from '@/features/catalogs/model/recordsets';
@@ -153,12 +154,6 @@ const visibleProviders = computed(() => {
   if (!q) return providers.value;
   return providers.value.filter((p) => normalize(`${p.name} ${p.type} ${p.base_url}`).includes(q));
 });
-
-function openProvider(id: number) {
-  const ids = visibleProviders.value.map((p) => p.id);
-  const recordsetKey = createRecordset(ids);
-  stackNav.open({ path: `/catalogs/llm-providers/${id}`, query: { recordsetKey } });
-}
 
 function createProvider() {
   const ids = visibleProviders.value.map((p) => p.id);

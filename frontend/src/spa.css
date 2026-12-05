@@ -1183,6 +1183,7 @@ input[type='search']:has(~ .search-clear-button)::-webkit-search-cancel-button {
 }
 
 .catalog-row:hover {
+  text-decoration: none;
   background: var(--color-surface-hover);
   border-color: var(--color-border-strong);
   box-shadow: var(--shadow-soft);

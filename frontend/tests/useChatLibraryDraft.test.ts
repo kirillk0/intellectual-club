@@ -276,8 +276,8 @@ describe('chat library binding controls', () => {
       [{ kind: 'personal_block', binding_id: 1, enabled: null }],
       [{ kind: 'personal_tool', binding_id: 1, enabled: null }],
     ]);
-    await blocks[0].get('[role="button"]').trigger('click');
-    await tools[1].get('[role="button"]').trigger('click');
+    await blocks[0].get('a[href="/catalogs/knowledge-blocks/31"]').trigger('click');
+    await tools[1].get('a[href="/catalogs/tools/42"]').trigger('click');
     expect(wrapper.emitted('open-chat-block-editor')).toEqual([[31, [31, 32]]]);
     expect(wrapper.emitted('open-chat-tool-editor')).toEqual([[42, [41, 42]]]);
     wrapper.unmount();

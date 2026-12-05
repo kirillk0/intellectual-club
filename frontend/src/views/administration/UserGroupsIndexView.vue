@@ -34,12 +34,12 @@
 
       <section v-else class="card stack">
         <div class="list catalog-list">
-          <button
+          <CatalogRecordLink
             v-for="group in visibleGroups"
             :key="group.id"
-            type="button"
             class="row catalog-row"
-            @click="openGroup(group.id)"
+            :href="`/administration/user-groups/${group.id}`"
+            :records="visibleGroups"
           >
             <div class="catalog-row__main">
               <div class="catalog-row__title">
@@ -53,7 +53,7 @@
             <div class="catalog-row__meta">
               <span class="catalog-row__chevron" aria-hidden="true">›</span>
             </div>
-          </button>
+          </CatalogRecordLink>
         </div>
 
         <p v-if="!visibleGroups.length" class="muted">No groups found.</p>
@@ -70,6 +70,7 @@ import AdministrationNav from '@/components/AdministrationNav.vue';
 import InitialRoutePlaceholder from '@/components/InitialRoutePlaceholder.vue';
 import SvgIcon from '@/components/icons/SvgIcon.vue';
 import PullToRefresh from '@/components/PullToRefresh.vue';
+import CatalogRecordLink from '@/components/CatalogRecordLink.vue';
 import StackToolbarTeleport from '@/components/StackToolbarTeleport.vue';
 import { listAdminUserGroups } from '@/api/adminAshApi';
 import { createRecordset } from '@/features/catalogs/model/recordsets';
@@ -144,12 +145,6 @@ const visibleGroups = computed(() => {
     normalize(`${group.name} ${memberCountLabel(group)}`).includes(q)
   );
 });
-
-function openGroup(id: number) {
-  const ids = visibleGroups.value.map((group) => group.id);
-  const recordsetKey = createRecordset(ids);
-  stackNav.open({ path: `/administration/user-groups/${id}`, query: { recordsetKey } });
-}
 
 function createGroup() {
   const ids = visibleGroups.value.map((group) => group.id);

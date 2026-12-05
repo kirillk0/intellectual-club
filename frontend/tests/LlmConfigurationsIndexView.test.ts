@@ -14,6 +14,7 @@ vi.mock('@/api/jsonApi', async () => {
   };
 });
 
+import { getRecordset } from '@/features/catalogs/model/recordsets';
 import LlmConfigurationsIndexView from '@/views/catalogs/LlmConfigurationsIndexView.vue';
 import {
   SERVER_STATE_QUERY_ROOT,
@@ -189,7 +190,7 @@ describe('LlmConfigurationsIndexView atomic snapshots', () => {
       history: createMemoryHistory(),
       routes: [
         {
-          path: '/catalogs/llm-configurations',
+          path: '/catalogs/llm-configurations/:id?',
           component: { template: '<div />' },
         },
       ],
@@ -238,6 +239,25 @@ describe('LlmConfigurationsIndexView atomic snapshots', () => {
     await tagsToggle.trigger('click');
     expect(tagsToggle.attributes('aria-expanded')).toBe('false');
     expect(wrapper.text()).not.toContain('No tags.');
+
+    const link = wrapper.get('a.catalog-row');
+    expect(link.attributes('href')).toBe('/catalogs/llm-configurations/28');
+    for (const modifiers of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { button: 1 }]) {
+      let handledByLink: boolean | undefined;
+      link.element.addEventListener('click', (event) => {
+        handledByLink = event.defaultPrevented;
+        event.preventDefault();
+      }, { once: true });
+      await link.trigger('click', modifiers);
+      expect(handledByLink).toBe(false);
+    }
+    await flushPromises();
+    expect(router.currentRoute.value.path).toBe('/catalogs/llm-configurations');
+
+    await link.trigger('click');
+    await flushPromises();
+    expect(router.currentRoute.value.path).toBe('/catalogs/llm-configurations/28');
+    expect(getRecordset(String(router.currentRoute.value.query.recordsetKey))?.ids).toEqual([28]);
 
     wrapper.unmount();
   });

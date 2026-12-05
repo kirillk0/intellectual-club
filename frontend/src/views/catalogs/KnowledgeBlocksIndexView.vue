@@ -79,13 +79,13 @@
                   v-for="b in visibleBlocks"
                   :key="b.id"
                   class="row catalog-row"
-                  as="button"
+                  :as="CatalogRecordLink"
                   :name="b.name"
                   :image="b.image"
                   :version="b.version"
                   :tokenCount="b.tokenCount"
-                  :openable="true"
-                  @open="openBlock(b.id)"
+                  :href="`/catalogs/knowledge-blocks/${b.id}`"
+                  :records="visibleBlocks"
                 >
                   <template #title-extra>
                     <span
@@ -190,6 +190,7 @@ import KnowledgeBlocksMarkdownExportModal from '@/components/KnowledgeBlocksMark
 import KnowledgeBlocksMarkdownImportModal from '@/components/KnowledgeBlocksMarkdownImportModal.vue';
 import KnowledgeTagsManagerPanel from '@/components/KnowledgeTagsManagerPanel.vue';
 import PullToRefresh from '@/components/PullToRefresh.vue';
+import CatalogRecordLink from '@/components/CatalogRecordLink.vue';
 import StackToolbarTeleport from '@/components/StackToolbarTeleport.vue';
 import {
   exportKnowledgeBlocksMarkdownArchive,
@@ -522,12 +523,6 @@ function clearTag() {
   delete next.no_tags;
   router.replace({ query: next }).catch(() => {});
   if (isMobile.value) closeTagsOverlay();
-}
-
-function openBlock(id: number) {
-  const ids = visibleBlocks.value.map((b) => b.id);
-  const recordsetKey = createRecordset(ids);
-  stackNav.open({ path: `/catalogs/knowledge-blocks/${id}`, query: { recordsetKey } });
 }
 
 function createBlock() {
