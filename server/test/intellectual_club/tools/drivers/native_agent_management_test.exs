@@ -1307,6 +1307,7 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
 
         assert result.raw["timed_out"] == true
         assert Enum.map(result.raw["items"], &{&1["id"], &1["status"]}) == [{ref_id, "running"}]
+        assert String.ends_with?(result.text, "(no new output)")
       end
     end
 

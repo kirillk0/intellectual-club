@@ -65,11 +65,8 @@ defmodule IntellectualClub.Tools.BackgroundTasksTool do
       %{
         name: "wait",
         description:
-          "Wait until all listed background subchats or tasks finish (default), or any one finishes " <>
-            "with wait_mode=any, or timeout_seconds expires, and immediately return each item's " <>
-            "status, activity summary, and unread output (or final answer on re-read). " <>
-            "No separate status check is needed after waiting. Pass timeout_seconds=0 to check " <>
-            "current status and unread output immediately without waiting.",
+          "Wait for background tasks or subchats to finish, up to timeout_seconds if set. " <>
+            "Return each item's current status and any available output.",
         parameters_schema: %{
           "type" => "object",
           "properties" => %{
@@ -91,7 +88,8 @@ defmodule IntellectualClub.Tools.BackgroundTasksTool do
               "type" => "number",
               "minimum" => 0,
               "description" =>
-                "Maximum wait in seconds (fractional seconds allowed). Omit to wait without a time limit; pass 0 to check current status and unread output immediately."
+                "0 = check status immediately. X > 0 = wait up to X seconds for completion. " <>
+                  "Omit to wait until completion."
             }
           },
           "required" => ["ids"],
@@ -132,21 +130,12 @@ defmodule IntellectualClub.Tools.BackgroundTasksTool do
          {:ok, parent_chat_id} <- required_positive_integer(context.chat_id, "chat_id"),
          {:ok, refs} <- parse_wait_ids(args),
          {:ok, wait_mode} <- parse_wait_mode(args),
-         {:ok, timeout_ms, requested_timeout} <- parse_wait_timeout(args, context),
+         {:ok, timeout_ms} <- parse_wait_timeout(args, context),
          actor = %User{id: owner_id},
          {:ok, source_tool_instance_ids} <- authorize_refs(refs, parent_chat_id, actor),
          max_output_tokens = resolve_max_output_tokens(source_tool_instance_ids, actor),
          {:ok, timed_out?} <- wait_for_refs(refs, parent_chat_id, actor, timeout_ms, wait_mode) do
-      result =
-        render_wait_result(
-          refs,
-          parent_chat_id,
-          actor,
-          timed_out?,
-          requested_timeout,
-          max_output_tokens
-        )
-
+      result = render_wait_result(refs, parent_chat_id, actor, timed_out?, max_output_tokens)
       {:ok, result, max_output_tokens}
     else
       {:error, reason} -> {:error, error_message(reason)}
@@ -239,12 +228,11 @@ defmodule IntellectualClub.Tools.BackgroundTasksTool do
   defp parse_wait_timeout(args, context) do
     case Map.get(args, "timeout_seconds") do
       nil ->
-        {:ok, :infinity, nil}
+        {:ok, :infinity}
 
       value when is_number(value) and value >= 0 ->
         timeout_ms = ceil(value * 1000)
-        remaining_ms = remaining_wait_ms(timeout_ms, context)
-        {:ok, remaining_ms, value}
+        {:ok, remaining_wait_ms(timeout_ms, context)}
 
       _other ->
         {:error, "timeout_seconds must be a non-negative number"}
@@ -418,29 +406,11 @@ defmodule IntellectualClub.Tools.BackgroundTasksTool do
     end
   end
 
-  defp render_wait_result(
-         refs,
-         parent_chat_id,
-         actor,
-         timed_out?,
-         requested_timeout,
-         max_output_tokens
-       ) do
+  defp render_wait_result(refs, parent_chat_id, actor, timed_out?, max_output_tokens) do
     total_budget = total_text_byte_budget(max_output_tokens)
-
-    timeout_suffix =
-      if timed_out? and requested_timeout not in [nil, 0, 0.0] do
-        "\n\n(timed out after #{format_timeout_seconds(requested_timeout)} — call background_tasks__wait again to keep waiting)"
-      else
-        ""
-      end
-
     separator_bytes = max(length(refs) - 1, 0) * 2
     prepared_entries = Enum.map(refs, &prepare_ref(&1, parent_chat_id, actor))
-
-    suffix_minimums =
-      future_reserved_sums(prepared_entries, separator_bytes + byte_size(timeout_suffix))
-
+    suffix_minimums = future_reserved_sums(prepared_entries, separator_bytes)
     total_count = length(prepared_entries)
 
     {blocks, raw_items, file_refs, _used_bytes} =
@@ -466,10 +436,9 @@ defmodule IntellectualClub.Tools.BackgroundTasksTool do
 
     blocks = Enum.reverse(blocks)
     raw_items = Enum.reverse(raw_items)
-    text = Enum.join(blocks, "\n\n") <> timeout_suffix
 
     ExecutionResult.normalize(%ExecutionResult{
-      text: text,
+      text: Enum.join(blocks, "\n\n"),
       raw: %{
         "items" => raw_items,
         "timed_out" => timed_out?
@@ -983,12 +952,6 @@ defmodule IntellectualClub.Tools.BackgroundTasksTool do
   end
 
   defp format_duration(_other), do: "0s"
-
-  defp format_timeout_seconds(seconds) when is_integer(seconds), do: "#{seconds}s"
-
-  defp format_timeout_seconds(seconds) when is_float(seconds) do
-    "#{:erlang.float_to_binary(seconds, [:compact, decimals: 6])}s"
-  end
 
   defp required_positive_integer(value, _field) when is_integer(value) and value > 0,
     do: {:ok, value}
