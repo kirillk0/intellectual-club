@@ -521,7 +521,7 @@ export const ruMessages: Record<string, string> = {
   'From': 'С',
   'Full-screen editor': 'Полноэкранный редактор',
   'Functions': 'Функции',
-  'Functions are discovered automatically after saving.': 'Функции обнаруживаются автоматически после сохранения.',
+  'Saving the tool configuration refreshes the list of functions.': 'При сохранении настроек инструмента список функций обновляется автоматически.',
   'General': 'Основное',
   'Generate and copy': 'Сгенерировать и скопировать',
   'Generating': 'Генерация',

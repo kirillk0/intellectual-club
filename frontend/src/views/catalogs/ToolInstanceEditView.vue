@@ -35,7 +35,7 @@
 
     <p v-if="loadError" class="error-text">{{ loadError }}</p>
     <RemoteUpdateNotice
-      v-if="remoteUpdateAvailable"
+      v-if="remoteUpdateAvailable && !saving"
       @reload="reloadRemoteDocument"
       @keep-editing="keepEditingRemoteDocument"
     />
@@ -66,8 +66,8 @@
             <ToolTypeSelect
               v-model="form.type"
               :options="toolTypes"
-              :disabled="!isNew"
-              :title="!isNew ? 'Tool type cannot be changed after creation.' : ''"
+              :disabled="!editor.isCreating.value"
+              :title="!editor.isCreating.value ? 'Tool type cannot be changed after creation.' : ''"
               @change="errors.clearField('type')"
             />
             <div v-if="errors.hasField('type')" class="error-text">{{ errors.messageFor('type') }}</div>
@@ -621,15 +621,13 @@
           <p v-else-if="toolTypesLoading" class="muted">Loading tool metadata…</p>
 
           <p v-if="supportsDiscovery && isMcpHttp" class="muted">
-            {{ translate('Functions are discovered automatically after saving.') }}
+            {{ translate('Saving the tool configuration refreshes the list of functions.') }}
           </p>
           <p v-if="isLua" class="muted">{{ translate('Lua functions are defined in the manifest on the General tab; discovery is not used.') }}</p>
           <p v-else-if="functionsMode === 'fixed'" class="muted">This tool provides fixed functions and does not use discovery.</p>
           <p v-else-if="supportsDiscovery && isNew && !isMcpHttp" class="muted">Save the tool before discovering functions.</p>
-          <p v-else-if="functionsLoading" class="muted">Loading…</p>
-          <p v-else-if="functionsError" class="error-text">{{ functionsError }}</p>
 
-          <div v-if="!functionsLoading && !functionsError && !(supportsDiscovery && isNew)" class="stack" style="gap: 10px">
+          <div v-if="!(supportsDiscovery && isNew)" class="stack" style="gap: 10px">
             <p v-if="!functions.length" class="muted">
               {{
                 discovering
@@ -662,9 +660,9 @@
                   <label v-if="!fn.readonly" class="flex" style="gap: 6px; white-space: nowrap">
                     <input
                       type="checkbox"
-                      :checked="fn.enabled"
-                      :disabled="savingFunctionIds.has(fn.key)"
-                      @change="toggleFunction(fn, $event)"
+                      :checked="functionChanges.get(fn.key)?.enabled ?? fn.enabled"
+                      :disabled="sharedReadonly"
+                      @change="setFunctionFlag(fn, 'enabled', $event)"
                     />
                     enabled
                   </label>
@@ -679,10 +677,10 @@
                 >
                   <input
                     type="checkbox"
-                    :checked="fn.safe_to_interrupt"
-                    :disabled="sharedReadonly || savingFunctionIds.has(fn.key)"
+                    :checked="functionChanges.get(fn.key)?.safe_to_interrupt ?? fn.safe_to_interrupt"
+                    :disabled="sharedReadonly"
                     :aria-label="translate('Automatically interrupt on steering')"
-                    @change="toggleFunctionInterruption(fn, $event)"
+                    @change="setFunctionFlag(fn, 'safe_to_interrupt', $event)"
                   />
                   {{ translate('Automatically interrupt on steering') }}
                 </label>
@@ -746,7 +744,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, h, nextTick, ref, watch } from 'vue';
 import { useQuery } from '@tanstack/vue-query';
-import { useRoute } from 'vue-router';
 import CrudHeader from '@/components/CrudHeader.vue';
 import RemoteUpdateNotice from '@/components/RemoteUpdateNotice.vue';
 import ShareToolbarButton from '@/components/ShareToolbarButton.vue';
@@ -869,9 +866,12 @@ type ToolFunctionRow = {
   background: boolean;
 };
 
+type FunctionFlags = Pick<ToolFunctionRow, 'enabled' | 'safe_to_interrupt'>;
+const functionChanges = ref(new Map<string, Partial<FunctionFlags>>());
+const functionsDirty = computed(() => functionChanges.value.size > 0);
+
 const TOOL_DOCUMENT_INCLUDE = 'functions';
 
-const route = useRoute();
 const toolEditorRoot = ref<HTMLElement | null>(null);
 
 function normalizeString(value: unknown): string {
@@ -1037,11 +1037,6 @@ function fromApi(resource: JsonApiResource): Partial<ToolInstanceForm> {
   };
 }
 
-const isNewRoute = computed(() => {
-  const id = route.params.id;
-  return !id || String(id) === 'new';
-});
-
 const toolTypesQuery = useQuery<ToolDriverMeta[]>({
   queryKey: serverStateKeys.reference('tool-types', 'driver-metadata'),
   queryFn: async ({ signal }) => {
@@ -1112,7 +1107,7 @@ const editor = useCrudEditor<ToolInstanceForm>({
     };
 
     // Create requires type, update does not accept it.
-    if (isNewRoute.value) attrs.type = form.type || 'mcp-http';
+    if (editor.isCreating.value) attrs.type = form.type || 'mcp-http';
 
     const patch: Record<string, unknown> = {};
 
@@ -1175,7 +1170,9 @@ const editor = useCrudEditor<ToolInstanceForm>({
     );
     return params;
   },
-  onDocument: (payload) => {
+  saveRelated: (payload) => saveRelatedChanges(Number(payload.data.id)),
+  onDocument: (payload, { mode }) => {
+    if (mode !== 'save') functionChanges.value.clear();
     applyToolDocument(payload);
     syncDefaultsForFormAndBase();
     resetConfigText();
@@ -1210,12 +1207,15 @@ const managedSecretsLoading = managedSecrets.loading;
 const managedSecretsError = managedSecrets.error;
 const managedSecretsDirty = managedSecrets.dirty;
 const replaceManagedSecrets = managedSecrets.replaceSecrets;
-const saving = computed(() => editor.saving.value || managedSecrets.syncing.value);
+const saving = ref(false);
 const duplicating = editor.duplicating;
 const deleting = editor.deleting;
 const duplicated = editor.duplicated;
 const busy = computed(() => saving.value || duplicating.value || deleting.value);
-const dirty = computed(() => editor.dirty.value || managedSecretsDirty.value || luaManifestDraftDirty.value);
+const dirty = computed(
+  () => editor.dirty.value || functionsDirty.value || managedSecretsDirty.value || luaManifestDraftDirty.value
+);
+editor.registerDirtySource(() => functionsDirty.value);
 editor.registerDirtySource(() => managedSecretsDirty.value);
 editor.registerDirtySource(() => luaManifestDraftDirty.value);
 useUnsavedChangesGuard(computed(() => dirty.value && !busy.value));
@@ -1308,6 +1308,7 @@ const handleConfigInput = () => {
 const reset = () => {
   if (busy.value || discovering.value) return;
   editor.reset();
+  functionChanges.value.clear();
   managedSecrets.reset();
   aliasTouched.value = false;
   resetConfigText();
@@ -2124,11 +2125,10 @@ function parseFunctionRow(resource: JsonApiResource): ToolFunctionRow | null {
   };
 }
 
-const functionsLoading = ref(false);
-const functionsError = ref<string | null>(null);
-const functions = ref<ToolFunctionRow[]>([]);
 const persistedFunctionRows = ref<ToolFunctionRow[]>([]);
-const savingFunctionIds = ref(new Set<string>());
+const functions = computed<ToolFunctionRow[]>(() =>
+  functionsMode.value === 'fixed' ? fixedFunctionRows() : persistedFunctionRows.value
+);
 const openFunctionSchemaKeys = ref(new Set<string>());
 const needsFunctionDiscovery = computed(
   () =>
@@ -2136,8 +2136,6 @@ const needsFunctionDiscovery = computed(
     !isNew.value &&
     supportsDiscovery.value &&
     !discovering.value &&
-    !functionsLoading.value &&
-    !functionsError.value &&
     functions.value.length === 0
 );
 
@@ -2176,7 +2174,7 @@ watch(
   }
 );
 
-function setFixedFunctions() {
+function fixedFunctionRows(): ToolFunctionRow[] {
   const manifest = normalizeObject(form.config.manifest);
   const fixed = isLua.value
     ? (Array.isArray(manifest.functions) ? manifest.functions : []).map((entry) => {
@@ -2193,7 +2191,7 @@ function setFixedFunctions() {
     : currentToolType.value?.fixed_functions || [];
   const overrides = new Map(persistedFunctionRows.value.map((fn) => [fn.name, fn]));
 
-  functions.value = (fixed || []).map((fn, index) => ({
+  return fixed.map((fn, index) => ({
     id: overrides.get(String(fn.name || '').trim())?.id ?? null,
     key: `fixed:${String(fn.name || '').trim() || index}`,
     name: String(fn.name || '').trim(),
@@ -2206,16 +2204,7 @@ function setFixedFunctions() {
     fixed: true,
     background: fn.is_background_function === true,
   }));
-  functionsError.value = null;
-  functionsLoading.value = false;
 }
-
-watch(
-  () => form.config.manifest,
-  () => {
-    if (isLua.value) setFixedFunctions();
-  }
-);
 
 function applyToolDocument(payload: JsonApiSingleResponse) {
   const includedIndex = createJsonApiIncludedIndex(payload.included);
@@ -2223,15 +2212,6 @@ function applyToolDocument(payload: JsonApiSingleResponse) {
   persistedFunctionRows.value = relatedResources(root, 'functions', includedIndex)
     .map(parseFunctionRow)
     .filter((row): row is ToolFunctionRow => Boolean(row));
-
-  if (functionsMode.value === 'fixed') {
-    setFixedFunctions();
-    return;
-  }
-
-  functions.value = persistedFunctionRows.value;
-  functionsError.value = null;
-  functionsLoading.value = false;
 }
 
 watch(
@@ -2252,7 +2232,7 @@ watch(
     }
     syncDefaultsForFormAndBase();
     discoverStats.value = null;
-    functions.value = [];
+    functionChanges.value = new Map();
     persistedFunctionRows.value = [];
     form.secrets_patch = {};
     form.secrets_clear = {};
@@ -2262,18 +2242,6 @@ watch(
     authMethodTouched.value = false;
     configError.value = null;
     resetConfigText();
-
-    if (functionsMode.value === 'fixed') {
-      setFixedFunctions();
-      return;
-    }
-
-    if (!editor.numericId.value) {
-      functions.value = [];
-    }
-
-    functionsError.value = null;
-    functionsLoading.value = false;
   },
   { immediate: true }
 );
@@ -2326,84 +2294,58 @@ async function runDiscover(toolId = editor.numericId.value) {
   }
 }
 
-async function toggleFunction(fn: ToolFunctionRow, event: Event) {
-  const target = event.target as HTMLInputElement | null;
-  if (!target) return;
-  const nextEnabled = Boolean(target.checked);
+function setFunctionFlag(fn: ToolFunctionRow, flag: keyof FunctionFlags, event: Event) {
+  const input = event.target as HTMLInputElement;
+  if (sharedReadonly.value || busy.value || fn.readonly) return;
 
-  if (savingFunctionIds.value.has(fn.key)) return;
-  savingFunctionIds.value = new Set([...savingFunctionIds.value, fn.key]);
+  const changes = { ...functionChanges.value.get(fn.key) };
+  if (input.checked === fn[flag]) delete changes[flag];
+  else changes[flag] = input.checked;
 
+  if (Object.keys(changes).length) functionChanges.value.set(fn.key, changes);
+  else functionChanges.value.delete(fn.key);
+}
+
+async function saveFunctionChanges(toolId: number) {
+  const pending = functionChanges.value;
   try {
-    const payload = fn.fixed
-      ? await api.patch<{ id?: number; enabled?: boolean; discovered_at?: string }>(
-          `/api/bff/tools/${editor.numericId.value}/fixed-functions/${encodeURIComponent(fn.name)}`,
-          {
-            enabled: nextEnabled,
-          }
-        )
-      : await api.patch<{ id?: number; enabled?: boolean; discovered_at?: string }>(`/api/bff/tool-functions/${fn.id}`, {
-          enabled: nextEnabled,
-        });
+    for (const [key, flags] of pending) {
+      const fn = functions.value.find((row) => row.key === key);
+      if (!fn) throw new Error(translate('Failed to update function.'));
 
-    const persistedEnabled = typeof payload?.enabled === 'boolean' ? payload.enabled : nextEnabled;
-    functions.value = functions.value.map((row) =>
-      row.key === fn.key
-        ? {
-            ...row,
-            id: typeof payload?.id === 'number' ? payload.id : row.id,
-            enabled: persistedEnabled,
-            discovered_at: typeof payload?.discovered_at === 'string' ? payload.discovered_at : row.discovered_at,
-          }
-        : row
-    );
-    persistedFunctionRows.value = functions.value
-      .filter((row) => typeof row.id === 'number')
-      .map((row) => ({ ...row, fixed: false, key: `stored:${row.id}` }));
-  } catch (e) {
-    console.error(e);
-    alert('Failed to update function.');
-  } finally {
-    const next = new Set(savingFunctionIds.value);
-    next.delete(fn.key);
-    savingFunctionIds.value = next;
+      const path = fn.fixed
+        ? `/api/bff/tools/${toolId}/fixed-functions/${encodeURIComponent(fn.name)}`
+        : `/api/bff/tool-functions/${fn.id}`;
+      const saved = await api.patch<FunctionFlags & { id: number; discovered_at: string }>(path, flags);
+      if (pending !== functionChanges.value) return false;
+
+      const stored = { ...fn, ...saved, key: `stored:${saved.id}`, fixed: false };
+      const index = persistedFunctionRows.value.findIndex((row) => row.id === saved.id);
+      if (index < 0) persistedFunctionRows.value.push(stored);
+      else persistedFunctionRows.value[index] = stored;
+      pending.delete(key);
+    }
+    return true;
+  } catch (error) {
+    if (pending !== functionChanges.value) return false;
+    toolTab.value = 'functions';
+    alert(getApiErrorMessage(error, translate('Failed to update function.')));
+    return false;
   }
 }
 
-async function toggleFunctionInterruption(fn: ToolFunctionRow, event: Event) {
-  const target = event.target as HTMLInputElement | null;
-  if (!target) return;
-  if (sharedReadonly.value || fn.fixed || fn.background || !fn.id || savingFunctionIds.value.has(fn.key)) {
-    target.checked = fn.safe_to_interrupt;
-    return;
-  }
+async function saveRelatedChanges(toolId: number) {
+  if (!(await saveFunctionChanges(toolId))) return false;
+  if (!managedSecrets.loaded.value || !managedSecretsDirty.value) return true;
 
-  const nextSafe = target.checked;
-  const recordId = editor.numericId.value;
-  savingFunctionIds.value = new Set([...savingFunctionIds.value, fn.key]);
   try {
-    const payload = await api.patch<{ safe_to_interrupt: boolean }>(
-      `/api/bff/tool-functions/${fn.id}`,
-      { safe_to_interrupt: nextSafe }
-    );
-    if (editor.numericId.value !== recordId) return;
-    const persistedSafe = payload.safe_to_interrupt === true;
-    functions.value = functions.value.map((row) =>
-      row.key === fn.key ? { ...row, safe_to_interrupt: persistedSafe } : row
-    );
-    persistedFunctionRows.value = persistedFunctionRows.value.map((row) =>
-      row.id === fn.id ? { ...row, safe_to_interrupt: persistedSafe } : row
-    );
-    target.checked = persistedSafe;
+    await managedSecrets.sync(toolId);
+    return true;
   } catch (error) {
-    if (editor.numericId.value !== recordId) return;
     console.error(error);
-    target.checked = fn.safe_to_interrupt;
-    alert(translate('Failed to update interruption policy.'));
-  } finally {
-    const next = new Set(savingFunctionIds.value);
-    next.delete(fn.key);
-    savingFunctionIds.value = next;
+    toolTab.value = 'secrets';
+    alert(getApiErrorMessage(error, translate('Failed to save secret changes.')));
+    return false;
   }
 }
 
@@ -2423,28 +2365,22 @@ const saveWithValidation = async () => {
   if (!validateRequiredConfigFields()) return;
   if (!validateMcpHeaders()) return;
 
-  syncMcpHeaderConfig();
-
-  const shouldSyncSecrets = managedSecrets.loaded.value && managedSecretsDirty.value;
-  const saved = await editor.save();
-  if (!saved) return;
-
+  const toolId = editor.numericId.value;
+  saving.value = true;
   try {
-    if (shouldSyncSecrets) {
-      const toolId = editor.numericId.value;
-      if (!toolId) throw new Error('Saved tool instance id is missing.');
-      await managedSecrets.sync(toolId);
+    if (toolId && functionsDirty.value && !editor.dirty.value && !managedSecretsDirty.value) {
+      if (!(await saveFunctionChanges(toolId))) return;
+    } else {
+      syncMcpHeaderConfig();
+      if (!(await editor.save())) return;
     }
-  } catch (error) {
-    console.error(error);
-    toolTab.value = 'secrets';
-    alert(getApiErrorMessage(error, translate('Failed to save secret changes.')));
-    return;
-  }
 
-  await editor.reloadRemoteDocument();
-  editor.base.value = JSON.parse(JSON.stringify(form)) as ToolInstanceForm;
-  resetConfigText();
+    await editor.reloadRemoteDocument();
+    editor.base.value = JSON.parse(JSON.stringify(form)) as ToolInstanceForm;
+    resetConfigText();
+  } finally {
+    saving.value = false;
+  }
 };
 
 watch(
@@ -2462,10 +2398,6 @@ watch(
     if (!dirty.value && !configError.value) {
       syncDefaultsForFormAndBase();
       resetConfigText();
-    }
-
-    if (functionsMode.value === 'fixed') {
-      setFixedFunctions();
     }
   }
 );

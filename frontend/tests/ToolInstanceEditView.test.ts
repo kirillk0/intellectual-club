@@ -188,6 +188,61 @@ afterEach(() => {
   setPreferredLocale(null);
 });
 
+describe('tool function settings', () => {
+  it('keeps new fixed-function choices through a failed save and retries on the created instance', async () => {
+    const fixedType = {
+      ...luaMetadata,
+      type: 'native-game-tools',
+      title: 'Game tools',
+      default_config: {},
+      config_schema: {},
+      fixed_functions: [{ name: 'roll', enabled: true }],
+    };
+    clientMocks.get.mockImplementation(async (path: string) => {
+      if (path === '/api/bff/tools/types') return { types: [mcpMetadata, fixedType] };
+      return { group_ids: [] };
+    });
+    clientMocks.patch.mockRejectedValueOnce(new Error('Unavailable')).mockImplementation(async (_path, flags) => {
+      const row = { id: '101', type: 'tool-functions', attributes: { name: 'roll', ...flags } };
+      jsonApiMocks.get.mockResolvedValue({
+        ...document,
+        data: { ...document.data, relationships: { functions: { data: [{ id: row.id, type: row.type }] } } },
+        included: [row],
+      });
+      return { ...row.attributes, id: 101 };
+    });
+    jsonApiMocks.update.mockImplementation(async () => document);
+
+    const view = await mountEditor('new');
+    await view.get('.tool-type-select__trigger').trigger('click');
+    await view.findAll('[role="option"]').find((item) => item.text() === fixedType.title)!.trigger('click');
+    await view.get('input.full').setValue('Dice');
+    await tab(view, 'Functions').trigger('click');
+    const enabled = () => view.get<HTMLInputElement>('input[type="checkbox"]');
+    expect(enabled().element.checked).toBe(true);
+    await enabled().setValue(false);
+    expect(clientMocks.patch).not.toHaveBeenCalled();
+
+    await save(view);
+    expect(jsonApiMocks.create).toHaveBeenCalledOnce();
+    expect(view.vm.$route.params.id).toBe('new');
+    expect(enabled().element.checked).toBe(false);
+    expect(view.getComponent(CrudHeader).props('dirty')).toBe(true);
+    expect(window.alert).toHaveBeenCalledWith('Unavailable');
+
+    await save(view);
+    expect(view.vm.$route.params.id).toBe('27');
+    expect(jsonApiMocks.create).toHaveBeenCalledOnce();
+    expect(jsonApiMocks.update.mock.calls[0]![3]).not.toHaveProperty('type');
+    expect(clientMocks.patch.mock.calls).toEqual([
+      ['/api/bff/tools/27/fixed-functions/roll', { enabled: false }],
+      ['/api/bff/tools/27/fixed-functions/roll', { enabled: false }],
+    ]);
+    expect(enabled().element.checked).toBe(false);
+    expect(view.getComponent(CrudHeader).props('dirty')).toBe(false);
+  });
+});
+
 describe('Lua tool editor', () => {
   it('uses server defaults when selecting Lua and creates it without discovery or leftover MCP settings', async () => {
     const view = await mountEditor('new');

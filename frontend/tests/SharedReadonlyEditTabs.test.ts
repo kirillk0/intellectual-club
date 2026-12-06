@@ -76,7 +76,7 @@ import CrudHeader from '@/components/CrudHeader.vue';
 import RemoteUpdateNotice from '@/components/RemoteUpdateNotice.vue';
 import type { JsonApiSingleResponse } from '@/api/jsonApi';
 import { useNavigationStack } from '@/features/stack/navigationStack';
-import { serverStateQueryClient } from '@/features/serverState/queryClient';
+import { serverStateKeys, serverStateQueryClient } from '@/features/serverState/queryClient';
 import KnowledgeBlockEditView from '@/views/catalogs/KnowledgeBlockEditView.vue';
 import LlmProviderEditView from '@/views/catalogs/LlmProviderEditView.vue';
 import ToolInstanceEditView from '@/views/catalogs/ToolInstanceEditView.vue';
@@ -574,19 +574,70 @@ describe('shared read-only editor tabs', () => {
     expect(attributes.secrets.secret_headers).not.toHaveProperty('X-Keep');
   });
 
-  it('updates automatic interruption independently of function enablement', async () => {
+  it('stages function flags across tabs and saves only the changed flags', async () => {
     activeToolTypes = toolTypes.map((type) => ({ ...type, functions_mode: 'stored', supports_discovery: true }));
-    jsonApiMocks.get.mockResolvedValue(discoveredToolDocument());
-    clientMocks.patch.mockResolvedValue({ safe_to_interrupt: true });
+    const saved = discoveredToolDocument();
+    jsonApiMocks.get.mockImplementation(async () => structuredClone(saved));
+    clientMocks.patch.mockImplementation(async (_path, flags) => {
+      Object.assign(saved.included![0]!.attributes!, flags);
+      return { id: 101, ...saved.included![0]!.attributes };
+    });
     const view = await mountView(ToolInstanceEditView, '/catalogs/tools/27');
     await tabByText(view, 'Functions').trigger('click');
-    const checkbox = view.get<HTMLInputElement>('input[aria-label="Automatically interrupt on steering"]');
-    expect(checkbox.element.checked).toBe(false);
-    await checkbox.setValue(true);
+    const header = view.getComponent(CrudHeader);
+    const enabled = () => view.get<HTMLInputElement>('input[type="checkbox"]:not([aria-label])');
+    const interrupt = () => view.get<HTMLInputElement>('input[aria-label="Automatically interrupt on steering"]');
+
+    await enabled().setValue(false);
+    expect(header.props('dirty')).toBe(true);
+    expect(view.get('.tool-discover-button').attributes('disabled')).toBeDefined();
+    await enabled().setValue(true);
+    expect(header.props('dirty')).toBe(false);
+
+    await enabled().setValue(false);
+    await interrupt().setValue(true);
+    await tabByText(view, 'General').trigger('click');
+    await tabByText(view, 'Functions').trigger('click');
+    expect(enabled().element.checked).toBe(false);
+    expect(interrupt().element.checked).toBe(true);
+    header.vm.$emit('cancel');
+    await nextTick();
+    expect(enabled().element.checked).toBe(true);
+    expect(interrupt().element.checked).toBe(false);
+    expect(header.props('dirty')).toBe(false);
+    expect(clientMocks.patch).not.toHaveBeenCalled();
+
+    await interrupt().setValue(true);
+    header.vm.$emit('save');
     await flushPromises();
     expect(clientMocks.patch).toHaveBeenCalledExactlyOnceWith('/api/bff/tool-functions/101', { safe_to_interrupt: true });
-    expect(checkbox.element.checked).toBe(true);
+    expect(enabled().element.checked).toBe(true);
+    expect(interrupt().element.checked).toBe(true);
+    expect(header.props('dirty')).toBe(false);
+    expect(jsonApiMocks.update).not.toHaveBeenCalled();
+    expect(clientMocks.post).not.toHaveBeenCalled();
+  });
+
+  it('protects pending function flags until the user reloads a remote update', async () => {
+    activeToolTypes = toolTypes.map((type) => ({ ...type, functions_mode: 'stored' }));
+    jsonApiMocks.get.mockResolvedValue(discoveredToolDocument());
+    const view = await mountView(ToolInstanceEditView, '/catalogs/tools/27');
+    await tabByText(view, 'Functions').trigger('click');
+    const enabled = view.get<HTMLInputElement>('input[type="checkbox"]:not([aria-label])');
+    await enabled.setValue(false);
+
+    const remote = discoveredToolDocument({ name: 'Renamed remotely' });
+    jsonApiMocks.get.mockResolvedValue(remote);
+    serverStateQueryClient.setQueryData(serverStateKeys.detail('tool-instances', 27, 'editor-document'), remote);
+    await flushPromises();
+    expect(view.get<HTMLInputElement>('input.full').element.value).toBe('MCP tool');
+    expect(enabled.element.checked).toBe(false);
+    view.getComponent(RemoteUpdateNotice).vm.$emit('reload');
+    await flushPromises();
+    expect(view.get<HTMLInputElement>('input.full').element.value).toBe('Renamed remotely');
+    expect(enabled.element.checked).toBe(true);
     expect(view.getComponent(CrudHeader).props('dirty')).toBe(false);
+    expect(clientMocks.patch).not.toHaveBeenCalled();
   });
 
   it('does not expose automatic interruption for background-start wrappers', async () => {
@@ -599,24 +650,42 @@ describe('shared read-only editor tabs', () => {
     expect(view.find('input[aria-label="Automatically interrupt on steering"]').exists()).toBe(false);
   });
 
-  it('restores the interruption checkbox when the update fails', async () => {
+  it('retries only unsaved functions after a partial save', async () => {
     activeToolTypes = toolTypes.map((type) => ({ ...type, functions_mode: 'stored', supports_discovery: true }));
-    jsonApiMocks.get.mockResolvedValue(discoveredToolDocument());
-    clientMocks.patch.mockRejectedValueOnce(new Error('Unavailable'));
+    const saved = discoveredToolDocument();
+    saved.data.relationships!.functions!.data = [
+      { id: '101', type: 'tool-functions' }, { id: '102', type: 'tool-functions' },
+    ];
+    saved.included!.push({ ...saved.included![0]!, id: '102', attributes: { name: 'fetch', enabled: true } });
+    jsonApiMocks.get.mockImplementation(async () => structuredClone(saved));
     const alert = vi.spyOn(window, 'alert').mockImplementation(() => undefined);
-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    try {
-      const view = await mountView(ToolInstanceEditView, '/catalogs/tools/27');
-      await tabByText(view, 'Functions').trigger('click');
-      const checkbox = view.get<HTMLInputElement>('input[aria-label="Automatically interrupt on steering"]');
-      await checkbox.setValue(true);
-      await flushPromises();
-      expect(checkbox.element.checked).toBe(false);
-      expect(alert).toHaveBeenCalledWith('Failed to update interruption policy.');
-    } finally {
-      alert.mockRestore();
-      consoleError.mockRestore();
-    }
+    clientMocks.patch.mockImplementation(async (path, flags) => {
+      const row = saved.included!.find((item) => path.endsWith('/' + item.id))!;
+      if (row.id === '102' && clientMocks.patch.mock.calls.length === 2) throw new Error('Unavailable');
+      Object.assign(row.attributes!, flags);
+      return { id: Number(row.id), ...row.attributes };
+    });
+
+    const view = await mountView(ToolInstanceEditView, '/catalogs/tools/27');
+    await tabByText(view, 'Functions').trigger('click');
+    const header = view.getComponent(CrudHeader);
+    const enabled = view.findAll<HTMLInputElement>('input[type="checkbox"]:not([aria-label])');
+    await enabled[0]!.setValue(false);
+    await enabled[1]!.setValue(false);
+    header.vm.$emit('save');
+    await flushPromises();
+    expect(alert).toHaveBeenCalledWith('Unavailable');
+    expect(header.props('dirty')).toBe(true);
+    expect(enabled.map((input) => input.element.checked)).toEqual([false, false]);
+    header.vm.$emit('save');
+    await flushPromises();
+    expect(clientMocks.patch.mock.calls).toEqual([
+      ['/api/bff/tool-functions/101', { enabled: false }],
+      ['/api/bff/tool-functions/102', { enabled: false }],
+      ['/api/bff/tool-functions/102', { enabled: false }],
+    ]);
+    expect(header.props('dirty')).toBe(false);
+    expect(enabled.map((input) => input.element.checked)).toEqual([false, false]);
   });
 
   it('does not allow shared readers to change automatic interruption', async () => {

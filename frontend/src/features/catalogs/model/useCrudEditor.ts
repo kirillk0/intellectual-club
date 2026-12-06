@@ -107,6 +107,7 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
   const idParam = computed(() => route.params[idKey] as string | undefined);
   const isNew = computed(() => !idParam.value || idParam.value === 'new');
   const createdId = ref<number>();
+  const isCreating = computed(() => isNew.value && createdId.value === undefined);
 
   const numericId = computed(() => {
     if (isNew.value) return undefined;
@@ -426,7 +427,7 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
       const attrs = options.toAttributes(form);
       let savedDocument: JsonApiSingleResponse;
 
-      if (isNew.value && createdId.value === undefined) {
+      if (isCreating.value) {
         const created = await jsonApiCreate(options.basePath, options.type, attrs, documentQuery('save'));
         if (sessionVersion !== writeSession) return false;
         if (options.afterSave) await options.afterSave(created);
@@ -591,6 +592,7 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
     registerDirtySource,
     idParam,
     isNew,
+    isCreating,
     numericId,
     recordsetKey,
     returnTo,
