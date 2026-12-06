@@ -37,14 +37,12 @@
         @open="handleOpen(item)"
       >
         <template v-if="showToggle" #leading>
-          <input
-            class="tool-binding-enabled"
-            type="checkbox"
+          <BindingEnabledCheckbox
             :checked="item.enabled"
             :disabled="readonly || toggleDisabled(item)"
-            :aria-label="toggleLabel"
-            :title="toggleLabel"
-            @change="handleToggle(item, $event)"
+            :label="toggleLabel"
+            :marker="toggleMarker?.(item)"
+            @toggle="emit('toggle', item, $event)"
           />
         </template>
 
@@ -105,6 +103,7 @@
 
 <script setup lang="ts" generic="T extends { id: number; alias: string; enabled: boolean; sequence?: number; tool_instance_id?: number | null; shadowed?: boolean; shadowedReason?: string; source?: string }">
 import { computed, useSlots } from 'vue';
+import BindingEnabledCheckbox from '@/components/BindingEnabledCheckbox.vue';
 import SvgIcon from '@/components/icons/SvgIcon.vue';
 import ToolBindingListItem from '@/components/ToolBindingListItem.vue';
 
@@ -135,6 +134,7 @@ const props = withDefaults(
     toggleLabel?: string;
     readonly?: boolean;
     showToggle?: boolean;
+    toggleMarker?: (item: T) => string | undefined;
     showActions?: boolean;
     openable?: boolean;
     addLabel?: string;
@@ -175,10 +175,6 @@ const sortedItems = computed<T[]>(() =>
   [...(props.items || [])].sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0) || a.id - b.id)
 );
 
-const handleToggle = (item: T, event: Event) => {
-  const target = event.target as HTMLInputElement | null;
-  emit('toggle', item, Boolean(target?.checked));
-};
 const handleOpen = (item: T) => {
   if (!props.openable) return;
   const toolInstanceId = Number(item.tool_instance_id || 0);
@@ -231,13 +227,6 @@ const shadowedReason = (item: T) =>
   flex: 0 0 auto;
   gap: 6px;
   align-items: center;
-}
-
-.tool-binding-enabled {
-  flex: 0 0 auto;
-  width: 18px;
-  height: 18px;
-  margin: 0;
 }
 
 .tool-binding-action-button {

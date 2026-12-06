@@ -45,14 +45,12 @@
         @open="handleOpen(item.block)"
       >
         <template v-if="showToggle" #leading>
-          <input
-            class="kb-enabled"
-            type="checkbox"
+          <BindingEnabledCheckbox
             :checked="item.enabled"
             :disabled="readonly"
-            aria-label="Enabled"
-            title="Enabled"
-            @change="handleToggle(item, $event)"
+            label="Enabled"
+            :marker="toggleMarker?.(item)"
+            @toggle="emit('toggle', item, $event)"
           />
         </template>
 
@@ -109,6 +107,7 @@
 
 <script setup lang="ts" generic="T extends { id: number; block: number; enabled: boolean; sequence: number }">
 import { computed, useSlots } from 'vue';
+import BindingEnabledCheckbox from '@/components/BindingEnabledCheckbox.vue';
 import KnowledgeBlockListItem from '@/components/KnowledgeBlockListItem.vue';
 import SvgIcon from '@/components/icons/SvgIcon.vue';
 import type { ImageAsset } from '@/types/api';
@@ -141,6 +140,7 @@ const props = withDefaults(
     openable?: boolean;
     readonly?: boolean;
     showToggle?: boolean;
+    toggleMarker?: (item: T) => string | undefined;
     showActions?: boolean;
     itemKey?: (item: T, index: number) => string | number;
   }>(),
@@ -183,10 +183,6 @@ const handleOpen = (blockId: number) => {
   emit('open', blockId);
 };
 
-const handleToggle = (item: T, event: Event) => {
-  const enabled = (event.target as HTMLInputElement | null)?.checked === true;
-  emit('toggle', item, enabled);
-};
 </script>
 
 <style scoped>
@@ -198,13 +194,6 @@ const handleToggle = (item: T, event: Event) => {
   flex: 0 0 auto;
   gap: 6px;
   align-items: center;
-}
-
-.kb-enabled {
-  flex: 0 0 auto;
-  width: 18px;
-  height: 18px;
-  margin: 0;
 }
 
 .kb-action-button {

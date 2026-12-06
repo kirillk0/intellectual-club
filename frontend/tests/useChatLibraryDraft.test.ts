@@ -252,9 +252,17 @@ describe('chat library binding controls', () => {
     expect(blocks.map((row) => row.get('.kb-list-item__title').text())).toEqual(['Bot guide', 'My guide']);
     expect(blocks[0].find('.kb-list-item__version').text()).toBe('v2');
     expect(blocks[0].find('.kb-list-item__tokens').text()).toContain('123');
-    expect(blocks[0].get('.binding-origin').text()).toBe('Как в боте');
-    expect(blocks[0].get('.kb-list-item__details').text()).not.toContain('Как в боте');
-    expect(blocks[1].text()).toContain('Личное дополнение · Задано в этом чате');
+    expect(botBlocks.text()).not.toContain('Как в боте');
+    expect(botTools.text()).not.toContain('Как в боте');
+    expect(blocks[1].get('.binding-origin').text()).toBe('Личное дополнение');
+    for (const row of [blocks[0], tools[0]]) {
+      expect(row.find('.binding-origin').exists()).toBe(false);
+      expect(row.get('label').text()).toBe('');
+    }
+    for (const row of [blocks[1], tools[1]]) {
+      expect(row.get('label').text()).toBe('*');
+      expect(row.get('input').attributes('aria-description')).toBe('Отличается от моей настройки');
+    }
     expect(tools[0].get('.tool-binding-list-item__shadowed').attributes('title')).toContain('алиасом имеет приоритет');
     expect(tools[1].find('.tool-type-badge').exists()).toBe(true);
     expect(tools[1].find('.status-dot.success').exists()).toBe(true);
@@ -280,6 +288,24 @@ describe('chat library binding controls', () => {
     await tools[1].get('a[href="/catalogs/tools/42"]').trigger('click');
     expect(wrapper.emitted('open-chat-block-editor')).toEqual([[31, [31, 32]]]);
     expect(wrapper.emitted('open-chat-tool-editor')).toEqual([[42, [41, 42]]]);
+    wrapper.unmount();
+  });
+
+  it('marks a bot checkbox only while its value differs from the default', async () => {
+    setPreferredLocale('ru');
+    const wrapper = mountLibrary([option('bot_block', 1, true, false), option('bot_tool', 2, false, true)]);
+    const [, , blocks, tools] = wrapper.findAll('.panel-section');
+    for (const section of [blocks, tools]) {
+      expect(section.get('label').text()).toBe('*');
+      expect(section.get('input').attributes('aria-description')).toBe('Отличается от настройки бота');
+    }
+
+    await wrapper.setProps({ bindingOptions: [option('bot_block', 1, true, true), option('bot_tool', 2, false)] });
+    for (const section of [blocks, tools]) {
+      expect(section.get('label').text()).toBe('');
+      expect(section.get('input').attributes('aria-description')).toBeUndefined();
+    }
+    expect(blocks.find('button[aria-label="Вернуть как в боте"]').exists()).toBe(true);
     wrapper.unmount();
   });
 

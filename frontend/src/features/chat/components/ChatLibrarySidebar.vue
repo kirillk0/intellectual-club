@@ -88,6 +88,7 @@
           <KnowledgeBlockLinksCard
             :title="translate('Blocks from bot')"
             :items="botBlocks"
+            :toggle-marker="bindingMarker"
             :item-key="(item) => `${item.kind}:${item.binding_id}`"
             :block-name="(_id, item) => item.name"
             :block-image="chatBlockImage"
@@ -102,7 +103,7 @@
             @toggle="setOverride"
           >
             <template #item-meta-extra="{ item }">
-              <span class="muted binding-origin">{{ bindingMeta(item) }}</span>
+              <span v-if="readonly || personal(item)" class="muted binding-origin">{{ bindingMeta(item) }}</span>
             </template>
             <template v-if="!readonly" #item-actions="{ item }">
               <button v-if="item.override_enabled !== null" class="binding-reset" type="button"
@@ -118,6 +119,7 @@
           <ToolBindingsCard
             :title="translate('Tools from bot')"
             :items="botTools"
+            :toggle-marker="bindingMarker"
             :tool-label="(item) => item.name"
             :tool-text="(item) => toolBindingDisplayText(item.tool)"
             :tool-type="(item) => item.tool.type"
@@ -133,7 +135,7 @@
             @toggle="setOverride"
           >
             <template #item-meta-extra="{ item }">
-              <span class="muted binding-origin">{{ bindingMeta(item) }}</span>
+              <span v-if="readonly || personal(item)" class="muted binding-origin">{{ bindingMeta(item) }}</span>
             </template>
             <template v-if="!readonly" #item-actions="{ item }">
               <button v-if="item.override_enabled !== null" class="binding-reset" type="button"
@@ -250,10 +252,12 @@ const botTools = computed(() => props.bindingOptions.flatMap((row, sequence) => 
   }];
 }));
 const personal = (row: ChatBindingOption) => row.kind === 'personal_block' || row.kind === 'personal_tool';
+const bindingMarker = (row: ChatBindingOption) => row.effective_enabled !== row.base_enabled
+  ? translate(personal(row) ? 'Differs from my default' : 'Differs from bot default')
+  : undefined;
 const bindingMeta = (row: ChatBindingOption) => {
-  const pinned = row.override_enabled !== null;
-  const origin = translate(pinned ? 'Set in this chat' : personal(row) ? 'My default' : 'Bot default');
-  return [pinned && personal(row) && translate('Personal addition'), origin,
+  return [personal(row) && translate('Personal addition'),
+    props.readonly && row.override_enabled !== null && translate('Set in this chat'),
     props.readonly && translate(row.effective_enabled ? 'Enabled' : 'Disabled')].filter(Boolean).join(' · ');
 };
 const resetLabel = (row: ChatBindingOption) => translate(personal(row) ? 'Use my default' : 'Use bot default');
