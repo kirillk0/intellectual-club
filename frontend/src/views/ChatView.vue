@@ -1497,12 +1497,6 @@ onBeforeUnmount(() => {
   gap: 14px;
 }
 
-.chat-page .panel-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
 .chat-page .panel-section {
   display: flex;
   flex-direction: column;

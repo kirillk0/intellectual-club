@@ -10,24 +10,34 @@
       >
         <SvgIcon name="chevron-right" />
       </button>
+      <div v-if="!readonly && chatTabDirty" class="toolbar-actions-right">
+        <button
+          class="icon-button primary"
+          type="button"
+          :title="saveLabel"
+          :aria-label="saveLabel"
+          :aria-busy="savingChatChanges"
+          :disabled="savingChatChanges"
+          @click="emit('save-chat-changes')"
+        >
+          <span v-if="savingChatChanges" class="crud-button-spinner" aria-hidden="true"></span>
+          <SvgIcon v-else name="save" size="16" />
+        </button>
+        <button
+          class="icon-button"
+          type="button"
+          :title="cancelLabel"
+          :aria-label="cancelLabel"
+          :disabled="savingChatChanges"
+          @click="emit('cancel-chat-changes')"
+        >
+          <SvgIcon name="undo" size="16" />
+        </button>
+      </div>
     </div>
 
     <div class="stack panel-body" style="gap: 14px">
       <div class="panel-pane chat-library-pane">
-        <div v-if="!readonly && chatTabDirty" class="panel-actions">
-          <button
-            class="primary"
-            type="button"
-            :disabled="savingChatChanges"
-            @click="emit('save-chat-changes')"
-          >
-            {{ savingChatChanges ? 'Saving…' : 'Save' }}
-          </button>
-          <button type="button" :disabled="savingChatChanges" @click="emit('cancel-chat-changes')">
-            Cancel
-          </button>
-        </div>
-
         <div class="panel-section">
           <KnowledgeBlockLinksCard
             :title="translate('Chat blocks')"
@@ -214,6 +224,8 @@ const props = withDefaults(defineProps<Props>(), {
   readonly: false,
 });
 const toolBindingPickerOpen = ref(false);
+const saveLabel = computed(() => translate(props.savingChatChanges ? 'Saving…' : 'Save'));
+const cancelLabel = computed(() => translate('Cancel'));
 
 const emit = defineEmits<{
   (e: 'update:rightOpen', value: boolean): void;

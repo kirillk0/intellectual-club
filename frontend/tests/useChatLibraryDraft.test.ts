@@ -234,6 +234,30 @@ describe('chat library binding controls', () => {
     }, global: { stubs: { ToolBindingPickerModal: true } } });
   }
 
+  it('shows icon actions in the header for unsaved changes and disables them while saving', async () => {
+    setPreferredLocale('ru');
+    const wrapper = mountLibrary([]);
+    const header = wrapper.get('.panel-header');
+    const save = header.get('button[aria-label="Сохранить"]');
+    const cancel = header.get('button[aria-label="Отмена"]');
+    for (const button of [save, cancel]) {
+      expect(button.text()).toBe('');
+      expect(button.find('svg').exists()).toBe(true);
+      expect(button.attributes('title')).toBe(button.attributes('aria-label'));
+      await button.trigger('click');
+    }
+    expect(wrapper.emitted('save-chat-changes')).toHaveLength(1);
+    expect(wrapper.emitted('cancel-chat-changes')).toHaveLength(1);
+
+    await wrapper.setProps({ savingChatChanges: true });
+    expect(header.get('button[aria-label="Сохранение…"]').attributes('disabled')).toBeDefined();
+    expect(cancel.attributes('disabled')).toBeDefined();
+
+    await wrapper.setProps({ savingChatChanges: false, chatTabDirty: false });
+    expect(header.findAll('button')).toHaveLength(1);
+    wrapper.unmount();
+  });
+
   it('uses the same four ordered cards for inherited, personal and chat bindings', async () => {
     setPreferredLocale('ru');
     const wrapper = mountLibrary([
@@ -320,7 +344,8 @@ describe('chat library binding controls', () => {
     for (const section of [chatBlocks, chatTools, botTools]) {
       expect(section.find('.list .muted').exists()).toBe(true);
     }
-    expect(wrapper.find('.panel-section input, .panel-section button, .panel-actions').exists()).toBe(false);
+    expect(wrapper.find('.panel-section input, .panel-section button').exists()).toBe(false);
+    expect(wrapper.findAll('.panel-header button')).toHaveLength(1);
     wrapper.unmount();
   });
 });
