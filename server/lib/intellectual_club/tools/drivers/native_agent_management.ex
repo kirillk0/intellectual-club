@@ -108,8 +108,8 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagement do
       %{
         "name" => "fork",
         "description" =>
-          "IMPORTANT: isolated delegation, not a continuation. Call this tool by itself to " <>
-            "delegate exactly one task and wait for the answer. The current model state and " <>
+          "IMPORTANT: isolated delegation, not a continuation. " <>
+            "Delegate exactly one task and wait for the answer. The current model state and " <>
             "full conversation are copied into a new branch, where the copied model becomes " <>
             "the subagent. In that branch it must discard every pending intention from the " <>
             "parent turn, including plans and tool calls before or after this fork; perform " <>
@@ -123,8 +123,8 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagement do
       %{
         "name" => "fork_background",
         "description" =>
-          "IMPORTANT: isolated delegation, not a continuation. Call this tool by itself to " <>
-            "delegate exactly one task without waiting for the answer. The current model state " <>
+          "IMPORTANT: isolated delegation, not a continuation. " <>
+            "Delegate exactly one task without waiting for the answer. The current model state " <>
             "and full conversation are copied into a new branch, where the copied model becomes " <>
             "the subagent. In that branch it must discard every pending intention from the " <>
             "parent turn, including plans and tool calls before or after this fork; perform " <>
