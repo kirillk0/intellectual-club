@@ -25,16 +25,6 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthCache do
     table_operation(&:ets.insert(&1, object))
   end
 
-  @spec insert_new(tuple()) :: boolean()
-  def insert_new(object) when is_tuple(object) do
-    table_operation(&:ets.insert_new(&1, object))
-  end
-
-  @spec delete(term()) :: true
-  def delete(key) do
-    table_operation(&:ets.delete(&1, key))
-  end
-
   @doc false
   @spec clear() :: true
   def clear do

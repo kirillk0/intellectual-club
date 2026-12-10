@@ -12,7 +12,6 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuth do
   alias IntellectualClub.Repo
 
   @default_lock_timeout_ms 15_000
-  @default_lock_stale_after_ms 60_000
   @retryable_http_status_codes MapSet.new([429, 502, 503, 504, 507, 520])
 
   @type error_meta :: %{
@@ -35,22 +34,30 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuth do
     provider_id = Keyword.get(opts, :provider_id)
 
     cache_key = cache_key(provider_id, refresh_token)
-    now = System.system_time(:second)
 
     result =
-      case lookup_cached_token(cache_key, now) do
+      case lookup_cached_token(cache_key, System.system_time(:second)) do
         {:ok, token} ->
           {:ok, token}
 
         :miss ->
-          refresh_token_to_use = resolve_refresh_token(refresh_token, provider_id)
+          refresh = fn ->
+            case resolve_refresh_token(refresh_token, provider_id) do
+              "" ->
+                {:error, "Refresh token is not set"}
 
-          if blank?(refresh_token_to_use) do
-            {:error, "Refresh token is not set"}
+              latest ->
+                refresh_and_cache(latest, cache_key, System.system_time(:second),
+                  provider_id: provider_id
+                )
+            end
+          end
+
+          if is_integer(provider_id) do
+            deadline = System.monotonic_time(:millisecond) + lock_timeout_ms()
+            with_refresh_lock(cache_key, refresh, deadline)
           else
-            maybe_with_lock(provider_id, cache_key, fn ->
-              refresh_and_cache(refresh_token_to_use, cache_key, now, provider_id: provider_id)
-            end)
+            refresh.()
           end
       end
 
@@ -81,30 +88,35 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuth do
     end
   end
 
-  defp maybe_with_lock(provider_id, cache_key, fun)
-       when is_function(fun, 0) do
-    if is_integer(provider_id) do
-      lock_key = {:lock, cache_key}
-
-      case try_acquire_lock(lock_key) do
-        :acquired ->
-          try do
-            fun.()
-          after
-            release_lock(lock_key)
-          end
-
-        :busy ->
-          case wait_for_refresh(cache_key, lock_key) do
-            {:ok, token} ->
-              {:ok, token}
-
-            :timeout ->
-              fun.()
-          end
+  defp with_refresh_lock(cache_key, refresh, deadline) do
+    locked_refresh = fn ->
+      case lookup_cached_token(cache_key, System.system_time(:second)) do
+        {:ok, token} -> {:ok, token}
+        :miss -> refresh.()
       end
-    else
-      fun.()
+    end
+
+    case :global.trans({cache_key, self()}, locked_refresh, [node()], 0) do
+      :aborted -> wait_for_refresh(cache_key, refresh, deadline)
+      result -> result
+    end
+  end
+
+  defp wait_for_refresh(cache_key, refresh, deadline) do
+    case lookup_cached_token(cache_key, System.system_time(:second)) do
+      {:ok, token} ->
+        {:ok, token}
+
+      :miss ->
+        remaining = deadline - System.monotonic_time(:millisecond)
+
+        if remaining > 0 do
+          Process.sleep(min(50, remaining))
+          with_refresh_lock(cache_key, refresh, deadline)
+        else
+          {:error, "Timed out waiting for OAuth token refresh",
+           %{retryable: true, error_kind: "timeout"}}
+        end
     end
   end
 
@@ -444,72 +456,9 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuth do
 
   defp token_hash(_token), do: "unknown"
 
-  defp try_acquire_lock(lock_key) do
-    started_ms = System.monotonic_time(:millisecond)
-
-    if OpenAIOAuthCache.insert_new({lock_key, started_ms}) do
-      :acquired
-    else
-      :busy
-    end
-  end
-
-  defp release_lock(lock_key) do
-    OpenAIOAuthCache.delete(lock_key)
-  end
-
-  defp wait_for_refresh(cache_key, lock_key) do
-    deadline_ms = System.monotonic_time(:millisecond) + lock_timeout_ms()
-    do_wait_for_refresh(cache_key, lock_key, deadline_ms)
-  end
-
-  defp do_wait_for_refresh(cache_key, lock_key, deadline_ms) do
-    now = System.system_time(:second)
-
-    case lookup_cached_token(cache_key, now) do
-      {:ok, token} ->
-        {:ok, token}
-
-      :miss ->
-        cond do
-          System.monotonic_time(:millisecond) >= deadline_ms ->
-            :timeout
-
-          lock_stale?(lock_key) ->
-            :timeout
-
-          true ->
-            Process.sleep(50)
-            do_wait_for_refresh(cache_key, lock_key, deadline_ms)
-        end
-    end
-  end
-
-  defp lock_stale?(lock_key) do
-    now_ms = System.monotonic_time(:millisecond)
-
-    case OpenAIOAuthCache.lookup(lock_key) do
-      [{^lock_key, started_ms}] when is_integer(started_ms) ->
-        if now_ms - started_ms > lock_stale_after_ms() do
-          OpenAIOAuthCache.delete(lock_key)
-          true
-        else
-          false
-        end
-
-      _ ->
-        false
-    end
-  end
-
   defp lock_timeout_ms do
     Application.get_env(:intellectual_club, :openai_oauth, [])
     |> Keyword.get(:lock_timeout_ms, @default_lock_timeout_ms)
-  end
-
-  defp lock_stale_after_ms do
-    Application.get_env(:intellectual_club, :openai_oauth, [])
-    |> Keyword.get(:lock_stale_after_ms, @default_lock_stale_after_ms)
   end
 
   defp safe_string(value) when is_binary(value), do: value

@@ -88,8 +88,7 @@ config :intellectual_club, :openai_oauth,
   refresh_early_seconds: 300,
   connect_timeout_ms: 10_000,
   request_timeout_ms: 30_000,
-  lock_timeout_ms: 15_000,
-  lock_stale_after_ms: 60_000
+  lock_timeout_ms: 15_000
 
 if match?({:win32, _name}, :os.type()) do
   config :phoenix_live_view, :colocated_assets, disable_symlink_warning: true
