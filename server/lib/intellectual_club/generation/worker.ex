@@ -19,6 +19,7 @@ defmodule IntellectualClub.Generation.Worker do
   alias IntellectualClub.Chat.Subagent
   alias IntellectualClub.Files.ImageProviderVerdicts
   alias IntellectualClub.Generation.Context
+  alias IntellectualClub.Generation.Continuation
   alias IntellectualClub.Generation.Lease
   alias IntellectualClub.Generation.Persistence
   alias IntellectualClub.Generation.PersistenceOperation
@@ -51,6 +52,7 @@ defmodule IntellectualClub.Generation.Worker do
   @default_auto_retry_jitter_ratio 0.2
   @auto_retry_http_status_codes MapSet.new([429, 502, 503, 504, 507, 520])
   @auto_retry_error_kinds MapSet.new(["network", "timeout", "transport"])
+  @default_max_continuation_rounds 3
   @max_refusal_rounds 3
   @max_parallel_tool_calls 8
 
@@ -221,9 +223,10 @@ defmodule IntellectualClub.Generation.Worker do
           followup = Persistence.load_step_for_followup!(step_id)
           {followup.runtime_step, :resume_completed_tool_step}
 
-        {:finalize_completed_step, _status, step_id} when is_integer(step_id) ->
+        {mode, _status, step_id}
+        when mode in [:finalize_completed_step, :continue_output_limit] and is_integer(step_id) ->
           completed = Persistence.load_step_for_followup!(step_id)
-          {completed.runtime_step, :finalize_completed_step}
+          {completed.runtime_step, mode}
 
         {:waiting_tools, _status, step_id} when is_integer(step_id) ->
           followup = Persistence.load_step_for_followup!(step_id)
@@ -313,6 +316,10 @@ defmodule IntellectualClub.Generation.Worker do
 
   def handle_continue(:resume_completed_tool_step, state) do
     handle_tool_results(state, [])
+  end
+
+  def handle_continue(:continue_output_limit, state) do
+    handle_tool_results(state, [], tool_round_delta: 0, output_continuation?: true)
   end
 
   def handle_continue(:finalize_completed_step, state) do
@@ -1359,7 +1366,12 @@ defmodule IntellectualClub.Generation.Worker do
       |> RuntimeTrace.apply_event({:ensure_item, "error", :error, nil})
       |> RuntimeTrace.apply_event({:set_text, "error", :error, 1, to_string(error_text || "")})
 
-    state = %{cancel_tasks(state) | runtime_step: runtime_step}
+    finalize_terminal_error(%{state | runtime_step: runtime_step}, error_text, :provider)
+  end
+
+  defp finalize_terminal_error(state, error_text, source) do
+    state = cancel_tasks(state)
+    runtime_step = state.runtime_step
 
     {:noreply,
      begin_persistence(state, {:error, error_text}, fn ->
@@ -1388,14 +1400,23 @@ defmodule IntellectualClub.Generation.Worker do
              record_terminal_event!(state, :canceled, false)
              :lifecycle_canceled
            else
-             if durable_waiting_tools_step?(runtime_step) do
-               Persistence.persist_error_from_step!(
-                 state.context.message_id,
-                 runtime_step.id,
-                 error_text
-               )
-             else
-               Persistence.persist_error!(state.context.message_id, runtime_step, error_text)
+             cond do
+               source == :output_limit ->
+                 Persistence.persist_continuation_exhausted!(
+                   state.context.message_id,
+                   runtime_step.id,
+                   error_text
+                 )
+
+               durable_waiting_tools_step?(runtime_step) ->
+                 Persistence.persist_error_from_step!(
+                   state.context.message_id,
+                   runtime_step.id,
+                   error_text
+                 )
+
+               true ->
+                 Persistence.persist_error!(state.context.message_id, runtime_step, error_text)
              end
 
              _ = settle_terminal_queue!(state, :error)
@@ -2446,18 +2467,7 @@ defmodule IntellectualClub.Generation.Worker do
      begin_step_transition(state, {:tool_followup, opts}, :followup, fn ->
        with {:ok, persisted} when is_map(persisted) <-
               safe_persist_value(state, :tool_results, fn ->
-                if Persistence.lifecycle_cancel_requested?(state.context.message_id) do
-                  :lifecycle_canceled
-                else
-                  Persistence.finish_tool_interruptions!(
-                    state.context.message_id,
-                    state.runtime_step.id
-                  )
-
-                  Persistence.load_step_for_followup!(state.runtime_step.id,
-                    raw_request: state.runtime_step.raw_request
-                  )
-                end
+                load_followup_source(state, opts)
               end) do
          case compaction_result(state, persisted.results) do
            %{} = result ->
@@ -2474,6 +2484,34 @@ defmodule IntellectualClub.Generation.Worker do
          end
        end
      end)}
+  end
+
+  defp load_followup_source(state, opts) do
+    message_id = state.context.message_id
+    continuation? = Keyword.get(opts, :output_continuation?, false)
+
+    limit =
+      case Application.get_env(:intellectual_club, :max_continuation_rounds) do
+        n when is_integer(n) and n >= 0 -> n
+        _ -> @default_max_continuation_rounds
+      end
+
+    cond do
+      Persistence.lifecycle_cancel_requested?(message_id) ->
+        :lifecycle_canceled
+
+      continuation? and
+          Persistence.continuation_round_before!(message_id, state.step_sequence) >= limit ->
+        {:output_continuation_exhausted, limit}
+
+      true ->
+        unless continuation?,
+          do: Persistence.finish_tool_interruptions!(message_id, state.runtime_step.id)
+
+        Persistence.load_step_for_followup!(state.runtime_step.id,
+          raw_request: state.runtime_step.raw_request
+        )
+    end
   end
 
   defp compaction_result(state, results) do
@@ -2622,9 +2660,10 @@ defmodule IntellectualClub.Generation.Worker do
             case maybe_inject_steering(
                    state,
                    followup,
-                   Enum.map(specs, &Map.put(&1, :placement, :before_response))
+                   followup_steering_items(persisted.runtime_step, specs)
                  ) do
               {:ok, injected} -> {:ok, injected, specs}
+              {:error, reason} when specs == [] -> {:error, reason}
               {:error, reason} -> {:error, {:steering_rejected, reason, specs}}
             end
 
@@ -2639,6 +2678,16 @@ defmodule IntellectualClub.Generation.Worker do
     catch
       :exit, reason -> {:error, PersistenceFailure.task_down(reason, :tool_followup)}
       kind, reason -> {:error, PersistenceFailure.new({kind, reason}, operation: :tool_followup)}
+    end
+  end
+
+  defp followup_steering_items(step, specs) do
+    queued = Enum.map(specs, &Map.put(&1, :placement, :before_response))
+
+    if step.stop_reason == :max_tokens do
+      [%{text: Continuation.notice(), continuation?: true, placement: :before_response} | queued]
+    else
+      queued
     end
   end
 
@@ -2800,7 +2849,14 @@ defmodule IntellectualClub.Generation.Worker do
        ) do
     runtime_step = %{state.runtime_step | id: step.id, status: step.status}
     state = install_runtime_step(state, runtime_step)
-    continuation = if tool_calls == [], do: {:done, step.id, []}, else: {:tool_calls, tool_calls}
+
+    continuation =
+      cond do
+        tool_calls != [] -> {:tool_calls, tool_calls}
+        step.stop_reason == :max_tokens -> {:continue, :continue_output_limit}
+        true -> {:done, step.id, []}
+      end
+
     advance(state, continuation)
   end
 
@@ -2855,6 +2911,14 @@ defmodule IntellectualClub.Generation.Worker do
     if state.cancel_requested?,
       do: advance(state, :idle),
       else: finalize_error(state, error_text, meta)
+  end
+
+  defp persistence_finished(
+         state,
+         {:tool_followup, _opts},
+         {:ok, {:output_continuation_exhausted, limit}}
+       ) do
+    advance(%{state | steering_attempt: nil}, {:output_continuation_exhausted, limit})
   end
 
   defp persistence_finished(state, {:tool_followup, _opts}, {:ok, :lifecycle_canceled}) do
@@ -3403,6 +3467,14 @@ defmodule IntellectualClub.Generation.Worker do
   defp dispatch_continuation(state, {:tool_results, results, opts}),
     do: handle_tool_results(state, results, opts)
 
+  defp dispatch_continuation(state, {:output_continuation_exhausted, limit}) do
+    finalize_terminal_error(
+      state,
+      "Output token limit reached; exhausted #{limit} automatic continuations.",
+      :output_limit
+    )
+  end
+
   defp dispatch_continuation(state, {:done, step_id, _opts}),
     do: finalize_done_from_step(state, step_id)
 
@@ -3656,6 +3728,7 @@ defmodule IntellectualClub.Generation.Worker do
 
   defp apply_trace_meta(%RuntimeTrace.Step{} = runtime_step, meta, context) when is_map(meta) do
     runtime_step
+    |> Map.put(:stop_reason, Map.get(meta, :stop_reason, runtime_step.stop_reason))
     |> maybe_apply_raw_response(meta)
     |> maybe_apply_usage(meta, context)
   end

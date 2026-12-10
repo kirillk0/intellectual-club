@@ -98,8 +98,12 @@ defmodule IntellectualClub.Llm.Providers.Demo do
     payload = RequestPayload.stringify_keys(raw_request)
 
     messages =
-      RequestPayload.messages(payload) ++
-        Steering.chat_messages(steering_items, context, type())
+      Steering.append_input(
+        RequestPayload.messages(payload),
+        Steering.chat_messages(steering_items, context, type()),
+        steering_items,
+        :chat
+      )
 
     raw_request = Map.put(payload, "messages", messages)
 

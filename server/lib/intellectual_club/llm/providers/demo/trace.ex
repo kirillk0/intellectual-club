@@ -57,6 +57,7 @@ defmodule IntellectualClub.Llm.Providers.Demo.Trace do
           |> Map.put_new(:raw_request, raw_request)
           |> Map.put_new(:raw_response, nil)
           |> Map.put_new(:usage, nil)
+          |> Map.put_new(:stop_reason, :end_turn)
 
         emit.({:response_complete, meta})
 

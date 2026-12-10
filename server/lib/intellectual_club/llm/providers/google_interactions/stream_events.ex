@@ -30,7 +30,8 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.StreamEvents do
       current_event: nil,
       data_lines: [],
       steps_by_index: %{},
-      updated_indexes: MapSet.new(),
+      closed_indexes: MapSet.new(),
+      argument_deltas: %{},
       done?: false
     }
   end
@@ -61,16 +62,13 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.StreamEvents do
     step = Map.get(obj, "step")
 
     if is_integer(index) and is_map(step) do
-      step = normalize_step(step)
       item_key = item_key(index, step)
       item_type = canonical_item_type(step)
 
       emit.({:trace, {:ensure_item, item_key, item_type, index + 1}})
       emit_step_final_contents(index, step, emit)
 
-      state
-      |> put_step(index, step)
-      |> mark_updated(index)
+      put_step(state, index, step)
     else
       state
     end
@@ -92,42 +90,16 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.StreamEvents do
 
     if is_integer(index) do
       step = state |> Map.get(:steps_by_index, %{}) |> Map.get(index, %{"type" => "model_output"})
-      emit_step_final_contents(index, step, emit)
-      state
+      emit_step_final_contents(index, with_arguments(step, state, index), emit)
+      %{state | closed_indexes: MapSet.put(state.closed_indexes, index)}
     else
       state
     end
   end
 
   def handle_event(state, %{"event_type" => "interaction.completed"} = obj, raw_request, emit) do
-    interaction =
-      obj
-      |> Map.get("interaction")
-      |> case do
-        %{} = interaction -> interaction
-        _other -> %{}
-      end
-      |> hydrate_interaction_steps(state)
-
-    status = interaction |> Map.get("status") |> to_string()
-
-    if status in ["failed", "cancelled", "budget_exceeded"] do
-      emit.(
-        {:response_error,
-         %{
-           provider: :google_interactions,
-           status_code: nil,
-           url: nil,
-           retryable: false,
-           error_kind: "provider",
-           error_text: "Interaction finished with status #{status}.",
-           raw_request: raw_request,
-           raw_response: interaction
-         }}
-      )
-    else
-      emit_completed_response(interaction, raw_request, emit)
-    end
+    interaction = if is_map(obj["interaction"]), do: obj["interaction"], else: %{}
+    finish_interaction(interaction, state, raw_request, emit)
 
     %{state | done?: true}
   end
@@ -157,10 +129,88 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.StreamEvents do
   @spec emit_completed_response(map(), map(), (event() -> any())) :: :ok
   def emit_completed_response(response, raw_request, emit)
       when is_map(response) and is_map(raw_request) and is_function(emit, 1) do
-    response = normalize_response(response)
-    usage = normalize_usage(Map.get(response, "usage"))
+    finish_interaction(response, new_state(), raw_request, emit)
+  end
 
-    emit_step_snapshot_from_response(response, emit)
+  defp finish_interaction(%{"status" => status} = interaction, _state, raw_request, emit)
+       when status in ["failed", "cancelled", "budget_exceeded"] do
+    emit.(
+      {:response_error,
+       %{
+         provider: :google_interactions,
+         status_code: nil,
+         url: nil,
+         retryable: false,
+         error_kind: "provider",
+         error_text: "Interaction finished with status #{status}.",
+         raw_request: raw_request,
+         raw_response: interaction
+       }}
+    )
+
+    :ok
+  end
+
+  defp finish_interaction(response, state, raw_request, emit) do
+    streamed =
+      state.steps_by_index
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.map(fn {index, step} -> {index, with_arguments(step, state, index)} end)
+
+    streamed_calls =
+      for {index, %{"type" => "function_call"} = step} <- streamed,
+          into: %{},
+          do: {item_key(index, step), {index, step}}
+
+    snapshot = response["steps"]
+    snapshot? = is_list(snapshot) and snapshot != []
+    indexed = if snapshot?, do: Enum.with_index(snapshot, &{&2, &1}), else: streamed
+    limited? = response["status"] == "incomplete"
+
+    steps =
+      Enum.flat_map(indexed, fn
+        {index, %{"type" => "function_call"} = step} ->
+          {complete?, source} =
+            case Map.get(streamed_calls, item_key(index, step)) do
+              {source_index, source} ->
+                {MapSet.member?(state.closed_indexes, source_index) or
+                   (snapshot? and not limited?), source}
+
+              nil ->
+                {snapshot?, nil}
+            end
+
+          step = Map.update(step, "arguments", nil, &final_arguments(&1, source))
+          if complete? and valid_call?(step), do: [{index, normalize_step(step)}], else: []
+
+        {index, %{} = step} ->
+          Enum.map(Payload.response_steps(%{"steps" => [step]}), &{index, &1})
+
+        _other ->
+          []
+      end)
+
+    valid_calls = call_keys(steps)
+
+    dropped =
+      MapSet.difference(
+        MapSet.union(MapSet.new(Map.keys(streamed_calls)), call_keys(indexed)),
+        valid_calls
+      )
+
+    Enum.each(dropped, &emit.({:trace, {:drop_item, &1}}))
+    Enum.each(steps, fn {index, step} -> emit_step_final_contents(index, step, emit) end)
+
+    stop_reason =
+      cond do
+        MapSet.size(valid_calls) > 0 -> :tool_calls
+        limited? or MapSet.size(dropped) > 0 -> :max_tokens
+        response["status"] == "completed" -> :end_turn
+        true -> :other
+      end
+
+    response = Map.put(response, "steps", Enum.map(steps, &elem(&1, 1)))
+    usage = normalize_usage(Map.get(response, "usage"))
     emit.({:trace, {:set_step_raw_response, response}})
     emit.({:trace, {:set_step_usage, usage}})
     emit.({:trace, {:set_step_response_final, true}})
@@ -169,6 +219,7 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.StreamEvents do
       {:response_complete,
        %{
          provider: :google_interactions,
+         stop_reason: stop_reason,
          raw_request: raw_request,
          raw_response: response,
          usage: usage
@@ -189,9 +240,7 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.StreamEvents do
     emit.({:trace, {:ensure_item, item_key, :answer, index + 1}})
     emit.({:trace, {:append_text, item_key, :answer, 1, text}})
 
-    state
-    |> put_step(index, step)
-    |> mark_updated(index)
+    put_step(state, index, step)
   end
 
   defp handle_step_delta(state, index, %{"type" => "thought_signature"} = delta, emit) do
@@ -207,9 +256,7 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.StreamEvents do
     emit.({:trace, {:ensure_item, item_key, :reasoning, index + 1}})
     emit.({:trace, {:set_opaque, item_key, :reasoning, @opaque_sequence, opaque_step(step)}})
 
-    state
-    |> put_step(index, step)
-    |> mark_updated(index)
+    put_step(state, index, step)
   end
 
   defp handle_step_delta(
@@ -234,24 +281,35 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.StreamEvents do
 
     emit.({:trace, {:set_opaque, item_key, :reasoning, @opaque_sequence, opaque_step(step)}})
 
-    state
-    |> put_step(index, step)
-    |> mark_updated(index)
+    put_step(state, index, step)
   end
 
-  defp handle_step_delta(state, index, %{"type" => "arguments_delta"} = delta, emit) do
-    arguments = Map.get(delta, "arguments") |> to_string()
+  defp handle_step_delta(
+         state,
+         index,
+         %{"type" => "arguments_delta", "arguments" => fragment},
+         emit
+       )
+       when is_binary(fragment) do
+    step = step_for_index(state, index, "function_call")
+    key = item_key(index, step)
+    previous = Map.get(state.argument_deltas, index, [])
 
-    step =
-      state
-      |> step_for_index(index, "function_call")
-      |> append_arguments(arguments)
+    if previous == [] do
+      emit.({:trace, {:ensure_item, key, :tool_call, index + 1}})
 
-    emit_function_call_trace(index, step, emit)
+      emit.(
+        {:trace,
+         {:set_text, key, :tool_call, 1,
+          "Tool call: #{step["name"]}\nCall ID: #{step["id"] || step["call_id"]}\nArguments:\n" <>
+            fragment}}
+      )
+    else
+      emit.({:trace, {:append_text, key, :tool_call, 1, fragment}})
+    end
 
-    state
-    |> put_step(index, step)
-    |> mark_updated(index)
+    state = put_step(state, index, step)
+    %{state | argument_deltas: Map.put(state.argument_deltas, index, [fragment | previous])}
   end
 
   defp handle_step_delta(state, index, delta, emit) do
@@ -266,21 +324,7 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.StreamEvents do
     emit.({:trace, {:ensure_item, item_key, item_type, index + 1}})
     emit.({:trace, {:set_opaque, item_key, item_type, @opaque_sequence, opaque_step(step)}})
 
-    state
-    |> put_step(index, step)
-    |> mark_updated(index)
-  end
-
-  defp emit_step_snapshot_from_response(response, emit) when is_map(response) do
-    response
-    |> Map.get("steps", [])
-    |> List.wrap()
-    |> Enum.with_index()
-    |> Enum.each(fn {step, index} ->
-      if is_map(step) do
-        emit_step_final_contents(index, normalize_step(step), emit)
-      end
-    end)
+    put_step(state, index, step)
   end
 
   defp emit_step_final_contents(index, step, emit) when is_map(step) do
@@ -355,43 +399,48 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.StreamEvents do
     emit.({:trace, {:set_opaque, item_key, :tool_call, @opaque_sequence, opaque}})
   end
 
-  defp normalize_response(response) when is_map(response) do
-    response
-    |> Map.update("steps", [], &Payload.response_steps(%{"steps" => &1}))
+  defp call_keys(indexed) do
+    for {index, %{"type" => "function_call"} = step} <- indexed,
+        into: MapSet.new(),
+        do: item_key(index, step)
   end
 
-  defp hydrate_interaction_steps(interaction, state) when is_map(interaction) and is_map(state) do
-    interaction = normalize_response(interaction)
-    existing_steps = Map.get(interaction, "steps")
+  # Empty terminal placeholders must not overwrite arguments received during streaming.
+  defp final_arguments(value, source) do
+    case {decode_arguments(value), source} do
+      {empty, %{"arguments" => raw}} when empty == %{} and is_binary(raw) and raw != "" ->
+        decode_arguments(raw)
 
-    if is_list(existing_steps) and existing_steps != [] do
-      interaction
-    else
-      Map.put(interaction, "steps", assembled_steps(state))
+      {args, _} ->
+        args
     end
   end
 
-  defp assembled_steps(state) when is_map(state) do
-    state
-    |> Map.get(:steps_by_index, %{})
-    |> Enum.sort_by(fn {index, _step} -> index end)
-    |> Enum.map(fn {_index, step} -> normalize_step(step) end)
-    |> Enum.filter(&(is_map(&1) and map_size(&1) > 0))
+  defp decode_arguments(%{} = value), do: value
+
+  defp decode_arguments(value) when is_binary(value) do
+    case Jason.decode(value) do
+      {:ok, %{} = args} -> args
+      _ -> nil
+    end
   end
 
-  defp put_step(state, index, step) when is_map(state) and is_integer(index) and is_map(step) do
-    %{state | steps_by_index: Map.put(state.steps_by_index, index, normalize_step(step))}
+  defp decode_arguments(_), do: nil
+
+  defp valid_call?(step) do
+    id = step["id"] || step["call_id"]
+
+    is_binary(id) and String.trim(id) != "" and is_binary(step["name"]) and
+      String.trim(step["name"]) != "" and is_map(step["arguments"])
   end
 
-  defp mark_updated(state, index) when is_map(state) and is_integer(index) do
-    %{state | updated_indexes: MapSet.put(state.updated_indexes, index)}
+  defp put_step(state, index, step) do
+    # Keep the raw argument fragments intact until the terminal event. Normalization is lossy.
+    %{state | steps_by_index: Map.put(state.steps_by_index, index, step)}
   end
 
-  defp step_for_index(state, index, fallback_type) when is_map(state) and is_integer(index) do
-    state
-    |> Map.get(:steps_by_index, %{})
-    |> Map.get(index, %{"type" => fallback_type})
-    |> normalize_step()
+  defp step_for_index(state, index, fallback_type) do
+    Map.get(state.steps_by_index, index, %{"type" => fallback_type})
   end
 
   defp normalize_step(step) when is_map(step) do
@@ -421,10 +470,15 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.StreamEvents do
     end)
   end
 
-  defp append_arguments(step, arguments) when is_map(step) do
-    existing = Map.get(step, "arguments")
-    existing_text = if is_binary(existing), do: existing, else: ""
-    Map.put(step, "arguments", existing_text <> to_string(arguments || ""))
+  defp with_arguments(step, state, index) do
+    case Map.fetch(state.argument_deltas, index) do
+      {:ok, reversed} ->
+        prefix = if is_binary(step["arguments"]), do: step["arguments"], else: ""
+        Map.put(step, "arguments", IO.iodata_to_binary([prefix | Enum.reverse(reversed)]))
+
+      :error ->
+        step
+    end
   end
 
   defp append_delta_payload(step, delta) when is_map(step) and is_map(delta) do
@@ -441,8 +495,11 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.StreamEvents do
 
   defp item_key(_index, %{"type" => "function_call", "id" => id})
        when is_binary(id) and id != "" do
-    "fc:" <> id
+    "fc:" <> String.trim(id)
   end
+
+  defp item_key(_index, %{"type" => "function_call", "call_id" => id})
+       when is_binary(id) and id != "", do: "fc:" <> String.trim(id)
 
   defp item_key(index, %{"type" => "function_result", "call_id" => call_id})
        when is_binary(call_id) and call_id != "" do

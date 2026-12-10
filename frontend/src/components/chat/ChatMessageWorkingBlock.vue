@@ -57,6 +57,9 @@
               >
                 {{ currentStepTime }}
               </span>
+              <span v-if="currentStep.stop_reason === 'max_tokens'" class="working-step-limit">
+                {{ translate('Output token limit reached') }}
+              </span>
               <button
                 v-if="canOpenStep(currentStep)"
                 class="working-text-button working-step-details"
@@ -1035,6 +1038,10 @@ const normalizeToolCallArguments = (value: unknown): unknown | null => {
   border-color: var(--color-border);
   font-size: var(--working-label-size);
   font-variant-numeric: tabular-nums;
+}
+
+.working-step-limit {
+  color: var(--color-warning-text);
 }
 
 .working-step-label {

@@ -281,6 +281,53 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.SessionTest do
     assert second_request["input"] == [tool_result]
   end
 
+  test "a discarded call disables incremental input without closing the session" do
+    input = [%{"role" => "user", "content" => "Start"}]
+    notice = %{"role" => "user", "content" => "Continue"}
+
+    call = %{
+      "id" => "broken",
+      "type" => "function_call",
+      "status" => "incomplete",
+      "call_id" => "call_1",
+      "name" => "probe",
+      "arguments" => "{"
+    }
+
+    broken = %{
+      "type" => "response.incomplete",
+      "response" => %{
+        "id" => "broken_response",
+        "status" => "incomplete",
+        "incomplete_details" => %{"reason" => "max_output_tokens"},
+        "output" => [call]
+      }
+    }
+
+    {base_url, agent} = start_wss_server!([[broken], [completed_event("second")]])
+
+    events =
+      run_session_and_capture_events!(base_url, [
+        %{"model" => "gpt-4.1", "input" => input},
+        %{"model" => "gpt-4.1", "input" => input ++ [notice]}
+      ])
+
+    assert [
+             {:response_complete,
+              %{
+                stop_reason: :max_tokens,
+                dropped_truncated_tool_calls?: true,
+                raw_response: %{"output" => []}
+              }},
+             {:response_complete, %{stop_reason: :end_turn}}
+           ] = Enum.filter(events, &match?({:response_complete, _}, &1))
+
+    assert [_first, next] = requests_for(agent)
+    assert next["input"] == input ++ [notice]
+    refute Map.has_key?(next, "previous_response_id")
+    assert [_one_handshake] = beta_headers_for(agent)
+  end
+
   test "idle pings keep the continuation alive and an idle close reconnects with cache affinity" do
     scripts = for id <- ["first", "second", "third"], do: [completed_event(id)]
     {base_url, agent} = start_wss_server!(scripts)

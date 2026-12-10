@@ -201,6 +201,7 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages.Api do
       message: %{},
       content_blocks: %{},
       tool_input_json: %{},
+      closed_blocks: MapSet.new(),
       usage: %{},
       stop_reason: nil,
       done?: false
@@ -361,16 +362,9 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages.Api do
         partial = Map.get(delta, "partial_json")
         partial = if is_binary(partial), do: partial, else: ""
 
-        state =
-          state
-          |> append_tool_input_json(idx, partial)
-          |> put_content_block_value(
-            idx,
-            "input_json",
-            current_tool_input_json(state, idx) <> partial
-          )
-
-        maybe_emit_tool_call(state, idx, emit)
+        state
+        |> append_tool_input_json(idx, partial)
+        |> maybe_emit_tool_call(idx, emit)
 
       _other ->
         state
@@ -387,7 +381,7 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages.Api do
     index = Map.get(obj, "index")
 
     if is_integer(index) do
-      state = finalize_content_block(state, index)
+      state = %{state | closed_blocks: MapSet.put(state.closed_blocks, index)}
       emit_content_block(state, index, emit)
     else
       state
@@ -406,6 +400,8 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages.Api do
   end
 
   defp handle_stream_event(state, %{"type" => "message_stop"}, raw_request, _url, emit) do
+    {state, dropped?} = clean_tool_blocks(state, emit)
+
     state.content_blocks
     |> Map.keys()
     |> Enum.sort()
@@ -422,6 +418,7 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages.Api do
       {:response_complete,
        %{
          provider: :anthropic_messages,
+         stop_reason: canonical_stop_reason(raw_response, dropped?),
          raw_request: raw_request,
          raw_response: raw_response,
          usage: usage
@@ -468,11 +465,6 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages.Api do
     end)
   end
 
-  defp put_content_block_value(state, index, key, value)
-       when is_integer(index) and is_binary(key) do
-    update_content_block(state, index, &Map.put(&1, key, value))
-  end
-
   defp update_content_block(state, index, fun)
        when is_integer(index) and is_function(fun, 1) do
     block = Map.get(state.content_blocks, index, %{})
@@ -491,17 +483,45 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages.Api do
 
   defp current_tool_input_json(state, index), do: Map.get(state.tool_input_json, index, "")
 
-  defp finalize_content_block(state, index) when is_integer(index) do
-    update_content_block(state, index, fn block ->
-      case Map.get(block, "type") do
-        "tool_use" ->
-          input_json = current_tool_input_json(state, index)
-          Map.put(block, "input", Payload.normalize_tool_input(input_json))
+  defp clean_tool_blocks(state, emit) do
+    last_index = state.content_blocks |> Map.keys() |> Enum.max(fn -> nil end)
+    limited? = (state.stop_reason || state.message["stop_reason"]) == "max_tokens"
 
-        _other ->
-          block
-      end
-    end)
+    blocks =
+      Enum.reduce(state.content_blocks, %{}, fn
+        {index, %{"type" => "tool_use"} = block}, acc ->
+          json = current_tool_input_json(state, index)
+          input = if json == "", do: block["input"], else: safe_json_decode(json)
+
+          # An empty start placeholder is indistinguishable from a call cut off before its first delta.
+          empty_tail? = limited? and index == last_index and json == "" and input == %{}
+
+          if MapSet.member?(state.closed_blocks, index) and not empty_tail? and is_map(input) and
+               nonblank?(block["name"]) and nonblank?(block["id"]) do
+            Map.put(acc, index, Map.put(block, "input", input))
+          else
+            if nonblank?(block["id"]),
+              do: emit.({:trace, {:drop_item, "tc:" <> String.trim(block["id"])}})
+
+            acc
+          end
+
+        {index, block}, acc ->
+          Map.put(acc, index, block)
+      end)
+
+    {%{state | content_blocks: blocks}, map_size(blocks) != map_size(state.content_blocks)}
+  end
+
+  defp nonblank?(value), do: is_binary(value) and String.trim(value) != ""
+
+  defp canonical_stop_reason(response, dropped?) do
+    cond do
+      Enum.any?(response["content"], &(&1["type"] == "tool_use")) -> :tool_calls
+      dropped? or response["stop_reason"] == "max_tokens" -> :max_tokens
+      response["stop_reason"] in ["end_turn", "stop_sequence"] -> :end_turn
+      true -> :other
+    end
   end
 
   defp maybe_emit_tool_call(state, index, emit) when is_integer(index) and is_function(emit, 1) do

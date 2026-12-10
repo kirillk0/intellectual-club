@@ -131,7 +131,11 @@ defmodule IntellectualClub.Llm.Providers.NvidiaBuildChatCompletion do
     messages =
       payload
       |> RequestPayload.messages()
-      |> Kernel.++(Steering.chat_messages(steering_items, context, type()))
+      |> Steering.append_input(
+        Steering.chat_messages(steering_items, context, type()),
+        steering_items,
+        :chat
+      )
 
     raw_request =
       payload

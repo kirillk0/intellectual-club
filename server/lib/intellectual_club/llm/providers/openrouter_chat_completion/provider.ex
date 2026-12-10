@@ -139,7 +139,11 @@ defmodule IntellectualClub.Llm.Providers.OpenRouterChatCompletion do
     messages =
       payload
       |> RequestPayload.messages()
-      |> Kernel.++(Steering.chat_messages(steering_items, context, type()))
+      |> Steering.append_input(
+        Steering.chat_messages(steering_items, context, type()),
+        steering_items,
+        :chat
+      )
       |> ChatAdapterHelpers.apply_followup_cache_control(context)
 
     raw_request = Map.put(payload, "messages", messages)

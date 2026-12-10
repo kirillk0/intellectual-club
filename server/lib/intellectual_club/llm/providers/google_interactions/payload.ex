@@ -4,6 +4,7 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.Payload do
   """
 
   alias IntellectualClub.Chat.Media
+  alias IntellectualClub.Llm.Providers.Common.Steering
   alias IntellectualClub.Generation.History
   alias IntellectualClub.Generation.NativeModalities
   alias IntellectualClub.Generation.RequestPayload
@@ -71,7 +72,7 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.Payload do
   @spec build_input_steps(list(), keyword()) :: list(map())
   def build_input_steps(history, opts \\ []) when is_list(history) and is_list(opts) do
     history
-    |> Enum.flat_map(&steps_from_history_entry(&1, opts))
+    |> Steering.project_history(:google, &steps_from_history_entry(&1, opts))
     |> normalize_steps()
   end
 
@@ -731,6 +732,7 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.Payload do
     steps
     |> Enum.flat_map(fn step ->
       case normalize_step_or_nil(step) do
+        %{"type" => "model_output", "content" => []} -> []
         %{} = normalized -> [normalized]
         _other -> []
       end

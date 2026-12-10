@@ -353,7 +353,8 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages do
 
   defp anthropic_content_blocks(_content), do: []
 
-  defp assistant_message(%{"content" => content}, _runtime_step) when is_list(content) do
+  defp assistant_message(%{"content" => content}, _runtime_step)
+       when is_list(content) and content != [] do
     %{"role" => "assistant", "content" => content}
   end
 

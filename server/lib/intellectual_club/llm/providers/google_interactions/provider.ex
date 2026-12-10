@@ -145,7 +145,15 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions do
 
     raw_request =
       payload
-      |> Map.put("input", Payload.previous_input_steps(payload) ++ steering_steps)
+      |> Map.put(
+        "input",
+        Steering.append_input(
+          Payload.previous_input_steps(payload),
+          steering_steps,
+          steering_items,
+          :google
+        )
+      )
 
     %{raw_request: raw_request, request_snapshot: request_snapshot(raw_request)}
   end

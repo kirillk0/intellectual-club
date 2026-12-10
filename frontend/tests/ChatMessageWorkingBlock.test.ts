@@ -100,6 +100,20 @@ describe('ChatMessageWorkingBlock canonical trace', () => {
     expect(wrapper.text()).not.toContain(longAnswer);
   });
 
+  it('marks an empty token-limited step, but not its successful successor', async () => {
+    setPreferredLocale('ru');
+    const limited: ChatMessageStep = { id: 20, sequence: 1, stop_reason: 'max_tokens', items: [] };
+    const done: ChatMessageStep = { id: 21, sequence: 2, stop_reason: 'end_turn' };
+    const wrapper = mount(ChatMessageWorkingBlock, {
+      props: { messageId: 10, open: true, stepIndex: [limited, done], selectedStep: limited },
+    });
+
+    expect(wrapper.get('.working-step-limit').text()).toBe('Достигнут лимит выходных токенов');
+    await wrapper.setProps({ selectedStep: done });
+    expect(wrapper.find('.working-step-limit').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
   it('localizes compact trace labels', () => {
     setPreferredLocale('ru');
     const step: ChatMessageStep = {

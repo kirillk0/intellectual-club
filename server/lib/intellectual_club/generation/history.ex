@@ -7,6 +7,7 @@ defmodule IntellectualClub.Generation.History do
   this canonical structure into provider-specific request payloads.
   """
 
+  alias IntellectualClub.Generation.Continuation
   alias IntellectualClub.Chat.Media
   alias IntellectualClub.Chat.HandoffRolloff
 
@@ -175,17 +176,14 @@ defmodule IntellectualClub.Generation.History do
               Map.get(message, :llm_configuration_id) == configuration_id
 
           steps =
-            Enum.flat_map(steps(message), fn step ->
-              items =
-                Enum.filter(items(step), fn item ->
-                  case item_type(item) do
-                    :reasoning -> replay_reasoning? and opaque_payloads(item) != []
-                    type when mode == :chat -> type in [:answer, :handoff_summary, :steering]
-                    _other -> true
-                  end
-                end)
-
-              if items == [], do: [], else: [Map.put(step, :items, items)]
+            Continuation.filter_steps(steps(message), fn step ->
+              Enum.filter(items(step), fn item ->
+                case item_type(item) do
+                  :reasoning -> replay_reasoning? and opaque_payloads(item) != []
+                  type when mode == :chat -> type in [:answer, :handoff_summary, :steering]
+                  _other -> true
+                end
+              end)
             end)
 
           if steps == [], do: [], else: [Map.put(message, :steps, steps)]

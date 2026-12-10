@@ -350,6 +350,26 @@ defmodule IntellectualClubWeb.Bff.ChatPollTest do
       assert hd(edited["content"]["parts"])["text"] == "Changed without adding any item"
     end
 
+    test "a token-limited step without items retains its stop reason in polling", %{conn: conn} do
+      {conn, actor, _chat, message} = fixture(conn)
+
+      limited =
+        create!(
+          ChatMessageStep,
+          %{chat_message_id: message.id, sequence: 2, status: :done, stop_reason: :max_tokens},
+          actor
+        )
+
+      payload =
+        poll(conn, message.id, %{"poll_protocol" => "cursor", "working_step_id" => "latest"})
+        |> json_response(200)
+
+      assert %{"stop_reason" => "max_tokens", "items" => []} = payload["working_open"]["step"]
+
+      assert %{"stop_reason" => "max_tokens"} =
+               Enum.find(payload["working_open"]["steps"], &(&1["id"] == limited.id))
+    end
+
     test "historical selection stays independent of the latest step and rejects foreign IDs", %{
       conn: conn
     } do

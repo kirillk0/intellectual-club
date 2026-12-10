@@ -4,6 +4,7 @@ defmodule IntellectualClub.Llm.Providers.Responses.HistoryInput do
   """
 
   alias IntellectualClub.Chat.Media
+  alias IntellectualClub.Llm.Providers.Common.Steering
   alias IntellectualClub.Generation.History
   alias IntellectualClub.Llm.Providers.Common.ToolCallHistory
 
@@ -18,7 +19,7 @@ defmodule IntellectualClub.Llm.Providers.Responses.HistoryInput do
   """
   def build_input_items(history, opts \\ []) when is_list(history) and is_list(opts) do
     history
-    |> Enum.flat_map(&input_items_from_history_entry(&1, opts))
+    |> Steering.project_history(:responses, &input_items_from_history_entry(&1, opts))
     |> Enum.flat_map(fn
       nil -> []
       %{} = item -> [item]

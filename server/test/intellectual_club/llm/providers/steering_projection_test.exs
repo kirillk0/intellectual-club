@@ -1,6 +1,7 @@
 defmodule IntellectualClub.Llm.Providers.SteeringProjectionTest do
   use ExUnit.Case, async: true
 
+  alias IntellectualClub.Generation.{Continuation, History}
   alias IntellectualClub.Chat.HandoffRolloff
   alias IntellectualClub.Llm.Providers.AnthropicMessages
   alias IntellectualClub.Llm.Providers.Common.ChatHistory
@@ -99,6 +100,138 @@ defmodule IntellectualClub.Llm.Providers.SteeringProjectionTest do
 
       assert rebuilt[key] == injected[key]
     end
+  end
+
+  test "actual continuations replay even when the truncated turn and its receiver have no model output" do
+    start = %{role: :user, content: "Start"}
+    notice = %{text: Continuation.notice(), continuation?: true, placement: :before_response}
+
+    file = %IntellectualClub.Files.File{
+      id: 42,
+      external_id: Ash.UUID.generate(),
+      filename: "sample.png",
+      mime_type: "image/png",
+      size_bytes: 3,
+      sha256: String.duplicate("a", 64)
+    }
+
+    media = %{
+      kind: :media,
+      sequence: 1,
+      external_id: Ash.UUID.generate(),
+      file_id: file.id,
+      file: file
+    }
+
+    steering = %{type: :steering, sequence: 2, contents: [media]}
+
+    context = %{
+      supports_image_input: true,
+      cache_control_enabled: false,
+      model_name: "test",
+      parameters: %{},
+      tools: []
+    }
+
+    # The first truncated reasoning disappears after mode filtering; the
+    # second cut-off has no trace at all. The terminal cut-off has no successor.
+    turn = %{
+      role: :assistant,
+      steps: [
+        %{sequence: 1, stop_reason: :max_tokens, items: [historical_reasoning_item(1)]},
+        %{sequence: 2, stop_reason: :max_tokens, items: []},
+        %{
+          sequence: 3,
+          stop_reason: :max_tokens,
+          items: [trace_item(1, :steering, "Direction"), steering]
+        }
+      ]
+    }
+
+    for {provider, key} <- [
+          {OpenRouterChatCompletion, "messages"},
+          {IntellectualClub.Llm.Providers.NvidiaBuildChatCompletion, "messages"},
+          {AnthropicMessages, "messages"},
+          {Responses, "input"},
+          {ResponsesWss, "input"},
+          {GoogleInteractions, "input"}
+        ] do
+      initial = provider.build_initial_request(Map.put(context, :history, [start])).raw_request
+      live = provider.inject_steering(initial, [notice], context).raw_request
+
+      live =
+        provider.inject_steering(live, [notice, %{text: "Direction"}, steering], context).raw_request
+
+      for mode <- [:agent, :chat, :full] do
+        history = History.for_mode([start, turn], mode, nil)
+        rebuilt = provider.build_initial_request(Map.put(context, :history, history)).raw_request
+        assert rebuilt[key] == live[key], inspect({provider, mode, rebuilt[key], live[key]})
+        assert [user] = rebuilt[key]
+
+        assert Enum.map(user["content"], & &1["text"]) |> Enum.reject(&is_nil/1) |> Enum.take(4) ==
+                 ["Start", Continuation.notice(), Continuation.notice(), "Direction"]
+
+        assert Jason.encode!(user) =~ file.external_id
+      end
+    end
+  end
+
+  test "an empty assistant output block is omitted from a continuation request" do
+    for {provider, key, response} <- [
+          {Responses, "input",
+           %{"output" => [%{"type" => "message", "role" => "assistant", "content" => []}]}},
+          {GoogleInteractions, "input",
+           %{"steps" => [%{"type" => "model_output", "content" => []}]}},
+          {AnthropicMessages, "messages", %{"content" => []}}
+        ] do
+      context = %{model_name: "test", history: [%{role: :user, content: "Start"}]}
+      initial = provider.build_initial_request(context).raw_request
+
+      step = %{
+        IntellectualClub.Generation.RuntimeTrace.new_step(raw_request: initial)
+        | raw_response: response
+      }
+
+      followup =
+        provider.build_followup_request(%{
+          context: context,
+          runtime_step: step,
+          results: [],
+          tools: []
+        })
+
+      assert followup.raw_request[key] == initial[key]
+    end
+  end
+
+  test "a visible truncated reply separates the initial user turn from the notice; a terminal truncation adds none" do
+    turn = %{
+      role: :assistant,
+      steps: [
+        %{sequence: 1, stop_reason: :max_tokens, items: [trace_item(1, :answer, "partial")]}
+      ]
+    }
+
+    start = %{role: :user, content: "Start"}
+
+    assert [_, %{"role" => "assistant", "content" => "partial"}] =
+             ChatHistory.build_messages([start, turn])
+
+    continued =
+      Map.update!(
+        turn,
+        :steps,
+        &(&1 ++ [%{sequence: 2, items: [trace_item(1, :answer, "rest")]}])
+      )
+
+    assert [
+             _,
+             %{"role" => "assistant"},
+             %{"role" => "user", "content" => text},
+             %{"role" => "assistant"}
+           ] = ChatHistory.build_messages([start, continued])
+
+    assert text == Continuation.notice()
   end
 
   test "canonical steering is projected at its exact position for every history format" do

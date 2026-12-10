@@ -1,6 +1,72 @@
 defmodule IntellectualClub.Llm.Providers.Common.Steering do
   @moduledoc false
 
+  alias IntellectualClub.Generation.Continuation
+
+  @doc "Projects actual continuation boundaries, merging adjacent user input only at those boundaries."
+  def project_history(history, format, project_entry) do
+    history
+    |> Enum.flat_map(&Continuation.segments/1)
+    |> Enum.reduce({[], false}, fn
+      :continuation, {acc, _merge?} ->
+        [notice] = project_entry.(%{role: :user, content: Continuation.notice()})
+        {prepend_or_merge(acc, notice, format), true}
+
+      entry, state ->
+        entry
+        |> project_entry.()
+        |> Enum.reduce(state, fn item, {acc, merge?} ->
+          if merge? and user_input?(item),
+            do: {prepend_or_merge(acc, item, format), true},
+            else: {[item | acc], false}
+        end)
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+  end
+
+  @doc "Appends wire input for steering, preserving the roles and order used by history replay."
+  def append_input(input, additions, specs, format) do
+    # A queued instruction can also arrive after the continuation step has been
+    # created, just before dispatch. It belongs in the same trailing user turn.
+    if match?([%{continuation?: true} | _], specs) or notice_tail?(List.last(input)) do
+      additions
+      |> Enum.reduce(Enum.reverse(input), &prepend_or_merge(&2, &1, format))
+      |> Enum.reverse()
+    else
+      input ++ additions
+    end
+  end
+
+  defp prepend_or_merge([last | rest] = acc, item, format) do
+    if user_input?(last) and user_input?(item) do
+      content = blocks(last["content"], format) ++ blocks(item["content"], format)
+      [Map.put(last, "content", content) | rest]
+    else
+      [item | acc]
+    end
+  end
+
+  defp prepend_or_merge([], item, _format), do: [item]
+
+  defp user_input?(%{"role" => "user"}), do: true
+  defp user_input?(%{"type" => "user_input"}), do: true
+  defp user_input?(_item), do: false
+
+  defp notice_tail?(%{"content" => content} = item) do
+    user_input?(item) and
+      Enum.any?(List.wrap(content), fn
+        %{"text" => text} -> text == Continuation.notice()
+        text -> text == Continuation.notice()
+      end)
+  end
+
+  defp notice_tail?(_item), do: false
+
+  defp blocks(content, _format) when is_list(content), do: content
+  defp blocks(content, :responses), do: [%{"type" => "input_text", "text" => content}]
+  defp blocks(content, _format), do: [%{"type" => "text", "text" => content}]
+
   @doc "Projects steering into user history using the ordinary attachment pipeline."
   def history(items) do
     items

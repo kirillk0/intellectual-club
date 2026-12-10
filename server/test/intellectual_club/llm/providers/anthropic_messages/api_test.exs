@@ -55,6 +55,7 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages.ApiTest do
              end)
 
       meta = response_complete!(events)
+      assert meta.stop_reason == :tool_calls
       assert meta.raw_response["stop_reason"] == "tool_use"
       assert meta.raw_response["usage"] == %{"input_tokens" => 10, "output_tokens" => 20}
 
@@ -75,6 +76,45 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages.ApiTest do
                  "input" => %{"city" => "Paris"}
                }
              ]
+    end
+
+    for {label, parts, closed?} <- [
+          {"invalid JSON", [~s({"q":)], true},
+          {"an unclosed block", ["{}"], false},
+          {"an empty placeholder", [], true}
+        ] do
+      @parts parts
+      @closed closed?
+      test "drops #{label} before completing a limited response" do
+        tool = tool_use_block(0, @parts)
+        tool = if @closed, do: tool, else: Enum.drop(tool, -1)
+
+        {events, _requests} =
+          stream!([message_start(%{})] ++ tool ++ message_end("max_tokens", 10))
+
+        assert {:response_complete, %{stop_reason: :max_tokens, raw_response: %{"content" => []}}} =
+                 List.last(events)
+
+        assert {:trace, {:drop_item, "tc:toolu_1"}} in events
+        assert RuntimeTrace.persistable(trace_step(events)).items == []
+      end
+    end
+
+    test "keeps an explicitly empty argument object when a subsequent call is truncated" do
+      bad = %{"type" => "tool_use", "id" => "partial", "name" => "weather__get", "input" => %{}}
+
+      {events, _requests} =
+        stream!(
+          [message_start(%{})] ++
+            tool_use_block(0, ["{}"]) ++ block(1, bad, []) ++ message_end("max_tokens", 10)
+        )
+
+      assert %{
+               stop_reason: :tool_calls,
+               raw_response: %{"content" => [%{"id" => "toolu_1", "input" => %{}}]}
+             } = response_complete!(events)
+
+      assert [%{type: :tool_call}] = RuntimeTrace.persistable(trace_step(events)).items
     end
 
     test "classifies a tool call after thinking as a tool call, not an answer" do
@@ -185,6 +225,7 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages.ApiTest do
         step = trace_step(events)
         meta = response_complete!(events)
 
+        assert meta.stop_reason == :end_turn
         assert meta.usage == @expected
 
         for field <- [:input_tokens, :output_tokens, :cached_input_tokens, :reasoning_tokens] do

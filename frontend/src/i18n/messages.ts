@@ -757,6 +757,7 @@ export const ruMessages: Record<string, string> = {
   'Outlet token is already used by another outlet.': 'Outlet-токен уже используется другим outlet.',
   'Output': 'Выход',
   'Output price': 'Выход',
+  'Output token limit reached': 'Достигнут лимит выходных токенов',
   'Output token breakdown': 'Состав выходных токенов',
   'Output speed (TPS)': 'Скорость вывода (TPS)',
   'Output tokens (total, incl. reasoning)': 'Выходные токены (всего, включая reasoning)',

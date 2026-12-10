@@ -14,6 +14,7 @@ defmodule IntellectualClub.Llm.Providers.Common.ChatCompletions do
           {:reasoning_delta, String.t(), map() | nil}
           | {:content_delta, String.t(), map() | nil}
           | {:tool_call_delta, map(), map() | nil}
+          | {:tool_call_dropped, String.t()}
           | {:raw_chunk, map()}
           | {:response_complete, map()}
           | {:response_error, map()}
@@ -230,11 +231,20 @@ defmodule IntellectualClub.Llm.Providers.Common.ChatCompletions do
         )
 
       true ->
+        {raw_response, stop_reason} =
+          finalize_tool_calls(
+            raw_response,
+            final_state.finish_reason,
+            final_state.accumulator,
+            emit
+          )
+
         emit.(
           {:response_complete,
            %{
              provider: provider,
              finish_reason: finish_reason,
+             stop_reason: stop_reason,
              raw_request: raw_request,
              raw_response: raw_response,
              usage: usage
@@ -244,6 +254,64 @@ defmodule IntellectualClub.Llm.Providers.Common.ChatCompletions do
 
     :ok
   end
+
+  defp finalize_tool_calls(
+         %{"choices" => [%{"message" => message} = choice | rest]} = response,
+         finish_reason,
+         acc,
+         emit
+       )
+       when is_map(message) do
+    calls = List.wrap(message["tool_calls"])
+    ids = Enum.frequencies_by(calls, fn call -> if is_map(call), do: call["id"] end)
+    {valid, invalid} = Enum.split_with(calls, &(complete_tool_call?(&1) and ids[&1["id"]] == 1))
+
+    # A final full message (rather than a delta) can replace calls already streamed.
+    streamed = Enum.flat_map(acc.choices, fn {_index, msg} -> List.wrap(msg["tool_calls"]) end)
+    valid_ids = MapSet.new(valid, & &1["id"])
+
+    removed_ids =
+      (streamed ++ invalid)
+      |> Enum.flat_map(fn
+        %{"id" => id} when is_binary(id) -> [String.trim(id)]
+        _ -> []
+      end)
+      |> MapSet.new()
+      |> MapSet.difference(valid_ids)
+
+    Enum.each(removed_ids, &emit.({:tool_call_dropped, &1}))
+
+    valid
+    |> Enum.with_index()
+    |> Enum.each(fn {call, index} ->
+      emit.({:tool_call_delta, normalize_stream_tool_call(call, index), response})
+    end)
+
+    message =
+      if valid == [],
+        do: Map.delete(message, "tool_calls"),
+        else: Map.put(message, "tool_calls", valid)
+
+    clean = %{response | "choices" => [%{choice | "message" => message} | rest]}
+    {clean, stop_reason(finish_reason, valid, invalid != [] or MapSet.size(removed_ids) > 0)}
+  end
+
+  defp finalize_tool_calls(response, finish_reason, _acc, _emit),
+    do: {response, stop_reason(finish_reason, [], false)}
+
+  defp complete_tool_call?(%{"id" => id, "function" => %{"name" => name, "arguments" => args}})
+       when is_binary(id) and is_binary(name) do
+    id != "" and id == String.trim(id) and name != "" and name == String.trim(name) and
+      (is_map(args) or (is_binary(args) and match?({:ok, %{}}, Jason.decode(args))))
+  end
+
+  defp complete_tool_call?(_), do: false
+
+  defp stop_reason(_reason, [_ | _], _dropped?), do: :tool_calls
+  defp stop_reason("length", [], _dropped?), do: :max_tokens
+  defp stop_reason(_reason, [], true), do: :max_tokens
+  defp stop_reason("stop", [], false), do: :end_turn
+  defp stop_reason(_reason, [], false), do: :other
 
   defp stream_error_response?(%{"error" => _error}, _finish_reason), do: true
   defp stream_error_response?(_raw_response, "error"), do: true
@@ -497,29 +565,19 @@ defmodule IntellectualClub.Llm.Providers.Common.ChatCompletions do
   defp emit_tool_call_deltas(_tool_calls_source, _choice_index, _state, _raw_chunk, _emit),
     do: :ok
 
-  defp normalize_stream_tool_call(tool_call, index)
-       when is_map(tool_call) and is_integer(index) and index >= 0 do
-    call_id =
-      tool_call
-      |> Map.get("id")
-      |> to_string()
-      |> String.trim()
-
-    function = Map.get(tool_call, "function")
-    function = if is_map(function), do: function, else: %{}
-
-    name =
-      function
-      |> Map.get("name")
-      |> to_string()
-      |> String.trim()
+  defp normalize_stream_tool_call(
+         %{"id" => id, "function" => %{"name" => function_name} = function} = tool_call,
+         index
+       )
+       when is_binary(id) and is_binary(function_name) do
+    call_id = String.trim(id)
+    name = String.trim(function_name)
 
     arguments =
       case Map.get(function, "arguments") do
         value when is_binary(value) -> value
-        %{} = value -> Jason.encode!(value)
-        value when is_nil(value) -> ""
-        value -> to_string(value)
+        nil -> ""
+        value -> Jason.encode!(value)
       end
 
     if call_id != "" and name != "" do

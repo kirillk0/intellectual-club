@@ -31,6 +31,9 @@ defmodule IntellectualClub.Llm.Providers.Common.ChatCompletionsTrace do
       {:tool_call_delta, tool_call, _raw} ->
         emit_tool_call_trace(emit, tool_call)
 
+      {:tool_call_dropped, call_id} ->
+        emit.({:trace, {:drop_item, "tc:" <> call_id}})
+
       {:raw_chunk, _obj} ->
         :ok
 

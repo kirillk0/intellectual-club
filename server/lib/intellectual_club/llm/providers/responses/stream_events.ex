@@ -37,6 +37,7 @@ defmodule IntellectualClub.Llm.Providers.Responses.StreamEvents do
       output_items: %{},
       output_item_updates: MapSet.new(),
       tool_calls: %{},
+      finished_calls: MapSet.new(),
       response_started?: false,
       done?: false
     }
@@ -177,6 +178,7 @@ defmodule IntellectualClub.Llm.Providers.Responses.StreamEvents do
         |> put_output_item(idx, item_map)
         |> mark_output_item_updated(idx)
         |> maybe_store_tool_call_state(item_type, item_id, item_map)
+        |> mark_finished_call(item_type, item_id)
 
       _ ->
         state
@@ -487,8 +489,8 @@ defmodule IntellectualClub.Llm.Providers.Responses.StreamEvents do
           item
           |> Map.put("type", "function_call")
           |> Map.put("id", item_id)
-          |> maybe_put_non_empty("call_id", tool_call.call_id)
-          |> maybe_put_non_empty("name", tool_call.name)
+          |> maybe_put_non_empty("call_id", Map.get(tool_call, :call_id))
+          |> maybe_put_non_empty("name", Map.get(tool_call, :name))
           |> Map.put("arguments", to_string(tool_call.arguments || ""))
         end)
 
@@ -525,13 +527,16 @@ defmodule IntellectualClub.Llm.Providers.Responses.StreamEvents do
           item
           |> Map.put("type", "function_call")
           |> Map.put("id", item_id)
-          |> maybe_put_non_empty("call_id", tool_call.call_id)
-          |> maybe_put_non_empty("name", tool_call.name)
+          |> maybe_put_non_empty("call_id", Map.get(tool_call, :call_id))
+          |> maybe_put_non_empty("name", Map.get(tool_call, :name))
           |> Map.put("arguments", arguments)
         end)
 
       emit.({:trace, {:set_opaque, item_id, :tool_call, @opaque_sequence, tool_call}})
-      mark_output_item_updated(state, output_index)
+
+      state
+      |> mark_output_item_updated(output_index)
+      |> mark_finished_call(:tool_call, item_id)
     else
       state
     end
@@ -548,7 +553,13 @@ defmodule IntellectualClub.Llm.Providers.Responses.StreamEvents do
         _other -> %{}
       end
 
-    _ = emit_step_snapshot_from_response(response, emit)
+    limited? =
+      obj["type"] == "response.incomplete" or
+        (response["status"] == "incomplete" and
+           get_in(response, ["incomplete_details", "reason"]) == "max_output_tokens")
+
+    {response, stop_reason, dropped?} = clean_tool_calls(response, state, limited?, emit)
+    emit_step_snapshot_from_response(response, emit)
 
     usage = normalize_usage(Map.get(response, "usage"))
 
@@ -562,11 +573,61 @@ defmodule IntellectualClub.Llm.Providers.Responses.StreamEvents do
          provider: :responses,
          raw_request: raw_request,
          raw_response: response,
+         stop_reason: stop_reason,
+         dropped_truncated_tool_calls?: dropped?,
          usage: usage
        }}
     )
 
     %{state | done?: true}
+  end
+
+  defp mark_finished_call(state, :tool_call, item_id),
+    do: %{state | finished_calls: MapSet.put(state.finished_calls, item_id)}
+
+  defp mark_finished_call(state, _type, _item_id), do: state
+
+  defp clean_tool_calls(response, state, limited?, emit) do
+    {rejected, output} =
+      Enum.split_with(response["output"] || [], fn
+        %{"type" => "function_call"} = call ->
+          not valid_tool_call?(call, state.finished_calls, limited?)
+
+        _other ->
+          false
+      end)
+
+    accepted_ids =
+      for %{"type" => "function_call", "id" => id} <- output, into: MapSet.new(), do: id
+
+    # The terminal snapshot may omit a call which was announced during the stream.
+    # It must not survive as an executable item in the canonical trace either.
+    dropped_ids = MapSet.difference(MapSet.new(Map.keys(state.tool_calls)), accepted_ids)
+    Enum.each(dropped_ids, &emit.({:trace, {:drop_item, &1}}))
+
+    dropped? = rejected != [] or MapSet.size(dropped_ids) > 0
+
+    reason =
+      cond do
+        MapSet.size(accepted_ids) > 0 -> :tool_calls
+        limited? or dropped? -> :max_tokens
+        true -> :end_turn
+      end
+
+    {if(rejected == [], do: response, else: Map.put(response, "output", output)), reason,
+     dropped?}
+  end
+
+  defp valid_tool_call?(call, finished_calls, limited?) do
+    status = call["status"]
+
+    confirmed? =
+      status == "completed" or MapSet.member?(finished_calls, call["id"]) or
+        (not limited? and is_nil(status))
+
+    confirmed? and status not in ["incomplete", "failed", "cancelled"] and
+      Enum.all?(["id", "call_id", "name"], &non_empty_string?(call[&1])) and
+      is_binary(call["arguments"]) and match?({:ok, %{}}, Jason.decode(call["arguments"]))
   end
 
   defp emit_step_snapshot_from_response(response, emit) when is_map(response) do
@@ -836,6 +897,16 @@ defmodule IntellectualClub.Llm.Providers.Responses.StreamEvents do
 
   defp merge_output_item(accumulated, incoming) when is_map(accumulated) and is_map(incoming) do
     merge_output_item(accumulated, incoming, :best)
+  end
+
+  # Unlike display text, function arguments are an executable payload. An explicit
+  # terminal value supersedes partial deltas and is validated before dispatch.
+  defp merge_output_item_preserving_accumulated(
+         accumulated,
+         %{"type" => "function_call", "arguments" => arguments} = incoming
+       )
+       when is_binary(arguments) and arguments != "" do
+    Map.merge(accumulated, incoming)
   end
 
   defp merge_output_item_preserving_accumulated(accumulated, incoming)

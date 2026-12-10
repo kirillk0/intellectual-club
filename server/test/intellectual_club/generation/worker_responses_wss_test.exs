@@ -3,11 +3,12 @@ defmodule IntellectualClub.Generation.WorkerResponsesWssTest do
 
   alias IntellectualClub.Chat.ChatMessage
   alias IntellectualClub.Chat.Threads
+  alias IntellectualClub.Generation.Continuation
   alias IntellectualClub.Generation.Supervisor, as: GenerationSupervisor
 
   for transport <- [:http, :websocket] do
     @tag transport: transport
-    test "#{transport} token-limited responses persist a completed partial answer without retry",
+    test "#{transport} token-limited responses preserve the partial answer and continue the same message",
          %{
            transport: transport
          } do
@@ -25,9 +26,20 @@ defmodule IntellectualClub.Generation.WorkerResponsesWssTest do
         start_wss_server!(fn _base_url ->
           script = [%{"type" => "response.incomplete", "response" => response}]
 
+          final = [
+            %{
+              "type" => "response.completed",
+              "response" => %{
+                "id" => "resp_continued",
+                "status" => "completed",
+                "output" => [assistant_message("Continued.")]
+              }
+            }
+          ]
+
           case transport do
-            :http -> %{websocket: [], http: [script]}
-            :websocket -> [script]
+            :http -> %{websocket: [], http: [script, final]}
+            :websocket -> [script, final]
           end
         end)
 
@@ -45,15 +57,81 @@ defmodule IntellectualClub.Generation.WorkerResponsesWssTest do
       message = wait_for_message!(message_id, actor, &(&1.status == :done))
 
       assert message.error_detail == nil
-      assert message_answer_text(message) == "Partial answer."
-      assert [step] = message.steps
+      assert [step, final] = Enum.sort_by(message.steps, & &1.sequence)
+      assert step.stop_reason == :max_tokens
+      assert final.stop_reason == :end_turn
+      assert message_answer_text(%{message | steps: [step]}) == "Partial answer."
+      assert message_answer_text(%{message | steps: [final]}) == "Continued."
       assert step.status == :done
       assert step.response_final
       assert step.input_tokens == 4
       assert step.output_tokens == 32
       assert Ash.load!(step, :raw_response, actor: actor).raw_response == response
-      assert length(requests_for(agent)) + length(http_requests_for(agent)) == 1
+      [_, continuation] = requests_for(agent) ++ http_requests_for(agent)
+      assert Jason.encode!(continuation["input"]) =~ Continuation.notice()
     end
+  end
+
+  test "successive truncated tool calls never execute and exhaust the continuation quota" do
+    put_app_env(:max_continuation_rounds, 1)
+    %{user: actor} = user_fixture()
+
+    {base_url, agent} =
+      start_wss_server!(fn _ ->
+        for n <- 1..2 do
+          call = %{
+            "type" => "function_call",
+            "id" => "fc_partial_#{n}",
+            "call_id" => "call_partial_#{n}",
+            "name" => "web__read_url",
+            "arguments" => "",
+            "status" => "in_progress"
+          }
+
+          [
+            %{"type" => "response.output_item.added", "output_index" => 0, "item" => call},
+            %{
+              "type" => "response.function_call_arguments.delta",
+              "output_index" => 0,
+              "item_id" => call["id"],
+              "delta" => ~s({"url":)
+            },
+            %{
+              "type" => "response.incomplete",
+              "response" => %{
+                "id" => "resp_partial_#{n}",
+                "status" => "incomplete",
+                "incomplete_details" => %{"reason" => "max_output_tokens"}
+              }
+            }
+          ]
+        end
+      end)
+
+    chat = create_chat_with_web_tool!(actor, base_url)
+    prompt = "Read the page."
+    {:ok, _message} = Threads.add_message_to_end(chat, :user, prompt, actor: actor)
+    {:ok, context} = GenerationSupervisor.start_generation(chat.id, actor: actor)
+    message = wait_for_message!(context.message_id, actor, &(&1.status != :generating))
+
+    assert message.status == :error
+    assert message.error_detail =~ "Output token limit"
+    assert [_, _] = message.steps
+
+    for step <- message.steps do
+      assert step.status == :done and step.stop_reason == :max_tokens
+      assert step.response_final
+      assert step.items == []
+      assert Ash.load!(step, :raw_response, actor: actor).raw_response["output"] == []
+    end
+
+    assert [_, followup] = requests_for(agent)
+    refute Map.has_key?(followup, "previous_response_id")
+    input = followup["input"]
+    refute Enum.any?(input, &(&1["type"] in ["function_call", "function_call_output"]))
+    assert [%{"content" => blocks}] = Enum.filter(input, &(&1["role"] == "user"))
+    assert Enum.map(blocks, & &1["text"]) == [prompt, Continuation.notice()]
+    assert http_requests_for(agent) == []
   end
 
   test "responses_wss session is stateful within one assistant message and rebuilt for the next message" do

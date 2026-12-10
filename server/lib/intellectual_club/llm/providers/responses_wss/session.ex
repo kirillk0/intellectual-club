@@ -164,7 +164,11 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.Session do
       state = %{state | connection: connection}
 
       case receive_response(connection, logical_request, provider, timeout_ms, emit) do
-        {:ok, connection, response} ->
+        {:ok, connection, %{dropped_truncated_tool_calls?: true}} ->
+          # The server-side response still contains calls omitted from the logical input.
+          {:reply, :ok, %{state | connection: connection, last_request: nil, last_response: nil}}
+
+        {:ok, connection, %{raw_response: response}} ->
           {:reply, :ok, remember_completed_response(state, connection, logical_request, response)}
 
         {:closed_after_completion, connection} ->
@@ -506,7 +510,7 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.Session do
 
     case {Process.delete(key), result} do
       {{:response_complete, meta}, {:ok, connection, _stream_state}} ->
-        {:ok, connection, Map.get(meta, :raw_response) || %{}}
+        {:ok, connection, meta}
 
       {{:response_complete, _meta}, {:error, connection, _error}} ->
         # A close can share the packet containing the successful terminal event.

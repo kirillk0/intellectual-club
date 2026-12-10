@@ -43,3 +43,22 @@ visible answers continue to come from canonical contents so edits are respected.
 
 The introduction migration changes the database default to `agent` and converts
 existing `chat` values to `agent`, preserving their previous effective behavior.
+
+## Output-limit continuations
+
+An output-limited provider step records `stop_reason: max_tokens`, even when its
+only output was an incomplete tool call. Incomplete calls are discarded before
+persistence and never executed. If other complete calls remain, the step uses
+`tool_calls` and proceeds with just those calls instead.
+
+A continuation adds a synthetic user notice to the next request, not a steering
+item or a new chat message. History reconstructs the notice at the transition,
+including when no assistant content from the limited step survives projection.
+A notice merges with adjacent user input as required by the adapter. A final
+limited step without a successor produces no notice. Visible text fragments are
+ordinary answer items, not a promise of seamless text concatenation.
+
+The default limit is three consecutive continuations (`:max_continuation_rounds`
+in the `:intellectual_club` application environment). Exhaustion fails the message
+without changing its completed provider step or publishing a manual handoff
+checkpoint. Retries of a saved step use its logical request as usual.

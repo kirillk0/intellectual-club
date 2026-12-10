@@ -61,7 +61,7 @@ defmodule IntellectualClub.Llm.Providers.Common.ChatAdapterHelpers do
 
     next_messages =
       previous_messages
-      |> Kernel.++([assistant_tool_message(raw_response, runtime_step, results)])
+      |> Kernel.++(assistant_followup_messages(raw_response, runtime_step, results, opts))
       |> Kernel.++(tool_result_messages(results, opts))
       |> apply_followup_cache_control(opts)
 
@@ -150,7 +150,7 @@ defmodule IntellectualClub.Llm.Providers.Common.ChatAdapterHelpers do
     end)
   end
 
-  defp assistant_tool_message(raw_response, runtime_step, results) when is_list(results) do
+  defp assistant_followup_messages(raw_response, runtime_step, results, opts) do
     assistant_raw = extract_assistant_chat_message(raw_response)
 
     assistant_content =
@@ -172,35 +172,39 @@ defmodule IntellectualClub.Llm.Providers.Common.ChatAdapterHelpers do
           RuntimeTrace.text_for_item_types(runtime_step, [:answer, :handoff_summary])
       end
 
-    message = %{
-      "role" => "assistant",
-      "content" => to_string(assistant_content || ""),
-      "tool_calls" => Enum.map(results, &chat_tool_call_raw/1) |> Enum.reject(&is_nil/1)
-    }
+    message = %{"role" => "assistant", "content" => to_string(assistant_content || "")}
+    calls = results |> Enum.map(&chat_tool_call_raw/1) |> Enum.reject(&is_nil/1)
+    message = if calls == [], do: message, else: Map.put(message, "tool_calls", calls)
 
-    reasoning_details = Map.get(assistant_raw, "reasoning_details")
+    message = put_followup_reasoning(message, assistant_raw, runtime_step, opts)
+    if message == %{"role" => "assistant", "content" => ""}, do: [], else: [message]
+  end
+
+  defp put_followup_reasoning(message, raw, runtime_step, opts) do
+    details = Map.get(raw, "reasoning_details")
+    native = Map.get(raw, "reasoning_content")
+
+    message =
+      if opts[:provider_type] == "nvidia_build_chat_completion" and is_binary(native) and
+           native != "",
+         do: Map.put(message, "reasoning_content", native),
+         else: message
 
     cond do
-      is_list(reasoning_details) and reasoning_details != [] ->
-        Map.put(message, "reasoning_details", sanitize_reasoning_details(reasoning_details))
+      is_list(details) and details != [] ->
+        Map.put(message, "reasoning_details", sanitize_reasoning_details(details))
+
+      Map.has_key?(message, "reasoning_content") ->
+        message
 
       true ->
-        reasoning_text =
-          assistant_raw
-          |> Map.get("reasoning", Map.get(assistant_raw, "reasoning_content"))
-          |> case do
-            value when is_binary(value) ->
-              String.trim(value)
-
-            _other ->
-              RuntimeTrace.text_for_item_type(runtime_step, :reasoning) |> String.trim()
+        text =
+          case Map.get(raw, "reasoning", native) do
+            value when is_binary(value) -> value
+            _ -> RuntimeTrace.text_for_item_type(runtime_step, :reasoning)
           end
 
-        if reasoning_text == "" do
-          message
-        else
-          Map.put(message, "reasoning", reasoning_text)
-        end
+        if String.trim(text) == "", do: message, else: Map.put(message, "reasoning", text)
     end
   end
 

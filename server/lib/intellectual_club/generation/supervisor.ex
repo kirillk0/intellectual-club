@@ -240,8 +240,8 @@ defmodule IntellectualClub.Generation.Supervisor do
         :resume_completed_tool_step ->
           start_worker(%{context | initial_resume_mode: :completed_tool_step}, lease)
 
-        :finalize_completed_step ->
-          start_worker(%{context | initial_resume_mode: :finalize_completed_step}, lease)
+        mode when mode in [:continue_output_limit, :finalize_completed_step] ->
+          start_worker(%{context | initial_resume_mode: mode}, lease)
 
         :restart_step ->
           with {:ok, step_id} <-
@@ -316,6 +316,9 @@ defmodule IntellectualClub.Generation.Supervisor do
 
   defp completed_step_resume_strategy(step_id) when is_integer(step_id) do
     case Persistence.step_tool_resume_state!(step_id) do
+      %{tool_call_count: 0, stop_reason: :max_tokens} ->
+        :continue_output_limit
+
       %{tool_call_count: 0} ->
         :finalize_completed_step
 

@@ -439,6 +439,7 @@ defmodule IntellectualClubWeb.Bff.Serializer do
         ),
       finished_at: datetime_iso(Map.get(step, :finished_at)),
       status: Atom.to_string(step.status),
+      stop_reason: optional_atom_to_string(step.stop_reason),
       response_final: step.response_final,
       input_tokens: step.input_tokens,
       output_tokens: step.output_tokens,
@@ -457,6 +458,7 @@ defmodule IntellectualClubWeb.Bff.Serializer do
       tokens_per_second: Map.get(step, :tokens_per_second),
       finished_at: normalize_datetime_value(Map.get(step, :finished_at)),
       status: status,
+      stop_reason: Map.get(step, :stop_reason),
       response_final: Map.get(step, :response_final),
       input_tokens: Map.get(step, :input_tokens),
       output_tokens: Map.get(step, :output_tokens),
@@ -492,28 +494,7 @@ defmodule IntellectualClubWeb.Bff.Serializer do
   def step(%ChatMessageStep{} = step) do
     items = ordered_by_sequence(step.items)
 
-    %{
-      id: step.id,
-      sequence: step.sequence,
-      created_at: datetime_iso(step.created_at),
-      time_to_first_token_ms:
-        StepMetrics.time_to_first_token_ms(step.created_at, Map.get(step, :first_token_at)),
-      tokens_per_second:
-        StepMetrics.tokens_per_second(
-          step.output_tokens,
-          Map.get(step, :first_token_at),
-          Map.get(step, :last_token_at)
-        ),
-      finished_at: datetime_iso(Map.get(step, :finished_at)),
-      status: Atom.to_string(step.status),
-      response_final: step.response_final,
-      input_tokens: step.input_tokens,
-      output_tokens: step.output_tokens,
-      cached_input_tokens: step.cached_input_tokens,
-      reasoning_tokens: step.reasoning_tokens,
-      cost: step.cost,
-      items: Enum.map(items, &item/1)
-    }
+    step |> working_step_summary() |> Map.put(:items, Enum.map(items, &item/1))
   end
 
   def item(%ChatMessageItem{} = item) do

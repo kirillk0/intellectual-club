@@ -14,6 +14,7 @@ defmodule IntellectualClubWeb.Bff.Loads do
         :created_at,
         :finished_at,
         :status,
+        :stop_reason,
         :response_final,
         :input_tokens,
         :output_tokens,

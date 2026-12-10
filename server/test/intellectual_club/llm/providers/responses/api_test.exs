@@ -523,6 +523,7 @@ defmodule IntellectualClub.Llm.Providers.Responses.ApiTest do
         step = trace_step(events)
 
         refute Enum.any?(events, &match?({:response_error, _}, &1))
+        assert meta.stop_reason == :max_tokens
         assert step.response_final
         assert step.raw_response == meta.raw_response
         assert meta.raw_response["status"] == "incomplete"
@@ -540,6 +541,66 @@ defmodule IntellectualClub.Llm.Providers.Responses.ApiTest do
           assert output["content"] == item["content"]
         end
       end
+    end
+
+    test "omits unconfirmed or malformed calls from both the response and the executable trace" do
+      call = %{
+        "id" => "valid",
+        "type" => "function_call",
+        "name" => "probe",
+        "call_id" => "call_valid",
+        "arguments" => "{}",
+        "status" => "completed"
+      }
+
+      invalid =
+        for {id, args, status} <- [
+              {"empty", "", "in_progress"},
+              {"unconfirmed", "{}", "in_progress"},
+              {"partial", "{", "completed"},
+              {"not_object", "[]", "completed"},
+              {"incomplete", "{}", "incomplete"}
+            ] do
+          %{
+            call
+            | "id" => id,
+              "call_id" => "call_" <> id,
+              "arguments" => args,
+              "status" => status
+          }
+        end
+
+      started = %{call | "status" => "in_progress", "arguments" => ""}
+
+      added =
+        for {item, index} <- Enum.with_index([started | invalid]),
+            do: %{"type" => "response.output_item.added", "output_index" => index, "item" => item}
+
+      partial = %{
+        "type" => "response.function_call_arguments.delta",
+        "item_id" => "valid",
+        "output_index" => 0,
+        "delta" => "{"
+      }
+
+      finish = %{
+        "type" => "response.incomplete",
+        "response" => %{
+          "status" => "incomplete",
+          "incomplete_details" => %{"reason" => "max_output_tokens"},
+          "output" => [call]
+        }
+      }
+
+      {base_url, _agent} =
+        start_scripted_server!(%{"/responses" => [{200, sse_chunks(added ++ [partial, finish])}]})
+
+      events = stream_events!(base_url)
+      meta = response_complete!(events)
+      assert meta.stop_reason == :tool_calls
+      assert meta.dropped_truncated_tool_calls?
+      assert meta.raw_response["output"] == [call]
+      assert Map.keys(trace_step(events).items_by_key) == ["valid"]
     end
 
     for reason <- ["content_filter", "future_reason", nil] do

@@ -27,6 +27,28 @@ defmodule IntellectualClub.Generation.RuntimeTraceTest do
     assert DateTime.compare(step.last_token_at, last_token_at) == :gt
   end
 
+  test "dropping an incomplete call invalidates the snapshot without losing output accounting" do
+    step =
+      RuntimeTrace.new_step()
+      |> RuntimeTrace.apply_event({:set_text, "bad", :tool_call, 1, "{"})
+      |> RuntimeTrace.apply_event({:set_text, "ok", :answer, 1, "Hello"})
+
+    cleaned =
+      step
+      |> RuntimeTrace.apply_event({:drop_item, "bad"})
+      |> RuntimeTrace.apply_event({:set_step_stop_reason, :max_tokens})
+
+    assert cleaned.structure_revision == step.structure_revision + 1
+    assert cleaned.last_token_at == step.last_token_at
+    assert RuntimeTrace.apply_event(cleaned, {:drop_item, "bad"}) == cleaned
+
+    assert %{items: [%{type: :answer}], stop_reason: :max_tokens} =
+             RuntimeTrace.persistable(cleaned)
+
+    assert %{items: [%{type: "answer"}], stop_reason: "max_tokens"} =
+             RuntimeTrace.snapshot(cleaned)
+  end
+
   test "non-provider text events do not record token boundaries" do
     step =
       RuntimeTrace.new_step(

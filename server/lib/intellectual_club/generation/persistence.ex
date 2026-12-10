@@ -303,6 +303,38 @@ defmodule IntellectualClub.Generation.Persistence do
     :ok
   end
 
+  @doc "Fails the message without rewriting its completed, output-limited provider step."
+  def persist_continuation_exhausted!(message_id, step_id, error_text) do
+    actor = actor_for_message!(message_id)
+
+    transaction!(fn ->
+      message = lock_message!(message_id, actor)
+      step = load_step_with_items!(step_id, actor)
+      ensure_step_belongs_to_message!(step, message_id)
+
+      unless message.status == :generating and step.status == :done and
+               step.stop_reason == :max_tokens and
+               is_nil(get_step_by_sequence(message_id, step.sequence + 1, actor)) do
+        raise ArgumentError, "Expected the current completed output-limited step"
+      end
+
+      update_message!(
+        message,
+        %{
+          status: :error,
+          error_detail: error_text,
+          token_count:
+            TokenCounter.estimate(text_for_item_types(step, @assistant_answer_item_types)),
+          generation_fence_token: nil,
+          finished_at: DateTime.utc_now()
+        },
+        actor
+      )
+    end)
+
+    :ok
+  end
+
   def persist_error_from_step!(message_id, step_id, error_text)
       when is_integer(message_id) and is_integer(step_id) do
     actor = actor_for_message!(message_id)
@@ -991,6 +1023,22 @@ defmodule IntellectualClub.Generation.Persistence do
     }
   end
 
+  @doc "Counts consecutive output-limited steps preceding the step being recovered."
+  def continuation_round_before!(_message_id, 1), do: 0
+
+  def continuation_round_before!(message_id, sequence)
+      when is_integer(sequence) and sequence > 1 do
+    actor = actor_for_message!(message_id)
+
+    ChatMessageStep
+    |> Ash.Query.filter(chat_message_id == ^message_id and sequence < ^sequence)
+    |> Ash.Query.select([:stop_reason])
+    |> Ash.Query.sort(sequence: :desc)
+    |> Ash.read!(actor: actor)
+    |> Enum.take_while(&(&1.stop_reason == :max_tokens))
+    |> length()
+  end
+
   def step_tool_resume_state!(step_id) when is_integer(step_id) do
     actor = actor_for_step!(step_id)
     step = load_step_with_items!(step_id, actor)
@@ -998,6 +1046,7 @@ defmodule IntellectualClub.Generation.Persistence do
     missing_tool_calls = missing_tool_calls(step)
 
     %{
+      stop_reason: step.stop_reason,
       tool_call_count: length(tool_calls),
       missing_tool_call_count: length(missing_tool_calls)
     }
@@ -1257,6 +1306,7 @@ defmodule IntellectualClub.Generation.Persistence do
     attrs = %{
       status: status,
       raw_response: normalize_optional_json(Map.get(persistable, :raw_response)),
+      stop_reason: Map.get(persistable, :stop_reason),
       response_final: Map.get(persistable, :response_final, false) == true,
       input_tokens: Map.get(persistable, :input_tokens),
       output_tokens: Map.get(persistable, :output_tokens),
@@ -2356,6 +2406,7 @@ defmodule IntellectualClub.Generation.Persistence do
       status: step.status,
       raw_request: step.raw_request || %{},
       raw_response: step.raw_response,
+      stop_reason: step.stop_reason,
       response_final: step.response_final,
       input_tokens: step.input_tokens,
       output_tokens: step.output_tokens,

@@ -52,6 +52,11 @@ defmodule IntellectualClub.Chat.ChatMessageStep do
       constraints(one_of: [:waiting_provider, :waiting_tools, :done, :canceled, :error])
     end
 
+    attribute :stop_reason, :atom do
+      public?(true)
+      constraints(one_of: [:end_turn, :tool_calls, :max_tokens, :other])
+    end
+
     attribute :raw_request, :map do
       allow_nil?(false)
       default(%{})
@@ -225,6 +230,7 @@ defmodule IntellectualClub.Chat.ChatMessageStep do
         :request_base_sequence,
         :request_checkpoint_distance,
         :raw_response,
+        :stop_reason,
         :response_final,
         :input_tokens,
         :output_tokens,
@@ -276,6 +282,7 @@ defmodule IntellectualClub.Chat.ChatMessageStep do
         :sequence,
         :status,
         :raw_response,
+        :stop_reason,
         :response_final,
         :input_tokens,
         :output_tokens,
@@ -297,6 +304,7 @@ defmodule IntellectualClub.Chat.ChatMessageStep do
       accept([
         :status,
         :raw_response,
+        :stop_reason,
         :response_final,
         :input_tokens,
         :output_tokens,

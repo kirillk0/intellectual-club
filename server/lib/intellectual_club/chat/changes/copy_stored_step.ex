@@ -18,6 +18,7 @@ defmodule IntellectualClub.Chat.Changes.CopyStoredStep do
     :request_base_sequence,
     :request_checkpoint_distance,
     :raw_response,
+    :stop_reason,
     :response_final,
     :input_tokens,
     :output_tokens,

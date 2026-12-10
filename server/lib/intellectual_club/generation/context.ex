@@ -1331,6 +1331,7 @@ defmodule IntellectualClub.Generation.Context do
     [
       steps: [
         :status,
+        :stop_reason,
         :sequence,
         items: [
           :id,
@@ -1418,18 +1419,10 @@ defmodule IntellectualClub.Generation.Context do
       visible_steps =
         message
         |> Map.get(:steps, [])
-        |> Enum.flat_map(fn step ->
-          if done_status?(Map.get(step, :status)) do
-            [step]
-          else
-            visible_items = incomplete_history_items(step, message_status)
-
-            if visible_items == [] do
-              []
-            else
-              [Map.put(step, :items, visible_items)]
-            end
-          end
+        |> IntellectualClub.Generation.Continuation.filter_steps(fn step ->
+          if done_status?(Map.get(step, :status)),
+            do: History.items(step),
+            else: incomplete_history_items(step, message_status)
         end)
 
       if visible_steps == [] do

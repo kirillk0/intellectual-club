@@ -310,6 +310,101 @@ defmodule IntellectualClub.Llm.Providers.OpenRouterChatCompletion.ChatCompletion
              ]
     end
 
+    test "retains complete calls and removes truncated calls from both terminal representations" do
+      complete = %{
+        "id" => "good",
+        "type" => "function",
+        "function" => %{"name" => "f", "arguments" => "{}"}
+      }
+
+      truncated = %{
+        "id" => "bad",
+        "type" => "function",
+        "function" => %{"name" => "f", "arguments" => ~s({"text":)}
+      }
+
+      events = chat_tool_events([complete, truncated], "length")
+      assert {:trace, {:drop_item, "tc:bad"}} in events
+
+      assert [{:response_complete, %{stop_reason: :tool_calls, raw_response: raw}}] =
+               Enum.take(events, -1)
+
+      assert [%{"message" => %{"tool_calls" => [^complete]}}] = raw["choices"]
+      step = trace_step(events)
+      assert step.raw_response == raw
+      assert Map.keys(step.items_by_key) == ["tc:good"]
+    end
+
+    test "an empty or malformed call cannot execute even when the upstream reports tool_calls" do
+      for {reason, arguments} <- [
+            {"tool_calls", ~s({"text":)},
+            {"tool_calls", ""},
+            {"length", ""},
+            {"tool_calls", "[]"}
+          ] do
+        events =
+          chat_tool_events(
+            [%{"id" => "bad", "function" => %{"name" => "f", "arguments" => arguments}}],
+            reason
+          )
+
+        assert [{:response_complete, %{stop_reason: :max_tokens, raw_response: raw}}] =
+                 Enum.take(events, -1)
+
+        assert [%{"message" => message}] = raw["choices"]
+        refute Map.has_key?(message, "tool_calls")
+        step = trace_step(events)
+        assert step.items_by_key == %{}
+        assert step.raw_response == raw
+      end
+    end
+
+    test "length without tool calls differs from a normal stop" do
+      for {reason, expected} <- [
+            {"length", :max_tokens},
+            {"stop", :end_turn},
+            {"content_filter", :other},
+            {nil, :other}
+          ] do
+        assert {:response_complete, %{stop_reason: ^expected}} =
+                 List.last(chat_tool_events([], reason))
+      end
+    end
+
+    test "the terminal snapshot supersedes partially streamed calls" do
+      calls = fn id, args ->
+        [%{"id" => id, "function" => %{"name" => "f", "arguments" => args}}]
+      end
+
+      chunks =
+        sse_chunks([
+          %{"choices" => [%{"delta" => %{"tool_calls" => calls.("old", "{")}}]},
+          %{
+            "choices" => [
+              %{
+                "message" => %{"tool_calls" => calls.("new", ~s({"result":42}))},
+                "finish_reason" => "tool_calls"
+              }
+            ]
+          }
+        ])
+
+      {url, _agent} = start_scripted_server!(%{"/chat/completions" => [{200, chunks}]})
+
+      events =
+        run_and_capture_events!(Trace, %{
+          base_url: url,
+          api_key: "k",
+          request_payload: @request_payload
+        })
+
+      step = trace_step(events)
+      assert Map.keys(step.items_by_key) == ["tc:new"]
+
+      assert [%{"message" => %{"tool_calls" => [%{"id" => "new"}]}}] =
+               step.raw_response["choices"]
+    end
+
     test "both chat adapters persist fragmented opaque-only reasoning details for replay" do
       chunk = fn delta, finish ->
         %{"choices" => [%{"index" => 0, "delta" => delta, "finish_reason" => finish}]}
@@ -422,5 +517,47 @@ defmodule IntellectualClub.Llm.Providers.OpenRouterChatCompletion.ChatCompletion
                  false
              end)
     end
+  end
+
+  describe "NVIDIA continuation requests" do
+    test "skips an empty assistant turn but preserves native reasoning without tool calls" do
+      for {message, expected} <- [
+            {%{"content" => ""}, []},
+            {%{"content" => "", "reasoning_content" => "thinking"},
+             [%{"role" => "assistant", "content" => "", "reasoning_content" => "thinking"}]},
+            {%{"content" => "partial"}, [%{"role" => "assistant", "content" => "partial"}]}
+          ] do
+        step =
+          RuntimeTrace.new_step(
+            raw_request: @request_payload,
+            raw_response: %{"choices" => [%{"message" => message}]}
+          )
+
+        followup =
+          NvidiaBuildChatCompletion.build_followup_request(%{runtime_step: step, results: []})
+
+        assert followup.raw_request["messages"] == @request_payload["messages"] ++ expected
+      end
+    end
+  end
+
+  defp chat_tool_events(calls, reason) do
+    chunks =
+      sse_chunks([
+        %{"choices" => [%{"delta" => %{"tool_calls" => calls}, "finish_reason" => reason}]}
+      ])
+
+    {url, _port} =
+      start_http_server!(fn conn, _opts ->
+        conn
+        |> Plug.Conn.put_resp_content_type("text/event-stream")
+        |> Plug.Conn.send_resp(200, chunks)
+      end)
+
+    run_and_capture_events!(Trace, %{
+      base_url: url,
+      api_key: "k",
+      request_payload: @request_payload
+    })
   end
 end

@@ -21,6 +21,7 @@ defmodule IntellectualClub.Generation.RuntimeTrace do
       :status,
       :raw_request,
       :raw_response,
+      :stop_reason,
       :response_final,
       :input_tokens,
       :output_tokens,
@@ -79,13 +80,15 @@ defmodule IntellectualClub.Generation.RuntimeTrace do
   @type content_kind :: :text | :opaque | :media
 
   @type trace_event ::
-          {:ensure_item, String.t(), item_type(), integer() | nil}
+          {:drop_item, String.t()}
+          | {:ensure_item, String.t(), item_type(), integer() | nil}
           | {:append_text, String.t(), item_type(), integer(), String.t()}
           | {:set_text, String.t(), item_type(), integer(), String.t()}
           | {:set_opaque, String.t(), item_type(), integer(), map() | nil}
           | {:set_media, String.t(), item_type(), integer(), map()}
           | {:set_step_raw_response, map() | nil}
           | {:set_step_usage, map() | nil}
+          | {:set_step_stop_reason, :end_turn | :max_tokens | :tool_calls | :other}
           | {:set_step_response_final, boolean()}
 
   @spec new_step(keyword()) :: Step.t()
@@ -97,6 +100,7 @@ defmodule IntellectualClub.Generation.RuntimeTrace do
       status: Keyword.get(opts, :status, :waiting_provider),
       raw_request: Keyword.get(opts, :raw_request, %{}),
       raw_response: Keyword.get(opts, :raw_response, nil),
+      stop_reason: Keyword.get(opts, :stop_reason),
       response_final: Keyword.get(opts, :response_final, false),
       input_tokens: Keyword.get(opts, :input_tokens, nil),
       output_tokens: Keyword.get(opts, :output_tokens, nil),
@@ -111,6 +115,18 @@ defmodule IntellectualClub.Generation.RuntimeTrace do
   end
 
   @spec apply_event(Step.t(), trace_event()) :: Step.t()
+  def apply_event(%Step{} = step, {:drop_item, key}) do
+    case Map.pop(step.items_by_key, key) do
+      {nil, _} -> step
+      {_, items} -> %{step | items_by_key: items, structure_revision: step.structure_revision + 1}
+    end
+  end
+
+  def apply_event(%Step{} = step, {:set_step_stop_reason, reason})
+      when reason in [:end_turn, :tool_calls, :max_tokens, :other] do
+    %{step | stop_reason: reason}
+  end
+
   def apply_event(%Step{} = step, {:ensure_item, item_key, item_type, item_sequence}) do
     ensure_item(step, item_key, item_type, item_sequence)
   end
@@ -223,6 +239,7 @@ defmodule IntellectualClub.Generation.RuntimeTrace do
         ),
       finished_at: nil,
       status: status_string(step.status),
+      stop_reason: status_string(step.stop_reason),
       response_final: step.response_final || false,
       input_tokens: step.input_tokens,
       output_tokens: step.output_tokens,
@@ -245,6 +262,7 @@ defmodule IntellectualClub.Generation.RuntimeTrace do
       status: step.status || :waiting_provider,
       raw_request: step.raw_request || %{},
       raw_response: step.raw_response,
+      stop_reason: step.stop_reason,
       response_final: step.response_final || false,
       input_tokens: step.input_tokens,
       output_tokens: step.output_tokens,

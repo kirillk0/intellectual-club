@@ -181,7 +181,15 @@ defmodule IntellectualClub.Llm.Providers.Responses do
 
     raw_request =
       payload
-      |> Map.put("input", RequestPayload.input(payload) ++ steering_input_items)
+      |> Map.put(
+        "input",
+        Steering.append_input(
+          RequestPayload.input(payload),
+          steering_input_items,
+          steering_items,
+          :responses
+        )
+      )
 
     %{raw_request: raw_request, request_snapshot: request_snapshot(raw_request)}
   end
@@ -599,6 +607,7 @@ defmodule IntellectualClub.Llm.Providers.Responses do
 
     output_items
     |> Enum.filter(&is_map/1)
+    |> Enum.reject(&match?(%{"type" => "message", "role" => "assistant", "content" => []}, &1))
     |> Enum.map(fn item ->
       item = RequestPayload.stringify_keys(item)
 

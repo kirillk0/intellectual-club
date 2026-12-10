@@ -339,12 +339,15 @@ export type ChatUsageStats = {
   cost?: number | null;
 };
 
+export type ChatStepStopReason = 'end_turn' | 'tool_calls' | 'max_tokens' | 'other';
+
 export type ChatMessageStep = ChatUsageStats & {
   id: number;
   sequence: number;
   created_at?: string | null;
   finished_at?: string | null;
   status?: string | null;
+  stop_reason?: ChatStepStopReason | null;
   response_final?: boolean | null;
   items?: ChatMessageItem[] | null;
 };
@@ -478,6 +481,7 @@ export type ChatExportWorkingStep = ChatUsageStats & {
   created_at?: string | null;
   finished_at?: string | null;
   status?: string | null;
+  stop_reason?: ChatStepStopReason | null;
   response_final?: boolean | null;
   items: ChatExportWorkingItem[];
 };

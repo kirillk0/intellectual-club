@@ -164,6 +164,37 @@ defmodule IntellectualClub.Generation.OrphanedRecoveryTest do
       assert Enum.map(message.steps, & &1.id) == [completed_step.id]
     end
 
+    for {previous_rounds, expected} <- [{0, :done}, {1, :error}] do
+      @tag previous_rounds: previous_rounds, expected: expected
+      test "resumes an output-limited step with #{previous_rounds} continuations already spent",
+           %{
+             previous_rounds: previous_rounds,
+             expected: expected
+           } do
+        put_app_env(:max_continuation_rounds, 1)
+        %{user: actor} = user_fixture()
+        request = demo_request("Continue this work")
+        message = create_generating_message!(actor, create_generation_chat!(actor))
+
+        for seq <- 1..(previous_rounds + 1) do
+          create_step!(actor, message,
+            sequence: seq,
+            status: :done,
+            response_final: true,
+            stop_reason: :max_tokens,
+            raw_request: request
+          )
+        end
+
+        :ok = GenerationSupervisor.recover_orphaned_generations()
+        message = wait_for_status!(message.id, actor, [expected])
+        assert length(message.steps) == 2
+        assert Enum.all?(message.steps, &(&1.status == :done))
+        assert Enum.count(message.steps, &(&1.stop_reason == :max_tokens)) == previous_rounds + 1
+        if expected == :error, do: assert(message.error_detail =~ "Output token limit")
+      end
+    end
+
     test "continues with a new step after a completed tool step" do
       %{user: actor} = user_fixture()
 

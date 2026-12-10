@@ -11,7 +11,7 @@ defmodule IntellectualClub.Generation.WorkerPersistenceTest do
 
   alias IntellectualClub.Chat.QueuedMessages
   alias IntellectualClub.Chat.SubchatCostCache
-  alias IntellectualClub.Generation.{Lease, Persistence, QueueCoordinator}
+  alias IntellectualClub.Generation.{Continuation, Lease, Persistence, QueueCoordinator}
   alias IntellectualClub.Generation.{StepRequests, Worker}
   alias IntellectualClub.Generation.Supervisor, as: GenerationSupervisor
   alias IntellectualClub.SandboxCleanup
@@ -32,6 +32,96 @@ defmodule IntellectualClub.Generation.WorkerPersistenceTest do
     end
 
     :ok
+  end
+
+  describe "output limit continuations" do
+    test "a truncated empty turn delivers real steering once and publishes no synthetic items" do
+      fixture = generation_fixture!()
+
+      gate =
+        Barrier.gate_persistence(fixture.message.id,
+          provider_completed: :stop,
+          tool_followup: :stop
+        )
+
+      gen = start_generation!(fixture)
+      send(gen.provider, {:complete, %{stop_reason: :max_tokens}})
+      writer = Barrier.await_persistence(:provider_completed, :stop)
+      queued = enqueue_steer!(fixture, "Use smaller calls", gen.worker)
+      Barrier.release(writer)
+      # Lose the acknowledgement after committing the receiving request.
+      followup = Barrier.await_persistence(:tool_followup, :stop)
+      Barrier.detach(gate)
+      Barrier.crash(followup)
+
+      {provider, request} = await_provider!(fixture)
+      assert inspect(request) =~ Continuation.notice()
+      assert inspect(request) =~ "Use smaller calls"
+      assert {:ok, %{status: :delivered}} = QueuedMessages.get(queued.id, fixture.actor)
+      assert message!(fixture).status == :generating
+      assert [item] = items!(fixture, :steering)
+      assert item_text(item) == "Use smaller calls"
+      assert [source, receiving] = steps!(fixture)
+      assert source.stop_reason == :max_tokens and source.status == :done
+      assert receiving.status == :waiting_provider and item.chat_message_step_id == receiving.id
+      assert :sys.get_state(gen.worker).tool_round == 0
+
+      send(provider, {:complete, :answer})
+
+      assert_receive {:DOWN, ref, :process, worker, :normal}
+                     when ref == gen.monitor and worker == gen.worker,
+                     5_000
+
+      assert message!(fixture).status == :done
+    end
+
+    test "exhaustion fails a manual handoff without rewriting its last provider step" do
+      put_app_env(:max_continuation_rounds, 1)
+      gen = generation_fixture!() |> start_generation!(completion_effect: :manual_handoff)
+      send(gen.provider, {:complete, %{stop_reason: :max_tokens}})
+      {provider, _request} = await_provider!(gen)
+
+      send(
+        provider,
+        {:run, [{:text, :answer, "Partial summary"}, {:complete, %{stop_reason: :max_tokens}}]}
+      )
+
+      assert_receive {:DOWN, ref, :process, worker, :normal}
+                     when ref == gen.monitor and worker == gen.worker,
+                     5_000
+
+      assert %{status: :error, error_detail: text} = message!(gen)
+      assert text =~ "Output token limit"
+      assert [_, _] = steps = steps!(gen)
+
+      assert Enum.all?(
+               steps,
+               &(&1.stop_reason == :max_tokens and &1.status == :done and &1.response_final)
+             )
+
+      assert [summary] = items!(gen, :handoff_summary)
+      assert item_text(summary) == "Partial summary"
+      refute_provider_started(gen)
+    end
+
+    test "a tool round separates two output continuation budgets" do
+      put_app_env(:max_continuation_rounds, 1)
+      gen = generation_fixture!() |> start_generation!()
+      send(gen.provider, {:complete, %{stop_reason: :max_tokens}})
+      {provider, _request} = await_provider!(gen)
+      send(provider, {:complete, :tools})
+      {provider, _request} = await_provider!(gen)
+      send(provider, {:complete, %{stop_reason: :max_tokens}})
+      {provider, _request} = await_provider!(gen)
+      send(provider, {:complete, :answer})
+
+      assert_receive {:DOWN, ref, :process, worker, :normal}
+                     when ref == gen.monitor and worker == gen.worker,
+                     5_000
+
+      assert message!(gen).status == :done
+      assert length(steps!(gen)) == 4
+    end
   end
 
   describe "commit ordering" do
