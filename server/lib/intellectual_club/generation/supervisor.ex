@@ -13,6 +13,7 @@ defmodule IntellectualClub.Generation.Supervisor do
   alias IntellectualClub.Chat.ChatMessageItem
   alias IntellectualClub.Chat.ChatMessageStep
   alias IntellectualClub.Generation.Context
+  alias IntellectualClub.Generation.Context.PublicationError
   alias IntellectualClub.Generation.Lease
   alias IntellectualClub.Generation.Persistence
   alias IntellectualClub.Generation.QueueCoordinator
@@ -44,24 +45,66 @@ defmodule IntellectualClub.Generation.Supervisor do
 
     :ok = Context.authorize_chat!(chat_id, actor)
 
-    with {:ok, context} <- QueueCoordinator.prepare_direct_generation(chat_id, opts) do
-      start_prepared_context(context)
+    start_direct_generation(chat_id, fn prepare -> prepare.(opts, nil) end)
+  end
+
+  @doc """
+  Publishes one direct generation and starts it after the preparation callback returns.
+  The callback can finish attachment or draft work after publication without exposing
+  a workerless message to recovery. A failed or interrupted start remains recoverable.
+  """
+  def start_direct_generation(chat_id, fun) when is_function(fun, 1) do
+    # The reservation is acquired inside the publication transaction, but its
+    # lifetime encloses commit, post-commit work and worker adoption.
+    key = make_ref()
+
+    try do
+      reserve = fn context ->
+        case Lease.reserve(context.message_id) do
+          {:ok, lease} ->
+            Process.put(key, lease)
+            context
+
+          {:error, reason} ->
+            raise PublicationError, reason: reason
+        end
+      end
+
+      prepare = fn opts, parent ->
+        if Process.get(key), do: raise(ArgumentError, "direct generation already prepared")
+        QueueCoordinator.prepare_direct_generation(chat_id, opts, parent, reserve)
+      end
+
+      with {:ok, %{message_id: id} = context} <- fun.(prepare),
+           %Lease{message_id: ^id} = reservation <- Process.get(key) do
+        with_generation_start_lock(id, fn ->
+          with {:ok, lease} <- Lease.fence(reservation), do: start_context(context, lease)
+        end)
+      else
+        {:error, _reason} = error -> error
+        _other -> {:error, :invalid_context}
+      end
+    after
+      # A successful worker has already adopted the lease; only the owner can release it.
+      if lease = Process.delete(key), do: Lease.release(lease)
     end
   end
 
   @doc "Starts a generation whose canonical assistant and initial step already exist."
   def start_prepared_context(%{message_id: message_id} = context)
       when is_integer(message_id) do
-    actor = %User{id: Map.get(context, :owner_id)}
-
-    with_generation_lease(message_id, fn lease ->
-      gate_start(message_id, [actor: actor], lease, :start, fn ->
-        start_worker(context, lease)
-      end)
-    end)
+    with_generation_lease(message_id, &start_context(context, &1))
   end
 
   def start_prepared_context(_context), do: {:error, :invalid_context}
+
+  defp start_context(context, lease) do
+    actor = %User{id: Map.get(context, :owner_id)}
+
+    gate_start(context.message_id, [actor: actor], lease, :start, fn ->
+      start_worker(context, lease)
+    end)
+  end
 
   def start_prepared_generation(chat_id, message_id, step_id, _raw_request, opts \\ [])
       when is_integer(chat_id) and is_integer(message_id) and is_integer(step_id) and

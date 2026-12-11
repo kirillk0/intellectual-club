@@ -11,7 +11,6 @@ defmodule IntellectualClub.Chat.Handoff do
   alias IntellectualClub.Chat.Threads
   alias IntellectualClub.Files
   alias IntellectualClub.Generation.History
-  alias IntellectualClub.Generation.QueueCoordinator
   alias IntellectualClub.Generation.Supervisor, as: GenerationSupervisor
   alias IntellectualClub.Knowledge.KnowledgeBlock
 
@@ -35,14 +34,11 @@ defmodule IntellectualClub.Chat.Handoff do
 
   @spec manual_handoff(integer(), map()) :: {:ok, map()} | {:error, term()}
   def manual_handoff(source_chat_id, actor) when is_integer(source_chat_id) do
-    with {:ok, context} <-
-           QueueCoordinator.prepare_direct_generation(
-             source_chat_id,
-             [actor: actor, completion_effect: :manual_handoff],
-             fn -> prepare_manual_handoff_message(source_chat_id, actor) end
-           ) do
-      GenerationSupervisor.start_prepared_context(context)
-    end
+    GenerationSupervisor.start_direct_generation(source_chat_id, fn prepare ->
+      prepare.([actor: actor, completion_effect: :manual_handoff], fn ->
+        prepare_manual_handoff_message(source_chat_id, actor)
+      end)
+    end)
   end
 
   def manual_handoff(_source_chat_id, _actor), do: {:error, :invalid_chat_id}

@@ -33,6 +33,65 @@ defmodule IntellectualClub.Generation.OrphanedRecoveryTest do
   end
 
   describe "recover_orphaned_generations/0 for regular generations" do
+    test "recovery cannot take a direct generation between publication and worker start" do
+      %{user: actor} = user_fixture()
+      chat = create_generation_chat!(actor)
+      caller = self()
+
+      assert {:ok, started} =
+               GenerationSupervisor.start_direct_generation(chat.id, fn prepare ->
+                 parent = fn ->
+                   # Scan as soon as the assistant is visible, before prepare returns.
+                   Repo.after_commit(fn ->
+                     result = Task.async(&GenerationSupervisor.recover_orphaned_generations/0)
+                     send(caller, {:scanned, Task.await(result)})
+                   end)
+
+                   Threads.add_message_to_end(chat, :user, "Hello", actor: actor)
+                 end
+
+                 assert {:ok, context} = prepare.([actor: actor], parent)
+                 assert_received {:scanned, :ok}
+
+                 message =
+                   Ash.get!(ChatMessage, context.message_id,
+                     actor: actor,
+                     load: [:generation_recovery]
+                   )
+
+                 assert message.status == :generating
+                 assert is_nil(message.generation_recovery)
+                 assert first_step!(actor, message).id == context.step_id
+                 {:ok, context}
+               end)
+
+      message = wait_for_status!(started.message_id, actor, [:done])
+      assert Enum.map(message.steps, & &1.id) == [started.step_id]
+      assert is_nil(Ash.load!(message, :generation_recovery, actor: actor).generation_recovery)
+    end
+
+    test "a published direct generation is recoverable if its caller abandons the start" do
+      %{user: actor} = user_fixture()
+      chat = create_generation_chat!(actor)
+      {:ok, _parent} = Threads.add_message_to_end(chat, :user, "Hello", actor: actor)
+
+      assert {:error, :start_abandoned} =
+               GenerationSupervisor.start_direct_generation(chat.id, fn prepare ->
+                 assert {:ok, context} = prepare.([actor: actor], nil)
+                 send(self(), {:published, context.message_id, context.step_id})
+                 {:error, :start_abandoned}
+               end)
+
+      assert_received {:published, message_id, original_step_id}
+      assert :ok = GenerationSupervisor.recover_orphaned_generations()
+      message = wait_for_status!(message_id, actor, [:done])
+      assert [step] = message.steps
+      refute step.id == original_step_id
+
+      assert %{"attempts" => 1} =
+               Ash.load!(message, :generation_recovery, actor: actor).generation_recovery
+    end
+
     test "restarts a generating message from its last unfinished step" do
       %{user: actor} = user_fixture()
       chat = create_generation_chat!(actor)

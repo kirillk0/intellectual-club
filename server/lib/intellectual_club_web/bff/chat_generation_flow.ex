@@ -36,18 +36,23 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationFlow do
          :ok <- validate_send_payload(content, prepared_uploads),
          :ok <- require_selected_configuration(chat),
          {:ok, context} <-
-           prepare_user_generation_with_attachments(
-             chat_id,
-             actor,
-             upload_policy,
-             prepared_uploads,
-             content,
-             if(linked_fork?, do: nil, else: parent_id),
-             explicit_parent? and not linked_fork?,
-             params["draft_revision"]
-           ),
-         :ok <- publish_accepted_draft(chat_id, actor, params),
-         {:ok, context} <- GenerationSupervisor.start_prepared_context(context) do
+           GenerationSupervisor.start_direct_generation(chat_id, fn prepare ->
+             with {:ok, context} <-
+                    prepare_user_generation_with_attachments(
+                      chat_id,
+                      actor,
+                      upload_policy,
+                      prepared_uploads,
+                      content,
+                      if(linked_fork?, do: nil, else: parent_id),
+                      explicit_parent? and not linked_fork?,
+                      params["draft_revision"],
+                      prepare
+                    ),
+                  :ok <- publish_accepted_draft(chat_id, actor, params) do
+               {:ok, context}
+             end
+           end) do
       {:ok, branch_generation_payload(chat_id, context, actor)}
     end
   end
@@ -89,8 +94,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationFlow do
              else: generation_opts
            ),
          {:ok, context} <-
-           QueueCoordinator.prepare_direct_generation(chat_id, generation_opts),
-         {:ok, context} <- GenerationSupervisor.start_prepared_context(context) do
+           GenerationSupervisor.start_generation(chat_id, generation_opts) do
       {:ok, branch_generation_payload(chat_id, context, actor)}
     end
   end
@@ -144,13 +148,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationFlow do
   def branch_in_chat(_chat_id, _message_id, _params, _actor), do: {:error, :message_required}
 
   def manual_handoff(chat_id, actor) do
-    with {:ok, context} <-
-           QueueCoordinator.prepare_direct_generation(
-             chat_id,
-             [actor: actor, completion_effect: :manual_handoff],
-             fn -> Handoff.prepare_manual_handoff_message(chat_id, actor) end
-           ),
-         {:ok, context} <- GenerationSupervisor.start_prepared_context(context) do
+    with {:ok, context} <- Handoff.manual_handoff(chat_id, actor) do
       {:ok, branch_generation_payload(chat_id, context, actor)}
     end
   end
@@ -172,7 +170,8 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationFlow do
          content,
          parent_id,
          explicit_parent?,
-         draft_revision
+         draft_revision,
+         prepare
        ) do
     ChatAttachments.with_prepared_file_ids(
       chat_id,
@@ -191,7 +190,7 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationFlow do
         opts =
           if explicit_parent?, do: [actor: actor, parent_id: parent_id], else: [actor: actor]
 
-        QueueCoordinator.prepare_direct_generation(chat_id, opts, fn ->
+        prepare.(opts, fn ->
           with {:ok, message} <-
                  create_user_message(
                    chat_id,
@@ -297,31 +296,28 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationFlow do
          options,
          actor
        ) do
-    prepared =
+    with_mutation = fn run ->
       with_branch_user_contents(chat.id, options, params, actor, fn contents ->
-        mutation = fn ->
+        run.(fn ->
           with :ok <- apply_configuration_override(chat.id, options.llm_configuration_id, actor) do
             create_user_message(chat.id, contents, selected.parent_id, true, actor)
           end
-        end
-
-        if options.start_generation? do
-          QueueCoordinator.prepare_direct_generation(
-            chat.id,
-            [actor: actor, parent_id: selected.parent_id],
-            mutation
-          )
-        else
-          QueueCoordinator.run_direct_mutation(chat.id, actor, fn ->
-            with {:ok, _message} <- mutation.(), do: {:ok, nil}
-          end)
-        end
+        end)
       end)
+    end
 
-    case prepared do
-      {:ok, nil} -> {:ok, nil}
-      {:ok, context} -> GenerationSupervisor.start_prepared_context(context)
-      {:error, _reason} = error -> error
+    if options.start_generation? do
+      GenerationSupervisor.start_direct_generation(chat.id, fn prepare ->
+        with_mutation.(fn mutation ->
+          prepare.([actor: actor, parent_id: selected.parent_id], mutation)
+        end)
+      end)
+    else
+      with_mutation.(fn mutation ->
+        QueueCoordinator.run_direct_mutation(chat.id, actor, fn ->
+          with {:ok, _message} <- mutation.(), do: {:ok, nil}
+        end)
+      end)
     end
   end
 
@@ -344,14 +340,9 @@ defmodule IntellectualClubWeb.Bff.ChatGenerationFlow do
           end
       end
 
-    with {:ok, context} <-
-           QueueCoordinator.prepare_direct_generation(
-             chat.id,
-             [actor: actor, parent_id: selected.parent_id],
-             prepare_parent
-           ) do
-      GenerationSupervisor.start_prepared_context(context)
-    end
+    GenerationSupervisor.start_direct_generation(chat.id, fn prepare ->
+      prepare.([actor: actor, parent_id: selected.parent_id], prepare_parent)
+    end)
   end
 
   defp branch_in_chat_selection(

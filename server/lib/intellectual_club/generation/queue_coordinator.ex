@@ -67,19 +67,24 @@ defmodule IntellectualClub.Generation.QueueCoordinator do
   def prepare_next(_chat_id, _opts), do: {:error, :invalid_chat_id}
 
   @doc "Prepares a direct request before publishing under the same locks as dequeue."
-  @spec prepare_direct_generation(integer(), keyword(), nil | (-> term())) ::
+  @spec prepare_direct_generation(integer(), keyword(), nil | (-> term()), (map() -> map())) ::
           {:ok, map()} | {:error, term()}
-  def prepare_direct_generation(chat_id, opts \\ [], prepare_parent \\ nil)
+  def prepare_direct_generation(
+        chat_id,
+        opts \\ [],
+        prepare_parent \\ nil,
+        on_publish \\ &Function.identity/1
+      )
 
-  def prepare_direct_generation(chat_id, opts, prepare_parent)
-      when is_integer(chat_id) and is_list(opts) and
+  def prepare_direct_generation(chat_id, opts, prepare_parent, on_publish)
+      when is_integer(chat_id) and is_list(opts) and is_function(on_publish, 1) and
              (is_nil(prepare_parent) or is_function(prepare_parent, 0)) do
     if is_nil(prepare_parent) do
-      prepare_direct_attempt(chat_id, opts, 2)
+      prepare_direct_attempt(chat_id, opts, 2, on_publish)
     else
       # Arbitrary callbacks may mutate the parent/history. Until they provide a
       # read-only intent, run both callback and request build under one boundary.
-      prepare_direct_locked(chat_id, opts, prepare_parent, nil)
+      prepare_direct_locked(chat_id, opts, prepare_parent, nil, on_publish)
     end
   rescue
     error in PublicationError -> {:error, error.reason}
@@ -88,7 +93,7 @@ defmodule IntellectualClub.Generation.QueueCoordinator do
     kind, reason -> {:error, {kind, reason}}
   end
 
-  def prepare_direct_generation(_chat_id, _opts, _prepare_parent),
+  def prepare_direct_generation(_chat_id, _opts, _prepare_parent, _on_publish),
     do: {:error, :invalid_chat_id}
 
   @doc "Applies a terminal generation boundary to its still-undelivered queue."
@@ -333,11 +338,11 @@ defmodule IntellectualClub.Generation.QueueCoordinator do
 
   def run_direct_mutation(_chat_id, _actor, _fun), do: {:error, :invalid_chat_id}
 
-  defp prepare_direct_attempt(chat_id, opts, attempts) do
+  defp prepare_direct_attempt(chat_id, opts, attempts, on_publish) do
     with :ok <- direct_preflight(chat_id, Keyword.get(opts, :actor), opts) do
       case Context.prepare(chat_id, opts) do
-        {:ok, preparation} -> prepare_direct_locked(chat_id, opts, nil, preparation)
-        {:fallback, _reason} -> prepare_direct_locked(chat_id, opts, nil, nil)
+        {:ok, preparation} -> prepare_direct_locked(chat_id, opts, nil, preparation, on_publish)
+        {:fallback, _reason} -> prepare_direct_locked(chat_id, opts, nil, nil, on_publish)
         {:error, %StalePreparationError{} = error} -> raise error
         {:error, _reason} = error -> error
       end
@@ -345,9 +350,9 @@ defmodule IntellectualClub.Generation.QueueCoordinator do
   rescue
     _error in StalePreparationError ->
       if attempts > 0 do
-        prepare_direct_attempt(chat_id, opts, attempts - 1)
+        prepare_direct_attempt(chat_id, opts, attempts - 1, on_publish)
       else
-        prepare_direct_locked(chat_id, opts, nil, nil)
+        prepare_direct_locked(chat_id, opts, nil, nil, on_publish)
       end
   end
 
@@ -382,7 +387,7 @@ defmodule IntellectualClub.Generation.QueueCoordinator do
 
   defp direct_preflight(_chat_id, _actor, _opts), do: {:error, :forbidden}
 
-  defp prepare_direct_locked(chat_id, opts, prepare_parent, preparation) do
+  defp prepare_direct_locked(chat_id, opts, prepare_parent, preparation, on_publish) do
     actor = Keyword.get(opts, :actor)
 
     transact(fn ->
@@ -402,7 +407,7 @@ defmodule IntellectualClub.Generation.QueueCoordinator do
           {:error, :queue_not_empty}
 
         not is_nil(preparation) ->
-          {:ok, Context.publish!(preparation, actor: actor)}
+          {:ok, on_publish.(Context.publish!(preparation, actor: actor))}
 
         true ->
           case prepare_direct_context_opts(opts, prepare_parent) do
@@ -416,7 +421,7 @@ defmodule IntellectualClub.Generation.QueueCoordinator do
                 raise PublicationError, reason: :generation_active
               end
 
-              {:ok, Context.build!(chat.id, context_opts)}
+              {:ok, on_publish.(Context.build!(chat.id, context_opts))}
 
             {:error, reason} ->
               raise PublicationError, reason: reason
