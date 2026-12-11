@@ -51,6 +51,31 @@ defmodule IntellectualClubWeb.Bff.MeController do
     end
   end
 
+  def group_resources(conn, %{"id" => id}) do
+    with {:ok, actor} <- Helpers.require_actor(conn),
+         group_id when group_id in 1..9_223_372_036_854_775_807 <-
+           Helpers.parse_optional_integer(id),
+         {:ok, resources} <- Sharing.list_group_resources(group_id, actor) do
+      {outgoing, incoming} = Enum.split_with(resources, &(&1.owner_id == actor.id))
+
+      json(conn, %{
+        shared_by_me: Enum.map(outgoing, &Serializer.group_resource_summary/1),
+        shared_with_me: Enum.map(incoming, &Serializer.group_resource_summary/1)
+      })
+    else
+      {:error, %Plug.Conn{} = conn} ->
+        conn
+
+      {:error, error} when error != :not_found ->
+        conn
+        |> put_status(:internal_server_error)
+        |> json(%{error: gettext("Failed to load groups.")})
+
+      _not_found ->
+        conn |> put_status(:not_found) |> json(%{error: gettext("Not found")})
+    end
+  end
+
   def change_password(conn, params) do
     new_password = params |> Map.get("new_password", "") |> to_string()
 

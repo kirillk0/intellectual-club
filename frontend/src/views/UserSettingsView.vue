@@ -72,6 +72,8 @@
         </div>
       </section>
 
+      <UserGroupsCard />
+
       <section class="card stack">
         <KnowledgeBlockLinksCard
           title="Knowledge blocks"
@@ -170,6 +172,7 @@
 <script setup lang="ts">
 import { useQuery } from '@tanstack/vue-query';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
+import UserGroupsCard from '@/components/UserGroupsCard.vue';
 import KnowledgeBlockLinksCard from '@/components/KnowledgeBlockLinksCard.vue';
 import KnowledgeBlocksPickerModal from '@/components/KnowledgeBlocksPickerModal.vue';
 import InitialRoutePlaceholder from '@/components/InitialRoutePlaceholder.vue';

@@ -131,6 +131,7 @@ defmodule IntellectualClubWeb.Router do
     get "/me", MeController, :show
     patch "/me", MeController, :update
     get "/me/groups", MeController, :groups
+    get "/me/groups/:id/resources", MeController, :group_resources
     post "/me/change-password", MeController, :change_password
     get "/bookmarks", BookmarksController, :index
 

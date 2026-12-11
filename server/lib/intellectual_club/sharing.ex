@@ -19,6 +19,7 @@ defmodule IntellectualClub.Sharing do
   alias IntellectualClub.Tools.ToolInstance
   alias IntellectualClub.Tools.ToolInstanceShare
 
+  require Ash.Expr
   require Ash.Query
 
   @max_binding_id 9_223_372_036_854_775_807
@@ -35,10 +36,71 @@ defmodule IntellectualClub.Sharing do
   @transaction_error_key {__MODULE__, :transaction_error}
 
   def list_actor_groups(actor) do
-    UserGroup
-    |> Ash.Query.filter(exists(memberships, user_id == ^actor.id))
+    actor_groups_query(actor)
     |> Ash.Query.sort(name: :asc, id: :asc)
     |> Ash.read(actor: actor)
+  end
+
+  defp actor_groups_query(actor) do
+    Ash.Query.filter(UserGroup, exists(memberships, user_id == ^actor.id))
+  end
+
+  def list_group_resources(group_id, actor) do
+    group_query = actor |> actor_groups_query() |> Ash.Query.filter(id == ^group_id)
+
+    with {:ok, %UserGroup{}} <- Ash.read_one(group_query, actor: actor) do
+      read_group_resources(group_id, actor)
+    else
+      {:ok, nil} -> {:error, :not_found}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp read_group_resources(group_id, actor) do
+    group_share =
+      Ash.Expr.expr(
+        user_group_id == ^group_id and exists(user_group.memberships, user_id == ^actor.id)
+      )
+
+    direct = Ash.Expr.expr(exists(shares, ^group_share))
+
+    via_bot =
+      Ash.Expr.expr(exists(bot_bindings, shared == true and exists(bot.shares, ^group_share)))
+
+    tools = Ash.Expr.expr(^direct or ^via_bot)
+
+    blocks =
+      Ash.Expr.expr(
+        ^direct or ^via_bot or exists(handoff_message_bots.shares, ^group_share) or
+          exists(
+            llm_configuration_bindings,
+            enabled == true and exists(llm_configuration.shares, ^group_share)
+          )
+      )
+
+    [
+      {Bot, [:name], direct},
+      {Chat, [:note], direct},
+      {LlmConfiguration, [:model_name, :note], direct},
+      {KnowledgeBlock, [:name], blocks},
+      {ToolInstance, [:name], tools}
+    ]
+    |> Enum.reduce_while({:ok, []}, fn {resource, fields, filter}, {:ok, batches} ->
+      query =
+        resource
+        |> Ash.Query.filter(^filter)
+        |> Ash.Query.select([:id, :owner_id | fields])
+        |> Ash.Query.sort(fields ++ [:id])
+
+      case Ash.read(query, actor: actor) do
+        {:ok, records} -> {:cont, {:ok, [records | batches]}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, batches} -> {:ok, batches |> Enum.reverse() |> List.flatten()}
+      {:error, _} = error -> error
+    end
   end
 
   def get_bot_share_state(bot_id, actor) when is_integer(bot_id) do

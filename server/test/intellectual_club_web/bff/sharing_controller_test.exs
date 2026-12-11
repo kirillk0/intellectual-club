@@ -109,6 +109,142 @@ defmodule IntellectualClubWeb.Bff.SharingControllerTest do
       refute Enum.any?(payload["groups"] || [], &(&1["id"] == other_group.id))
     end
 
+    test "group overview separates resources by owner and includes only the requested group's resources",
+         %{conn: conn} do
+      %{user: actor, password: password} = user_fixture()
+      %{user: peer} = user_fixture()
+      %{group: group} = user_group_fixture(%{users: [actor, peer]})
+      %{group: other} = user_group_fixture(%{users: [actor, peer]})
+
+      bot = create_bot!(peer)
+      config = create_configuration!(peer)
+      share_bot!(peer, bot, group)
+      share_bot!(peer, bot, other)
+      share_configuration!(peer, config, group)
+
+      chat =
+        create_chat!(peer,
+          bot_id: bot.id,
+          llm_configuration_id: config.id,
+          note: "Shared discussion"
+        )
+
+      share_chat!(peer, chat, group)
+      block = create_knowledge_block!(actor)
+
+      create!(
+        KnowledgeBlockShare,
+        %{knowledge_block_id: block.id, user_group_id: group.id},
+        actor
+      )
+
+      tool = create_tool_instance!(peer)
+      create!(ToolInstanceShare, %{tool_instance_id: tool.id, user_group_id: group.id}, peer)
+
+      share_bot!(peer, create_bot!(peer), other)
+      share_bot!(actor, create_bot!(actor), other)
+      create_bot!(actor)
+      create_bot_tool_binding!(peer, bot, tool, shared: true)
+
+      signed_in = sign_in_conn(conn, actor.username, password)
+      path = ~p"/api/bff/me/groups/#{group.id}/resources"
+      payload = signed_in |> get(path) |> json_response(200)
+
+      assert payload["shared_by_me"] == [
+               %{"type" => "knowledge_block", "id" => block.id, "name" => block.name}
+             ]
+
+      assert payload["shared_with_me"] == [
+               %{"type" => "bot", "id" => bot.id, "name" => bot.name},
+               %{"type" => "chat", "id" => chat.id, "name" => chat.note},
+               %{
+                 "type" => "llm_configuration",
+                 "id" => config.id,
+                 "name" => "#{config.model_name} (#{config.note})"
+               },
+               %{"type" => "tool_instance", "id" => tool.id, "name" => tool.name}
+             ]
+    end
+
+    test "group overview includes published dependencies and omits private bindings", %{
+      conn: conn
+    } do
+      %{user: actor, password: password} = user_fixture()
+      %{user: owner} = user_fixture()
+      %{group: group} = user_group_fixture(%{users: [actor, owner]})
+      handoff = create_knowledge_block!(owner)
+      bot = create_bot!(owner, handoff_message_block_id: handoff.id)
+      config = create_configuration!(owner)
+      share_bot!(owner, bot, group)
+      share_configuration!(owner, config, group)
+
+      shared_block = create_knowledge_block!(owner)
+      config_block = create_knowledge_block!(owner)
+      private_block = create_knowledge_block!(owner)
+
+      for {block, shared?} <- [{shared_block, true}, {private_block, false}] do
+        create!(
+          BotKnowledgeBlock,
+          %{bot_id: bot.id, knowledge_block_id: block.id, shared: shared?},
+          owner
+        )
+      end
+
+      for {block, enabled?} <- [{config_block, true}, {private_block, false}] do
+        create!(
+          IntellectualClub.Llm.LlmConfigurationKnowledgeBlock,
+          %{llm_configuration_id: config.id, knowledge_block_id: block.id, enabled: enabled?},
+          owner
+        )
+      end
+
+      tool = create_tool_instance!(owner)
+      create_bot_tool_binding!(owner, bot, tool, shared: true)
+      create_bot_tool_binding!(owner, bot, create_tool_instance!(owner), shared: false)
+
+      payload =
+        conn
+        |> sign_in_conn(actor.username, password)
+        |> get(~p"/api/bff/me/groups/#{group.id}/resources")
+        |> json_response(200)
+
+      assert payload["shared_by_me"] == []
+      items = Enum.map(payload["shared_with_me"], &{&1["type"], &1["id"]})
+
+      assert Enum.sort(items) ==
+               Enum.sort([
+                 {"bot", bot.id},
+                 {"llm_configuration", config.id},
+                 {"tool_instance", tool.id},
+                 {"knowledge_block", shared_block.id},
+                 {"knowledge_block", config_block.id},
+                 {"knowledge_block", handoff.id}
+               ])
+    end
+
+    test "group overview requires current membership even for admins and does not reveal whether a group exists",
+         %{conn: conn} do
+      %{user: actor, password: password} = user_fixture(%{is_admin: true})
+      %{group: empty_group} = user_group_fixture(%{users: [actor]})
+      %{group: private_group} = user_group_fixture()
+      signed_in = sign_in_conn(conn, actor.username, password)
+
+      assert signed_in
+             |> get(~p"/api/bff/me/groups/#{empty_group.id}/resources")
+             |> json_response(200) == %{
+               "shared_by_me" => [],
+               "shared_with_me" => []
+             }
+
+      for id <- [private_group.id, "invalid", "99999999999999999999"] do
+        signed_in |> get(~p"/api/bff/me/groups/#{id}/resources") |> json_response(404)
+      end
+
+      build_conn()
+      |> get(~p"/api/bff/me/groups/#{empty_group.id}/resources")
+      |> json_response(401)
+    end
+
     test "PUT /api/bff/bots/:id/shares publishes bindings independently of enable flags and replaces groups",
          %{conn: conn} do
       %{user: owner, password: password} = user_fixture()

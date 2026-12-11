@@ -52,6 +52,22 @@ defmodule IntellectualClubWeb.Bff.Serializer do
     }
   end
 
+  def group_resource_summary(%Bot{} = bot), do: %{type: "bot", id: bot.id, name: bot.name}
+
+  def group_resource_summary(%Chat{} = chat) do
+    note = String.trim(chat.note || "")
+    %{type: "chat", id: chat.id, name: if(note == "", do: "##{chat.id}", else: note)}
+  end
+
+  def group_resource_summary(%LlmConfiguration{} = config),
+    do: %{type: "llm_configuration", id: config.id, name: configuration_display_label(config)}
+
+  def group_resource_summary(%KnowledgeBlock{} = block),
+    do: %{type: "knowledge_block", id: block.id, name: block.name}
+
+  def group_resource_summary(%ToolInstance{} = tool),
+    do: %{type: "tool_instance", id: tool.id, name: tool.name}
+
   def bot_option(%Bot{} = bot) do
     %{
       id: bot.id,
