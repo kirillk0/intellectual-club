@@ -19,7 +19,9 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTest do
   import IntellectualClub.Chat.ForkFixtures
 
   alias Ecto.Adapters.SQL.Sandbox
+  alias IntellectualClub.BackgroundTasks
   alias IntellectualClub.BackgroundTasks.BackgroundTask
+  alias IntellectualClub.BackgroundTasks.BackgroundTaskEvent
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatMessage
   alias IntellectualClub.Chat.ChatMessageStep
@@ -46,8 +48,16 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTest do
   @owner_only "Only the owner can lock linked fork cleanup dependencies"
   @changed "Linked fork cleanup dependencies changed; retry the transaction"
 
-  setup do
+  setup tags do
     %{user: actor} = user_fixture()
+
+    if tags[:sandbox] == false do
+      on_exit(fn ->
+        stop_background_test_tasks()
+        IntellectualClub.Chat.DbRaceHelpers.cleanup_committed_owner!(actor)
+      end)
+    end
+
     %{actor: actor, source: create_tool_call_anchor!(actor)}
   end
 
@@ -301,28 +311,59 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTest do
       assert :ok = Files.delete_file_and_maybe_payload(independent_file.id)
     end
 
-    test "task envelopes retain history but lose source and target references", %{
+    for origin <- [:chat, :step, :item] do
+      @origin origin
+      @tag sandbox: false
+      test "deleting the source #{origin} erases the task and all its output", %{
+        actor: actor,
+        source: source
+      } do
+        task = create_fork_task!(actor, source, nil, status: :running)
+        {:ok, stdout} = BackgroundTasks.append_event(task, :stdout, "private output")
+        {:ok, stderr} = BackgroundTasks.append_event(task, :stderr, "private error")
+        {:ok, _} = BackgroundTasks.mark_completed(task, %{text: "private result"})
+        unrelated = create_fork_task!(actor, create_tool_call_anchor!(actor), nil)
+
+        assert :ok = Ash.destroy(Map.fetch!(source, @origin), actor: actor)
+        assert_missing!(BackgroundTask, task.id, actor)
+        assert_missing!(BackgroundTaskEvent, stdout.id, actor)
+        assert_missing!(BackgroundTaskEvent, stderr.id, actor)
+        assert Ash.get!(BackgroundTask, unrelated.id, actor: actor)
+      end
+    end
+
+    @tag sandbox: false
+    test "deleting the lifecycle message of a task erases it even when the launch call survives",
+         %{actor: actor, source: source} do
+      lifecycle = create_tool_call_anchor!(actor)
+      task = create_fork_task!(actor, source, nil, lifecycle_message_id: lifecycle.message.id)
+
+      assert :ok = Ash.destroy(lifecycle.message, actor: actor)
+      assert_missing!(BackgroundTask, task.id, actor)
+      assert Ash.get!(ChatMessage, source.message.id, actor: actor)
+    end
+
+    @tag sandbox: false
+    test "a generating message in a linked descendant blocks deletion until it stops", %{
       actor: actor,
       source: source
     } do
       child = create_linked_chat!(actor, source)
-      _child_anchor = create_tool_call_anchor!(actor, chat: child)
+      generation = create_generating_message!(actor, child)
       task = create_fork_task!(actor, source, child)
-      Ash.destroy!(source.chat, actor: actor)
-      retained = Ash.get!(BackgroundTask, task.id, actor: actor)
-      assert retained.status == :completed
-      assert retained.runner_ref == task.runner_ref
 
-      for field <- [
-            :source_chat_id,
-            :source_message_id,
-            :source_step_id,
-            :source_tool_call_item_id,
-            :lifecycle_message_id,
-            :target_chat_id
-          ] do
-        assert Map.fetch!(retained, field) == nil
+      for record <- [source.chat, source.step] do
+        assert {:error, error} = Ash.destroy(record, actor: actor)
+        assert Exception.message(error) =~ "Stop generation before deleting this history."
+        assert Ash.get!(ChatMessageStep, source.step.id, actor: actor)
+        assert Ash.get!(ChatMessage, generation.id, actor: actor).status == :generating
+        assert Ash.get!(BackgroundTask, task.id, actor: actor)
       end
+
+      set_message_status!(actor, generation, :canceled)
+      assert :ok = Ash.destroy(source.chat, actor: actor)
+      assert_missing!(Chat, child.id, actor)
+      assert_missing!(BackgroundTask, task.id, actor)
     end
 
     test "completed generation events and bookmarks cannot block a linked child deletion", %{
@@ -463,6 +504,39 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTest do
                f.parent.message.id
 
       assert Ash.get!(Chat, f.chat.id, actor: f.actor).last_message_id == f.child.message.id
+    end
+
+    @tag sandbox: false
+    test "cannot delete a generating message, but can keep it while deleting its parent", f do
+      %{actor: actor, chat: chat, child: parent, deleted: middle} = f
+
+      child =
+        create_tool_call_anchor!(actor,
+          chat: chat,
+          message: %{parent_id: parent.message.id, status: :generating}
+        )
+
+      create_item!(actor, parent.step,
+        sequence: parent.item.sequence + 1,
+        type: :tool_result,
+        tool_call_item_id: parent.item.id
+      )
+
+      original = create_fork_task!(actor, parent, nil)
+      surviving = create_fork_task!(actor, child, nil, status: :running)
+      before = tree_state!(chat, actor)
+
+      assert {:error, error} = Threads.delete_message_keep_children(chat, child.message.id, actor)
+      assert Exception.message(error) =~ "Stop generation before deleting this history."
+      assert tree_state!(chat, actor) == before
+
+      assert {:ok, _} = Threads.delete_message_keep_children(chat, parent.message.id, actor)
+      assert_missing!(BackgroundTask, original.id, actor)
+      reattached = Ash.get!(ChatMessage, child.message.id, actor: actor)
+      assert reattached.parent_id == middle.id
+      assert reattached.status == :generating
+      assert Ash.get!(BackgroundTask, surviving.id, actor: actor).status == :running
+      set_message_status!(actor, reattached, :canceled)
     end
 
     test "missing messages and role mixing return API errors without mutations", f do

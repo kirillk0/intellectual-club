@@ -370,6 +370,11 @@ runner process with the same `runner_session_id` keeps its in-memory jobs and ac
 idempotent control calls after reconnecting. A new runner session does not inherit
 jobs from the old process; unfinished envelopes fail with an unknown execution outcome.
 
+Deleting the originating history removes the server envelope without waiting for
+an offline runner. The server attempts to cancel work in the bound runner session
+if reachable, but does not recover a deleted job or store its late result. This
+does not guarantee that a disconnected command stopped or undo its side effects.
+
 A provider's terminal result is retained after cancellation, including any workspace-reset
 warnings. If the provider reports that termination could not be confirmed, the terminal
 state is `failed` with an `unknown` execution outcome, not a successful `canceled` state.

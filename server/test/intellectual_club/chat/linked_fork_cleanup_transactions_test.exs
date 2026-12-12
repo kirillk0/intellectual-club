@@ -12,6 +12,7 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
   use ExUnit.Case, async: false
 
   import IntellectualClub.AccountsFixtures
+  import IntellectualClub.BackgroundTasksFixtures
   import IntellectualClub.Chat.DbRaceHelpers
   import IntellectualClub.Chat.ForkFixtures
   import IntellectualClub.ChatFixtures
@@ -22,6 +23,7 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
   alias Ecto.Adapters.SQL.Sandbox
   alias IntellectualClub.BackgroundTasks
   alias IntellectualClub.BackgroundTasks.BackgroundTask
+  alias IntellectualClub.BackgroundTasks.BackgroundTaskEvent
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.ChatMessage
   alias IntellectualClub.Chat.ChatMessageStep
@@ -40,6 +42,7 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
   alias IntellectualClub.Llm.LlmUsageRecord
   alias IntellectualClub.Repo
   alias IntellectualClub.TestSupport.Subagents.GatedProvider
+  alias IntellectualClub.Tools.Drivers.Ssh
 
   require Ash.Query
 
@@ -220,7 +223,7 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
       end)
     end
 
-    test "active child generation is signaled after deletion without waiting under deletion locks",
+    test "a remaining worker of a finished child is signaled after deletion",
          f do
       worker = generation_worker!(f.child.message.id)
 
@@ -523,10 +526,7 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
          f do
       message =
         Sandbox.unboxed_run(Repo, fn ->
-          create_message!(f.actor, f.source.chat, %{
-            parent_id: f.source.message.id,
-            status: :generating
-          })
+          create_message!(f.actor, f.source.chat, parent_id: f.source.message.id)
         end)
 
       worker = generation_worker!(message.id)
@@ -571,7 +571,7 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
         assert_missing!(ChatMessage, f.source.message.id, f.actor)
         current = Ash.get!(ChatMessage, message.id, actor: f.actor)
         assert current.parent_id == nil
-        assert current.status == :generating
+        assert current.status == :done
         assert TransactionOutcome.status!(held.xid, f.actor) == :aborted
       end)
 
@@ -581,98 +581,90 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
       refute_receive {:canceled, _}, 0
     end
 
-    test "active task envelopes are detached at commit and canceled without a retained database fence",
-         f do
-      task =
-        Sandbox.unboxed_run(Repo, fn ->
-          create_fork_task!(f.actor, f.source, f.child.chat, %{status: :running})
-        end)
-
-      worker = background_worker!(task, f)
-
-      held =
-        hold_delete!(
-          fn -> Ash.destroy!(f.source.step, actor: f.actor, return_notifications?: true) end,
-          f.actor
-        )
-
-      Sandbox.unboxed_run(Repo, fn ->
-        current = Ash.get!(BackgroundTask, task.id, actor: f.actor)
-        assert current.status == :running
-        refute current.cancel_requested
-        assert current.target_chat_id == f.child.chat.id
-        assert current.source_step_id == f.source.step.id
-      end)
-
-      probe_worker!(worker)
-      release!(held, :commit, f.actor)
-      pid = worker.pid
-      assert_receive {:cancel_state, ^pid, current}, @timeout
-      assert current.cancel_requested
-      assert current.target_chat_id == nil
-      assert current.source_step_id == nil
-      assert current.source_tool_call_item_id == nil
-      assert current.source_chat_id == f.source.chat.id
-      assert current.source_message_id == f.source.message.id
-      assert current.lifecycle_message_id == f.source.message.id
-      assert current.runner_ref == task.runner_ref
-      assert finish!(worker) == :canceled
-
-      Sandbox.unboxed_run(Repo, fn ->
-        assert Ash.get!(BackgroundTask, task.id, actor: f.actor).status == :canceled
-      end)
-    end
-
-    test "outer rollback retains the task envelope and never contacts its runtime", f do
-      task =
-        Sandbox.unboxed_run(Repo, fn ->
-          create_fork_task!(f.actor, f.source, f.child.chat, %{status: :running})
-        end)
-
-      worker = background_worker!(task, f)
-
-      held =
-        hold_delete!(
-          fn -> Ash.destroy!(f.source.step, actor: f.actor, return_notifications?: true) end,
-          f.actor
-        )
-
-      release!(held, :abort, f.actor)
-      probe_worker!(worker)
-      refute_receive {:cancel_state, _, _}, 0
-
-      Sandbox.unboxed_run(Repo, fn ->
-        current = Ash.get!(BackgroundTask, task.id, actor: f.actor)
-        assert current.status == :running
-        refute current.cancel_requested
-
-        for field <- [
-              :source_chat_id,
-              :source_message_id,
-              :source_step_id,
-              :source_tool_call_item_id,
-              :lifecycle_message_id,
-              :target_chat_id,
-              :runner_ref
-            ] do
-          assert Map.fetch!(current, field) == Map.fetch!(task, field)
-        end
-      end)
-    end
-
     for outcome <- [:commit, :abort] do
       @outcome outcome
-      test "a root inserted and deleted in the outer transaction honors #{@outcome} for a moved existing worker",
-           f do
-        message =
+      test "task history and SSH runtime cancellation honor an outer #{@outcome}", f do
+        %{actor: actor, source: source} = f
+
+        {task, event} =
           Sandbox.unboxed_run(Repo, fn ->
-            f.child.message
-            |> Ash.Changeset.for_update(:set_generation_state, %{status: :generating},
-              actor: f.actor
-            )
-            |> Ash.update!(actor: f.actor)
+            task =
+              create_background_task!(actor,
+                generation: source.message,
+                lifecycle_message_id: source.message.id,
+                source_step_id: source.step.id,
+                source_tool_call_item_id: source.item.id,
+                status: :running,
+                cancel_requested: true
+              )
+
+            {:ok, event} = BackgroundTasks.append_event(task, :stdout, "private output")
+            {task, event}
           end)
 
+        parent = self()
+
+        :ok =
+          Ssh.register_background_cancel_ref(task.id, :connection, 42, fn _ ->
+            send(parent, {:ssh_closed, Repo.in_transaction?()})
+
+            # The remote cancel must not hold the deletion transaction open.
+            released =
+              Sandbox.unboxed_run(Repo, fn ->
+                Repo.transaction(fn ->
+                  for {resource, id} <- [{Chat, source.chat.id}, {ChatMessage, source.message.id}] do
+                    %{id: ^id} =
+                      resource
+                      |> Ash.Query.filter(id == ^id)
+                      |> Ash.Query.lock("FOR UPDATE NOWAIT")
+                      |> Ash.read_one!(actor: actor)
+                  end
+
+                  assert_missing!(BackgroundTask, task.id, actor)
+                end)
+              end)
+
+            send(parent, {:cleanup_released, released})
+          end)
+
+        held =
+          hold_delete!(
+            fn ->
+              Ash.destroy!(source.step, actor: actor, return_notifications?: true)
+              assert_missing!(BackgroundTask, task.id, actor)
+              assert_missing!(BackgroundTaskEvent, event.id, actor)
+            end,
+            actor
+          )
+
+        Sandbox.unboxed_run(Repo, fn ->
+          assert Ash.get!(BackgroundTask, task.id, actor: actor).status == :running
+          assert Ash.get!(BackgroundTaskEvent, event.id, actor: actor).data == event.data
+        end)
+
+        refute_receive {:ssh_closed, _}, 0
+        release!(held, @outcome, actor)
+
+        Sandbox.unboxed_run(Repo, fn ->
+          if @outcome == :commit do
+            assert_receive {:ssh_closed, false}, @timeout
+            assert_receive {:cleanup_released, {:ok, _}}, @timeout
+            assert_missing!(BackgroundTask, task.id, actor)
+            assert_missing!(BackgroundTaskEvent, event.id, actor)
+          else
+            refute_receive {:ssh_closed, _}, 0
+            restored = Ash.get!(BackgroundTask, task.id, actor: actor)
+            assert restored.status == :running
+            assert restored.source_step_id == source.step.id
+            assert restored.arguments == task.arguments
+            assert Ash.get!(BackgroundTaskEvent, event.id, actor: actor).data == event.data
+          end
+        end)
+      end
+
+      test "a root inserted and deleted in the outer transaction honors #{@outcome} for a moved existing worker",
+           f do
+        message = f.child.message
         worker = generation_worker!(message.id)
 
         held =
@@ -701,7 +693,7 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
           assert_missing!(Chat, held.value, f.actor)
           current = Ash.get!(ChatMessage, message.id, actor: f.actor)
           assert current.chat_id == f.child.chat.id
-          assert current.status == :generating
+          assert current.status == :done
         end)
 
         probe_worker!(worker)
@@ -720,7 +712,7 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
           Sandbox.unboxed_run(Repo, fn ->
             current = Ash.get!(ChatMessage, message.id, actor: f.actor)
             assert current.chat_id == f.child.chat.id
-            assert current.status == :generating
+            assert current.status == :done
             assert Ash.get!(Chat, f.child.chat.id, actor: f.actor).last_message_id == message.id
             assert Ash.get!(ChatMessageStep, f.child.step.id, actor: f.actor)
           end)
@@ -874,24 +866,17 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
       race_task!(f, child.chat)
 
       Sandbox.unboxed_run(Repo, fn ->
-        retained = Ash.get!(BackgroundTask, task.id, actor: actor)
-        assert retained.target_chat_id == nil
-        assert retained.source_chat_id == source.chat.id
-        assert retained.source_message_id == source.message.id
-        assert retained.lifecycle_message_id == source.message.id
+        assert_missing!(BackgroundTask, task.id, actor)
         assert_missing!(Chat, child.chat.id, actor)
+        assert Ash.get!(ChatMessage, source.message.id, actor: actor)
       end)
     end
 
-    test "source-chat cleanup waits for mark_running before detaching its task", f do
+    test "source-chat cleanup waits for mark_running before erasing its task", f do
       race_task!(f, f.source.chat)
 
       Sandbox.unboxed_run(Repo, fn ->
-        retained = Ash.get!(BackgroundTask, f.task.id, actor: f.actor)
-        assert retained.status == :canceled
-        assert retained.source_chat_id == nil
-        assert retained.lifecycle_message_id == nil
-        assert retained.target_chat_id == nil
+        assert_missing!(BackgroundTask, f.task.id, f.actor)
       end)
     end
 
@@ -1095,6 +1080,7 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
                  f.parent.message.id
 
         assert_missing!(ChatMessage, deleted.id, actor)
+        set_message_status!(actor, f.parent.message, :canceled)
       end)
     end
 
@@ -1123,7 +1109,11 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
       assert Enum.map(branch, & &1.id) == [f.parent.message.id, f.child.message.id]
       assert {:ok, replacement_id} = finish!(retry)
       assert is_integer(replacement_id)
-      Sandbox.unboxed_run(Repo, fn -> assert_deleted_and_reparented!(f) end)
+
+      Sandbox.unboxed_run(Repo, fn ->
+        assert_deleted_and_reparented!(f)
+        set_message_status!(f.actor, f.parent.message, :canceled)
+      end)
     end
 
     test "the chat and messages are reread after waiting for the common fence", f do
@@ -1145,6 +1135,39 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
 
       assert :changed_branch = race_keep_children!(f, change_branch)
       Sandbox.unboxed_run(Repo, fn -> assert_deleted_and_reparented!(f) end)
+    end
+
+    test "deletion rejects a generation that started while it waited for the chat fence", f do
+      parent = self()
+      %{actor: actor, chat: chat, child: child} = f
+
+      holder =
+        chat_fence_holder!(chat, actor, fn ->
+          set_message_status!(actor, child.message, :generating)
+        end)
+
+      assert_receive {:query_barrier, holder_pid, holder_backend}, @timeout
+
+      deletion =
+        db_task!(fn ->
+          send(parent, {:delete_backend, backend_pid!()})
+          Threads.delete_message_keep_children(chat.id, child.message.id, actor)
+        end)
+
+      assert_receive {:delete_backend, delete_backend}, @timeout
+      assert delete_backend != holder_backend
+      send(holder.pid, {:continue_after_block, delete_backend})
+      assert_receive {:blocked_query, ^holder_pid, ^delete_backend, _, _}, @timeout
+      assert {:ok, %Chat{}} = finish!(holder)
+      assert {:error, error} = finish!(deletion)
+      assert Exception.message(error) =~ "Stop generation before deleting this history."
+
+      Sandbox.unboxed_run(Repo, fn ->
+        current = Ash.get!(ChatMessage, child.message.id, actor: actor)
+        assert current.status == :generating
+        assert current.parent_id == f.deleted.id
+        set_message_status!(actor, current, :canceled)
+      end)
     end
 
     test "a new fork on retained history does not invalidate keep-children deletion", f do
@@ -1458,58 +1481,6 @@ defmodule IntellectualClub.Chat.LinkedForkCleanupTransactionsTest do
     ref = make_ref()
     send(pid, {:probe, ref})
     assert_receive {:worker_ready, ^pid, ^ref}, @timeout
-  end
-
-  defp background_worker!(task, fixture) do
-    parent = self()
-
-    worker =
-      supervised_task!(fn ->
-        {:ok, _} =
-          Registry.register(IntellectualClub.BackgroundTasks.ProcessRegistry, task.id, %{})
-
-        send(parent, {:ready, self()})
-        receive_background_cancel!(parent, task, fixture)
-      end)
-
-    pid = worker.pid
-    assert_receive {:ready, ^pid}, @timeout
-    worker
-  end
-
-  defp receive_background_cancel!(parent, task, %{actor: actor, source: source} = fixture) do
-    receive do
-      {:probe, ref} ->
-        send(parent, {:worker_ready, self(), ref})
-        receive_background_cancel!(parent, task, fixture)
-
-      {:"$gen_call", from, :cancel} ->
-        Sandbox.unboxed_run(Repo, fn ->
-          # This independent connection must be able to lock both the surviving
-          # authorities and the envelope while the cleanup caller awaits this RPC.
-          assert {:ok, current} =
-                   Repo.transaction(fn ->
-                     for {resource, id} <- [
-                           {Chat, source.chat.id},
-                           {ChatMessage, source.message.id},
-                           {BackgroundTask, task.id}
-                         ] do
-                       resource
-                       |> Ash.Query.filter(id == ^id)
-                       |> Ash.Query.lock("FOR UPDATE NOWAIT")
-                       |> Ash.read_one!(actor: actor)
-                     end
-
-                     Ash.get!(BackgroundTask, task.id, actor: actor)
-                   end)
-
-          send(parent, {:cancel_state, self(), current})
-          assert {:ok, _} = BackgroundTasks.mark_canceled(current)
-        end)
-
-        GenServer.reply(from, :ok)
-        :canceled
-    end
   end
 
   defp upload!(chat, actor) do

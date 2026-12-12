@@ -452,6 +452,7 @@ export const ruMessages: Record<string, string> = {
   'Failed to delete record.': 'Не удалось удалить запись.',
   'Cannot delete provider. It is used by configurations:': 'Нельзя удалить провайдера. Он используется в конфигурациях:',
   'Failed to delete tag.': 'Не удалось удалить тег.',
+  'Stop generation before deleting this history.': 'Сначала остановите генерацию, затем удалите историю.',
   'Failed to delete the message.': 'Не удалось удалить сообщение.',
   'Failed to delete user.': 'Не удалось удалить пользователя.',
   'Failed to download attachment.': 'Не удалось скачать вложение.',

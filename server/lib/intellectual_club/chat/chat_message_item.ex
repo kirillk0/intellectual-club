@@ -108,6 +108,14 @@ defmodule IntellectualClub.Chat.ChatMessageItem do
   actions do
     defaults([:read])
 
+    read :for_step_deletion do
+      public?(false)
+      pagination(keyset?: true, required?: false)
+      # Receipts point to calls in the same step. Stream all referencing items
+      # first so even an immediate self-FK remains valid between batch deletes.
+      prepare(build(sort: [tool_call_item_id: :asc_nils_last, id: :asc]))
+    end
+
     destroy :destroy do
       primary?(true)
       require_atomic?(false)

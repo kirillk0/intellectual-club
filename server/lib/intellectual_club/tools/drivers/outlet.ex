@@ -10,6 +10,7 @@ defmodule IntellectualClub.Tools.Drivers.Outlet do
   @behaviour IntellectualClub.Tools.Driver
   @behaviour IntellectualClub.BackgroundTasks.Adapter
 
+  alias IntellectualClub.Accounts.User
   alias IntellectualClub.BackgroundTasks
   alias IntellectualClub.BackgroundTasks.BackgroundTask
   alias IntellectualClub.Outlets.Runtime
@@ -17,6 +18,8 @@ defmodule IntellectualClub.Tools.Drivers.Outlet do
   alias IntellectualClub.Tools.ExecutionContext
   alias IntellectualClub.Tools.ExecutionResult
   alias IntellectualClub.Tools.ToolInstance
+
+  require Ash.Query
 
   @background_progress_page_max_bytes 48_000
 
@@ -290,7 +293,8 @@ defmodule IntellectualClub.Tools.Drivers.Outlet do
           :keep
 
         {:ok, identity} ->
-          with :ok <- ensure_runner_session(task, identity),
+          with {:ok, task} <- current_active_runner_task(task, tool_instance),
+               :ok <- ensure_runner_session(task, identity),
                {:ok, task} <- bind_runner_session(task, identity) do
             if task.cancel_requested == true do
               case cancel_on_runner(task, tool_instance) do
@@ -309,8 +313,7 @@ defmodule IntellectualClub.Tools.Drivers.Outlet do
             else
               execution_context = BackgroundTasks.execution_context(task)
 
-              start_acknowledged? =
-                persisted_runner_ref_value(task.runner_ref, "start_acknowledged") == "true"
+              start_acknowledged? = start_acknowledged?(task)
 
               dispatch_result =
                 if start_acknowledged? do
@@ -355,6 +358,9 @@ defmodule IntellectualClub.Tools.Drivers.Outlet do
               end
             end
           else
+            :stale ->
+              :keep
+
             {:error, :outlet_runner_restarted} ->
               {:failed, outlet_runner_restarted_error()}
 
@@ -374,6 +380,24 @@ defmodule IntellectualClub.Tools.Drivers.Outlet do
     else
       :ok
     end
+  end
+
+  @doc false
+  def cancel_deleted_background(%BackgroundTask{} = task) do
+    # The expected runner is checked at enqueue and on session replacement. Its
+    # reply (including a completion that beat cancellation) has no owner now.
+    with true <- runner_session_bound?(task) and is_integer(task.tool_instance_id),
+         {:ok, %ToolInstance{} = instance} <-
+           ToolInstance
+           |> Ash.Query.filter(id == ^task.tool_instance_id)
+           |> Ash.Query.select([:id, :config])
+           |> Ash.read_one(actor: %User{id: task.owner_id}) do
+      # No execution context: a control call for a deleted task must not grant
+      # file or secret access. Cancellation addresses the runner job by UUID.
+      _ = dispatch_background_cancel(task, instance, nil)
+    end
+
+    :ok
   end
 
   defp cancel_bound_background(%BackgroundTask{} = task) do
@@ -475,7 +499,36 @@ defmodule IntellectualClub.Tools.Drivers.Outlet do
     end
   end
 
+  # Neither a delayed status reply nor a recovery scan authorizes a new start.
+  # Check the owned row before binding or replaying, without locking across runner I/O.
+  defp current_active_runner_task(task, tool_instance) do
+    with {:ok, %BackgroundTask{} = current} <-
+           Ash.get(BackgroundTask, task.id,
+             actor: %User{id: task.owner_id},
+             not_found_error?: false
+           ),
+         true <- current.adapter == "outlet" and current.tool_instance_id == tool_instance.id,
+         true <-
+           current.status in [:queued, :running] and
+             current.cancel_requested == task.cancel_requested,
+         true <- persisted_runner_ref(current.runner_ref) == persisted_runner_ref(task.runner_ref) do
+      {:ok, current}
+    else
+      _ -> :stale
+    end
+  end
+
   defp replay_unacknowledged_start(task, tool_instance, identity, cursor) do
+    with {:ok, %{cancel_requested: false} = current} <-
+           current_active_runner_task(task, tool_instance),
+         false <- start_acknowledged?(current) do
+      replay_start_snapshot(current, tool_instance, identity, cursor)
+    else
+      _ -> :default
+    end
+  end
+
+  defp replay_start_snapshot(task, tool_instance, identity, cursor) do
     execution_context = BackgroundTasks.execution_context(task)
 
     case dispatch_background_start(
@@ -512,17 +565,21 @@ defmodule IntellectualClub.Tools.Drivers.Outlet do
     end
   end
 
+  defp dispatch_background_cancel(task, tool_instance, execution_context) do
+    Runtime.background_control_and_wait(
+      tool_instance,
+      "background_cancel",
+      task.id,
+      nil,
+      %{},
+      "0",
+      execution_context,
+      persisted_runner_ref(task.runner_ref)
+    )
+  end
+
   defp cancel_on_runner(%BackgroundTask{} = task, %ToolInstance{} = tool_instance) do
-    case Runtime.background_control_and_wait(
-           tool_instance,
-           "background_cancel",
-           task.id,
-           nil,
-           %{},
-           "0",
-           BackgroundTasks.execution_context(task),
-           persisted_runner_ref(task.runner_ref)
-         ) do
+    case dispatch_background_cancel(task, tool_instance, BackgroundTasks.execution_context(task)) do
       {:ok, result} ->
         with {:ok, snapshot} <- normalize_background_snapshot(result, task.id, "0") do
           case snapshot_value(snapshot, "status") do

@@ -1,6 +1,7 @@
 defmodule IntellectualClub.Generation.SupervisorTest do
   use IntellectualClub.DataCase, async: false
 
+  import IntellectualClub.Chat.ForkFixtures, only: [create_legacy_fork!: 2, force_update!: 3]
   import IntellectualClub.Test.GenerationRuntime
 
   alias IntellectualClub.BackgroundTasks.BackgroundTask
@@ -50,6 +51,35 @@ defmodule IntellectualClub.Generation.SupervisorTest do
 
       for generation <- [second, second_child, second_grandchild],
           do: assert_canceled!(actor, generation)
+    end
+
+    test "canceling a message or chat preserves another owner's generation in a legacy subchat" do
+      %{user: actor} = user_fixture()
+      %{user: recipient} = user_fixture()
+      parent = start_blocking_generation!(actor, create_empty_chat!(actor), "Parent")
+
+      legacy = create_legacy_fork!(actor, parent)
+      foreign_chat = force_update!(actor, legacy, owner_id: recipient.id)
+      owned = create_generating_message!(actor, child_chat!(actor, parent, :spawn))
+
+      # The later follow-up has its own caller, which may already have stopped at cleanup time.
+      followup = create_tool_call_anchor!(actor, chat: parent.chat, message: [status: :canceled])
+
+      foreign =
+        create_generating_message!(recipient, foreign_chat,
+          source_tool_call_item_id: followup.item.id
+        )
+
+      assert :ok =
+               GenerationSupervisor.cancel_generation(parent.message.id,
+                 include_background_tasks?: true
+               )
+
+      assert Ash.get!(ChatMessage, owned.id, actor: actor).status == :canceled
+
+      assert :ok = GenerationSupervisor.cancel_generation(followup.message.id)
+      assert :ok = GenerationSupervisor.cancel_for_chat(parent.chat.id)
+      assert Ash.get!(ChatMessage, foreign.id, actor: recipient).status == :generating
     end
 
     test "canceling a message finds a child through its originating tool call" do

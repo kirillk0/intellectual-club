@@ -836,7 +836,7 @@ defmodule IntellectualClub.Generation.Supervisor do
       chat_id when is_integer(chat_id) ->
         Chat
         |> Ash.Query.filter(
-          parent_chat_id == ^chat_id and subagent == true and
+          parent_chat_id == ^chat_id and subagent == true and owner_id == parent_chat.owner_id and
             (parent_message_id == ^message_id or
                parent_tool_call_item.chat_message_step.chat_message_id == ^message_id)
         )
@@ -919,7 +919,8 @@ defmodule IntellectualClub.Generation.Supervisor do
           allowed_chat_ids =
             Chat
             |> Ash.Query.filter(
-              id in ^candidate_chat_ids and parent_chat_id == ^parent_chat_id and subagent == true
+              id in ^candidate_chat_ids and parent_chat_id == ^parent_chat_id and subagent == true and
+                owner_id == parent_chat.owner_id
             )
             |> Ash.Query.select([:id])
             |> Ash.read!(authorize?: false)
@@ -1043,7 +1044,9 @@ defmodule IntellectualClub.Generation.Supervisor do
     else
       child_ids =
         Chat
-        |> Ash.Query.filter(parent_chat_id in ^parent_ids and subagent == true)
+        |> Ash.Query.filter(
+          parent_chat_id in ^parent_ids and subagent == true and owner_id == parent_chat.owner_id
+        )
         |> Ash.Query.select([:id])
         |> Ash.read!(authorize?: false)
         |> Enum.map(& &1.id)

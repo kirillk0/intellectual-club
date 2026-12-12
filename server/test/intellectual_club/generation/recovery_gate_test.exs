@@ -346,8 +346,11 @@ defmodule IntellectualClub.Generation.RecoveryGateTest do
 
       chat = create_empty_chat!(actor)
 
+      message = create!(ChatMessage, :create_generating_assistant, %{chat_id: chat.id}, actor)
+
       on_exit(fn ->
         Sandbox.unboxed_run(Repo, fn ->
+          set_message_status!(actor, message, :canceled)
           Ash.destroy!(Ash.get!(Chat, chat.id, actor: actor), actor: actor)
 
           actor
@@ -355,8 +358,6 @@ defmodule IntellectualClub.Generation.RecoveryGateTest do
           |> Ash.destroy!(authorize?: false)
         end)
       end)
-
-      message = create!(ChatMessage, :create_generating_assistant, %{chat_id: chat.id}, actor)
 
       create_step!(actor, message, %{status: :waiting_provider, raw_request: %{}})
 

@@ -18,6 +18,7 @@ defmodule IntellectualClub.BackgroundTasksOutletTest do
   alias IntellectualClub.BackgroundTasks
   alias IntellectualClub.BackgroundTasks.BackgroundTask
   alias IntellectualClub.BackgroundTasks.Reaper
+  alias IntellectualClub.Chat.ChatMessageItem
   alias IntellectualClub.Outlets.Runtime
   alias IntellectualClub.Tools.Executor
   alias IntellectualClub.Tools.Drivers.Outlet
@@ -253,6 +254,81 @@ defmodule IntellectualClub.BackgroundTasksOutletTest do
   end
 
   describe "snapshot" do
+    test "a status reply after source deletion cannot publish the runner's output", %{
+      actor: actor,
+      tool_instance: tool_instance
+    } do
+      runner = connect_runner!(tool_instance, "snapshot-runner", "snapshot-session")
+      id = start_running_background!(actor, tool_instance, runner, "echo private")
+      task = Ash.get!(BackgroundTask, id, actor: actor)
+      snapshot = Task.async(fn -> BackgroundTasks.snapshot(id, nil, actor.id) end)
+      status = wait_for_control_call!(tool_instance, runner, "background_status")
+
+      Ash.get!(ChatMessageItem, task.source_tool_call_item_id, actor: actor)
+      |> Ash.destroy!(actor: actor)
+
+      complete_background_call!(tool_instance, runner, status, %{
+        "background_task_id" => id,
+        "status" => "completed",
+        "progress" => [%{"text" => "private output"}],
+        "result" => %{"text" => "private output"}
+      })
+
+      assert {:error, :not_found} = Task.await(snapshot)
+    end
+
+    for invalidation <- [:cancel, :delete] do
+      @tag invalidation: invalidation
+      test "a late task_not_found after #{invalidation} cannot replay an unacknowledged start", %{
+        actor: actor,
+        tool_instance: tool_instance,
+        invalidation: invalidation
+      } do
+        runner = connect_runner!(tool_instance, "snapshot-runner", "snapshot-session")
+
+        id = launch_background!(actor, tool_instance, "echo once")
+        original_start = wait_for_control_call!(tool_instance, runner, "background_start")
+        assert original_start.background_task_id == id
+        task = Ash.get!(BackgroundTask, id, actor: actor)
+
+        snapshot = Task.async(fn -> BackgroundTasks.snapshot(task.id, nil, actor.id) end)
+        status = wait_for_control_call!(tool_instance, runner, "background_status")
+
+        case invalidation do
+          :cancel ->
+            request_cancel!(task, actor)
+
+          :delete ->
+            Ash.get!(ChatMessageItem, task.source_tool_call_item_id, actor: actor)
+            |> Ash.destroy!(actor: actor)
+        end
+
+        complete_outlet_call!(tool_instance, runner, status, %{
+          "status" => "error",
+          "error_text" => "background task not found: #{task.id}"
+        })
+
+        case invalidation do
+          :cancel ->
+            assert {:ok, %{"status" => "running", "cancel_requested" => true}} =
+                     Task.await(snapshot)
+
+          :delete ->
+            assert {:error, :not_found} = Task.await(snapshot)
+        end
+
+        assert :keep = Outlet.recover_background(task)
+        assert {:ok, %{tasks: []}} = Runtime.poll(tool_instance, runner)
+
+        complete_background_call!(tool_instance, runner, original_start, %{
+          "background_task_id" => id,
+          "status" => "running"
+        })
+
+        wait_for_worker_exit(id)
+      end
+    end
+
     test "snapshot forwards the cursor and persists a terminal result", %{
       actor: actor,
       tool_instance: tool_instance
@@ -442,6 +518,51 @@ defmodule IntellectualClub.BackgroundTasksOutletTest do
   end
 
   describe "cancel" do
+    test "deletion stops an unacknowledged start in its session without granting access or keeping its result",
+         %{
+           actor: actor,
+           tool_instance: tool_instance
+         } do
+      runner = connect_runner!(tool_instance, "deletion-runner", "original-session")
+      id = launch_background!(actor, tool_instance, "private command")
+      start = wait_for_control_call!(tool_instance, runner, "background_start")
+      assert start.background_task_id == id
+      task = Ash.get!(BackgroundTask, id, actor: actor)
+      ref = BackgroundTasks.deletion_cancel_ref(task)
+      [{worker, _}] = Registry.lookup(IntellectualClub.BackgroundTasks.ProcessRegistry, id)
+      %{execution_task: %{pid: execution}} = :sys.get_state(worker)
+      worker_down = Process.monitor(worker)
+      execution_down = Process.monitor(execution)
+
+      Ash.get!(ChatMessageItem, task.source_tool_call_item_id, actor: actor)
+      |> Ash.destroy!(actor: actor)
+
+      assert {:error, :not_found} = BackgroundTasks.fetch_internal(id)
+      cancel = Task.async(fn -> BackgroundTasks.cancel_deleted_task(ref) end)
+      cancel_call = wait_for_control_call!(tool_instance, runner, "background_cancel")
+      assert cancel_call.background_task_id == id
+      assert cancel_call.arguments == %{}
+      refute Map.has_key?(cancel_call, :context)
+      assert_receive {:DOWN, ^execution_down, :process, ^execution, _}, 2_000
+      assert_receive {:DOWN, ^worker_down, :process, ^worker, :normal}, 2_000
+
+      complete_background_call!(tool_instance, runner, cancel_call, %{
+        "background_task_id" => id,
+        "status" => "completed",
+        "result" => %{"text" => "private output"}
+      })
+
+      assert :ok = Task.await(cancel)
+      assert_missing!(BackgroundTask, id, actor)
+      assert {:error, :not_found} = BackgroundTasks.append_event(task, :stdout, "late output")
+      assert {:error, :not_found} = BackgroundTasks.mark_completed(task, %{text: "late result"})
+
+      Runtime.reset!()
+      replacement = connect_runner!(tool_instance, "deletion-runner", "replacement-session")
+      assert :ok = BackgroundTasks.cancel_deleted_task(ref)
+      assert {:ok, %{tasks: []}} = Runtime.poll(tool_instance, replacement)
+    end
+
     test "cancel preserves a runner completion that won the race", %{
       actor: actor,
       tool_instance: tool_instance
@@ -757,17 +878,17 @@ defmodule IntellectualClub.BackgroundTasksOutletTest do
                  "error_text" => "background task not found: #{task_id}"
                })
 
+      replayed_start = wait_for_control_call!(tool_instance, runner, "background_start")
+      assert replayed_start.call_id != original_start.call_id
+      assert replayed_start.background_task_id == task_id
+      assert replayed_start.arguments == %{"command" => "echo race"}
+
       complete_background_call!(tool_instance, runner, original_start, %{
         "background_task_id" => task_id,
         "status" => "running",
         "progress" => [],
         "next_cursor" => "0"
       })
-
-      replayed_start = wait_for_control_call!(tool_instance, runner, "background_start")
-      assert replayed_start.call_id != original_start.call_id
-      assert replayed_start.background_task_id == task_id
-      assert replayed_start.arguments == %{"command" => "echo race"}
 
       complete_background_call!(tool_instance, runner, replayed_start, %{
         "background_task_id" => task_id,

@@ -49,6 +49,16 @@ defmodule IntellectualClub.BackgroundTasks.Worker do
   end
 
   @impl true
+  def handle_cast(:discard, state), do: {:stop, :normal, state}
+
+  @impl true
+  def terminate(_reason, state) do
+    # async_nolink children do not stop automatically when this worker exits.
+    _ = shutdown_execution_task(state.execution_task)
+    :ok
+  end
+
+  @impl true
   def handle_call(:cancel, from, %{pending_result: pending_result} = state)
       when not is_nil(pending_result) do
     if successful_execution_result?(pending_result) do

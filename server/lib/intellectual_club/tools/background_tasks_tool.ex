@@ -296,7 +296,7 @@ defmodule IntellectualClub.Tools.BackgroundTasksTool do
        when is_binary(task_id) and is_integer(parent_chat_id) do
     case Ash.get(BackgroundTask, task_id, actor: actor) do
       {:ok, %BackgroundTask{} = task}
-      when is_nil(task.source_chat_id) or task.source_chat_id == parent_chat_id ->
+      when task.source_chat_id == parent_chat_id ->
         {:ok, task}
 
       _other ->
@@ -378,7 +378,7 @@ defmodule IntellectualClub.Tools.BackgroundTasksTool do
           {:ok, tasks} ->
             valid_tasks =
               Enum.filter(tasks, fn task ->
-                is_nil(task.source_chat_id) or task.source_chat_id == parent_chat_id
+                task.source_chat_id == parent_chat_id
               end)
 
             if length(valid_tasks) != length(task_ids) do

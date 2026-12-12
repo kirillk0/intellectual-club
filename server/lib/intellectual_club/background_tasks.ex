@@ -23,6 +23,7 @@ defmodule IntellectualClub.BackgroundTasks do
   alias IntellectualClub.Outlets.Runtime, as: OutletRuntime
   alias IntellectualClub.Repo
   alias IntellectualClub.Secrets.DriverSecrets
+  alias IntellectualClub.Tools.Drivers.{Outlet, Ssh}
   alias IntellectualClub.Tools.ExecutionContext
   alias IntellectualClub.Tools.ExecutionResult
   alias IntellectualClub.Tools.ToolInstance
@@ -95,9 +96,12 @@ defmodule IntellectualClub.BackgroundTasks do
       when is_binary(task_id) and is_integer(owner_id) and owner_id > 0 do
     actor = actor(owner_id)
 
-    with {:ok, %BackgroundTask{} = task} <- fetch_owned(task_id, actor),
+    # A runner can reply after the source was deleted. Never publish its output
+    # using the envelope we read before the external call.
+    with {:ok, task} <- fetch_owned(task_id, actor),
+         adapter_snapshot = reconcile_adapter_snapshot(task, cursor),
+         {:ok, task} <- fetch_owned(task_id, actor),
          {:ok, events, has_more_progress?} <- list_events(task.id, cursor, actor) do
-      {task, adapter_snapshot} = reconcile_adapter_snapshot(task, cursor)
       base = snapshot_map(task, cursor, events, has_more_progress?)
       {:ok, merge_adapter_snapshot(base, adapter_snapshot)}
     end
@@ -232,6 +236,41 @@ defmodule IntellectualClub.BackgroundTasks do
   end
 
   def cancel_for_lifecycle_message_async(_message_id), do: :ok
+
+  @doc "Builds a payload-free cancellation reference while deletion holds the task lock."
+  @spec deletion_cancel_ref(BackgroundTask.t()) :: BackgroundTask.t()
+  def deletion_cancel_ref(%BackgroundTask{} = task) do
+    %BackgroundTask{
+      id: task.id,
+      adapter: task.adapter,
+      owner_id: task.owner_id,
+      tool_instance_id: task.tool_instance_id,
+      target_chat_id: task.target_chat_id,
+      source_tool_call_item_id: task.source_tool_call_item_id,
+      runner_ref:
+        Map.take(
+          task.runner_ref || %{},
+          ~w(runner_id runner_session_id fork_message_id
+          fork_generation_message_id spawn_prompt_message_id spawn_message_id spawn_generation_message_id)
+        )
+    }
+  end
+
+  @doc "Best-effort cancellation after committed deletion; never recreate the envelope."
+  @spec cancel_deleted_task(BackgroundTask.t()) :: :ok
+  def cancel_deleted_task(%BackgroundTask{} = ref) do
+    # SSH registers the channel closer on the execution process we are about to stop.
+    if ref.adapter == "ssh", do: Ssh.cancel_background_command(ref.id)
+    TaskSupervisor.discard_task(ref.id)
+
+    case ref.adapter do
+      "outlet" -> Outlet.cancel_deleted_background(ref)
+      legacy when legacy in ["fork", "spawn"] -> cancel_adapter(ref)
+      _other -> :ok
+    end
+
+    :ok
+  end
 
   @doc "Returns an owned task record for adapter integrations."
   @spec get(Ecto.UUID.t(), pos_integer()) :: {:ok, BackgroundTask.t()} | {:error, :not_found}
@@ -537,7 +576,7 @@ defmodule IntellectualClub.BackgroundTasks do
 
   @doc false
   def fetch_internal(task_id) when is_binary(task_id) do
-    case Ash.get(BackgroundTask, task_id, authorize?: false) do
+    case Ash.get(BackgroundTask, task_id, authorize?: false, not_found_error?: false) do
       {:ok, %BackgroundTask{} = task} -> {:ok, task}
       {:ok, nil} -> {:error, :not_found}
       {:error, reason} -> {:error, reason}
@@ -1187,42 +1226,21 @@ defmodule IntellectualClub.BackgroundTasks do
 
   defp snapshot_result(%BackgroundTask{result: result}), do: result
 
-  defp reconcile_adapter_snapshot(%BackgroundTask{status: status} = task, cursor)
-       when status in @terminal_statuses do
-    with {:ok, module} <- AdapterRegistry.fetch(task.adapter),
-         true <- function_exported?(module, :snapshot_background, 2),
-         {:ok, %{} = extra} <-
-           apply(module, :snapshot_background, [task, normalize_cursor(cursor)]) do
-      extra =
-        extra
-        |> normalize_json()
-        |> adapter_snapshot_view()
-
-      {task, extra}
-    else
-      _other -> {task, %{}}
-    end
-  rescue
-    _exception -> {task, %{}}
-  catch
-    _kind, _reason -> {task, %{}}
-  end
-
   defp reconcile_adapter_snapshot(task, cursor) do
     with {:ok, module} <- AdapterRegistry.fetch(task.adapter),
          true <- function_exported?(module, :snapshot_background, 2),
          {:ok, %{} = extra} <-
            apply(module, :snapshot_background, [task, normalize_cursor(cursor)]) do
       extra = normalize_json(extra)
-      persist_adapter_snapshot(task, extra)
-      {refreshed_task(task), adapter_snapshot_view(extra)}
+      unless task.status in @terminal_statuses, do: persist_adapter_snapshot(task, extra)
+      adapter_snapshot_view(extra)
     else
-      _other -> {task, %{}}
+      _other -> %{}
     end
   rescue
-    _exception -> {task, %{}}
+    _exception -> %{}
   catch
-    _kind, _reason -> {task, %{}}
+    _kind, _reason -> %{}
   end
 
   defp merge_adapter_snapshot(base, extra) when is_map(base) and is_map(extra) do
@@ -1289,13 +1307,6 @@ defmodule IntellectualClub.BackgroundTasks do
 
       _other ->
         task
-    end
-  end
-
-  defp refreshed_task(task) do
-    case fetch_internal(task.id) do
-      {:ok, refreshed} -> refreshed
-      _other -> task
     end
   end
 

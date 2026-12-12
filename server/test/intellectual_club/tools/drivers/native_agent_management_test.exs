@@ -1319,11 +1319,13 @@ defmodule IntellectualClub.Tools.Drivers.NativeAgentManagementTest do
       own = create_test_task!(actor, :completed, chat.id)
       cross_chat = create_test_task!(actor, :completed, other_chat.id)
       foreign = create_test_task!(other, :completed)
+      detached = create_test_task!(actor, :completed)
 
       for bad_id <- [
             TaskRef.format_task(Ash.UUID.generate()),
             TaskRef.format_task(foreign.id),
             TaskRef.format_task(cross_chat.id),
+            TaskRef.format_task(detached.id),
             "chat:#{other_chat.id}"
           ],
           wait_mode <- ["all", "any"] do

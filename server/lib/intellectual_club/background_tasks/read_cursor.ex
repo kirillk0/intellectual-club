@@ -91,6 +91,26 @@ defmodule IntellectualClub.BackgroundTasks.ReadCursor do
     end
   end
 
+  @doc "Drops buffered output for deleted task IDs, including cursors in other parent chats."
+  @spec delete_tasks([Ecto.UUID.t()]) :: :ok
+  def delete_tasks([]), do: :ok
+
+  def delete_tasks(ids) when is_list(ids) do
+    case :ets.whereis(@table) do
+      :undefined ->
+        :ok
+
+      table ->
+        ids = Map.from_keys(ids, true)
+
+        :ets.select_delete(table, [
+          {{{:bg_task, :_, :"$1"}, :_}, [{:is_map_key, :"$1", {:const, ids}}], [true]}
+        ])
+
+        :ok
+    end
+  end
+
   @doc "Deletes a single cursor entry."
   @spec delete(term()) :: :ok
   def delete(key) do

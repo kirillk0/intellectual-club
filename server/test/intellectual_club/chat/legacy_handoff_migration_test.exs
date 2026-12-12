@@ -8,6 +8,11 @@ Code.require_file(
   __DIR__
 )
 
+Code.require_file(
+  "../../../priv/repo/migrations/20261211174332_cascade_owned_background_tasks.exs",
+  __DIR__
+)
+
 defmodule IntellectualClub.Chat.LegacyHandoffMigrationTest do
   use IntellectualClub.DataCase, async: false
 
@@ -22,17 +27,18 @@ defmodule IntellectualClub.Chat.LegacyHandoffMigrationTest do
     QueuedMessage
   }
 
-  alias IntellectualClub.Repo.Migrations.CascadeOwnedChatHistory
+  alias IntellectualClub.Repo.Migrations.{CascadeOwnedBackgroundTasks, CascadeOwnedChatHistory}
   alias IntellectualClub.Repo.Migrations.MergeLegacyHandoffFamilies, as: Migration
 
   setup do
     # The historical migrator inspects the actual FK catalog and accepts legacy
     # owner mismatches. Restore its single-column trace FKs inside the sandbox.
-    assert :ok =
-             Ecto.Migrator.down(Repo, 20_261_121_091_825, CascadeOwnedChatHistory,
-               log: false,
-               migration_lock: false
-             )
+    for {version, migration} <- [
+          {20_261_211_174_332, CascadeOwnedBackgroundTasks},
+          {20_261_121_091_825, CascadeOwnedChatHistory}
+        ] do
+      assert :ok = Ecto.Migrator.down(Repo, version, migration, log: false, migration_lock: false)
+    end
 
     %{user: actor} = user_fixture()
     %{user: background_actor} = user_fixture()

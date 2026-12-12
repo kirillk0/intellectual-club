@@ -203,7 +203,7 @@ defmodule IntellectualClub.Chat.ChatMessageStep do
 
       change(
         {IntellectualClub.Chat.Changes.CascadeDestroyInCleanup,
-         relationship: :items, after_action?: false}
+         relationship: :items, read_action: :for_step_deletion, after_action?: false}
       )
 
       change(

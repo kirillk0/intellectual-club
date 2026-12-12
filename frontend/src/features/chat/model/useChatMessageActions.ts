@@ -344,7 +344,7 @@ export function useChatMessageActions(params: Params) {
     if (params.readOnly.value) return 'Shared chats are read-only';
     if (historyReadOnly.value) return translate('Linked fork history is read-only. Send a follow-up instead.');
     if (!msg.id) return 'Message is not saved yet';
-    if (msg.status === 'generating') return 'Cannot delete while generating';
+    if (msg.status === 'generating') return translate('Stop generation before deleting this history.');
     if (deletingMessageId.value === msg.id) return 'Deleting…';
     return 'Delete';
   };
@@ -367,7 +367,7 @@ export function useChatMessageActions(params: Params) {
       replaceBranch(payload.branch);
     } catch (error) {
       console.error(error);
-      alert('Failed to delete the message.');
+      alert(translate(errorMessage(error, 'Failed to delete the message.')));
     } finally {
       if (deletingMessageId.value === msg.id) deletingMessageId.value = null;
     }

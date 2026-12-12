@@ -877,23 +877,16 @@ defmodule IntellectualClub.Chat.Subagent do
     tool_call_item_ids = tool_call_item_ids_for_message(parent_message_id)
 
     messages =
-      if tool_call_item_ids == [] do
-        ChatMessage
-        |> Ash.Query.filter(
-          lifecycle_parent_message_id == ^parent_message_id and status == :generating
-        )
-        |> Ash.Query.select([:id, :owner_id])
-        |> Ash.read!(authorize?: false)
-      else
-        ChatMessage
-        |> Ash.Query.filter(
-          status == :generating and
-            (lifecycle_parent_message_id == ^parent_message_id or
-               source_tool_call_item_id in ^tool_call_item_ids)
-        )
-        |> Ash.Query.select([:id, :owner_id])
-        |> Ash.read!(authorize?: false)
-      end
+      ChatMessage
+      |> Ash.Query.filter(
+        status == :generating and
+          ((lifecycle_parent_message_id == ^parent_message_id and
+              owner_id == lifecycle_parent_message.owner_id) or
+             (source_tool_call_item_id in ^tool_call_item_ids and
+                owner_id == source_tool_call_item.owner_id))
+      )
+      |> Ash.Query.select([:id, :owner_id])
+      |> Ash.read!(authorize?: false)
 
     Enum.each(messages, fn msg ->
       cancel_reference_generation(%{generation_message_id: msg.id}, %User{id: msg.owner_id})
@@ -962,20 +955,27 @@ defmodule IntellectualClub.Chat.Subagent do
           |> Enum.filter(&is_integer/1)
           |> Enum.uniq()
 
-        active_parent_ids =
+        parents =
           if parent_ids == [] do
-            MapSet.new()
+            %{}
           else
             ChatMessage
-            |> Ash.Query.filter(id in ^parent_ids and status == :generating)
-            |> Ash.Query.select([:id])
+            |> Ash.Query.filter(id in ^parent_ids)
+            |> Ash.Query.select([:id, :owner_id, :status])
             |> Ash.read!(authorize?: false)
-            |> MapSet.new(& &1.id)
+            |> Map.new(&{&1.id, &1})
           end
 
         Enum.each(resolved, fn {msg, parent_id} ->
-          if msg.lifecycle_cancel_requested == true or
-               not (is_integer(parent_id) and MapSet.member?(active_parent_ids, parent_id)) do
+          # A missing parent leaves an orphan; a foreign legacy parent has no
+          # authority to stop this owner's generation.
+          inactive_parent? =
+            case Map.get(parents, parent_id) do
+              nil -> true
+              parent -> parent.owner_id == msg.owner_id and parent.status != :generating
+            end
+
+          if msg.lifecycle_cancel_requested == true or inactive_parent? do
             cancel_reference_generation(%{generation_message_id: msg.id}, %User{id: msg.owner_id})
           end
         end)

@@ -226,6 +226,9 @@ defmodule IntellectualClubWeb.Bff.ChatMessagesController do
             |> put_status(:unprocessable_entity)
             |> json(%{error: "Message generation is already running."})
 
+          {:error, %Ash.Error.Invalid{errors: [%Ash.Error.Changes.InvalidChanges{} = error]}} ->
+            ChatAccess.render_error(conn, {:validation, Exception.message(error)})
+
           {:error, reason} ->
             conn
             |> put_status(:unprocessable_entity)
@@ -295,6 +298,9 @@ defmodule IntellectualClubWeb.Bff.ChatMessagesController do
             |> put_status(:unprocessable_entity)
             |> json(%{error: "Message generation is already running."})
 
+          {:error, %Ash.Error.Invalid{errors: [%Ash.Error.Changes.InvalidChanges{} = error]}} ->
+            ChatAccess.render_error(conn, {:validation, Exception.message(error)})
+
           {:error, reason} ->
             conn
             |> put_status(:unprocessable_entity)
@@ -323,6 +329,9 @@ defmodule IntellectualClubWeb.Bff.ChatMessagesController do
             json(conn, %{
               branch: serialize_branch(messages, branch_meta_by_id, actor)
             })
+
+          {:error, %Ash.Error.Invalid{errors: [%Ash.Error.Changes.InvalidChanges{} = error]}} ->
+            ChatAccess.render_error(conn, {:validation, Exception.message(error)})
 
           {:error, reason} ->
             conn

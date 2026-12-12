@@ -2,6 +2,7 @@ defmodule IntellectualClub.BackgroundTasksWorkerTest do
   use IntellectualClub.DataCase, async: true
 
   alias IntellectualClub.BackgroundTasks
+  alias IntellectualClub.BackgroundTasks.BackgroundTask
   alias IntellectualClub.BackgroundTasks.Supervisor, as: TaskSupervisor
   alias IntellectualClub.BackgroundTasks.Worker
   alias IntellectualClub.Chat.ChatMessage
@@ -84,6 +85,37 @@ defmodule IntellectualClub.BackgroundTasksWorkerTest do
 
     assert_receive {:second_persist, {:stop, :normal, %Worker{pending_result: nil}}}, 1_000
     assert {:ok, %{status: :canceled}} = BackgroundTasks.fetch_internal(task.id)
+  end
+
+  test "deleted SSH tasks close the registered channel and discard pending result persistence" do
+    %{user: actor} = user_fixture()
+    source = create_tool_call_anchor!(actor)
+
+    task =
+      create_background_task!(actor,
+        generation: source.message,
+        status: :running,
+        source_step_id: source.step.id,
+        source_tool_call_item_id: source.item.id
+      )
+
+    ref = BackgroundTasks.deletion_cancel_ref(task)
+    test_pid = self()
+
+    assert :ok =
+             Ssh.register_background_cancel_ref(task.id, :connection, 3, fn _ ->
+               send(test_pid, :closed)
+             end)
+
+    Ash.destroy!(source.item, actor: actor)
+    assert_missing!(BackgroundTask, task.id, actor)
+    assert :ok = BackgroundTasks.cancel_deleted_task(ref)
+    assert_receive :closed
+
+    state = %Worker{task_id: task.id, task: task, pending_result: {:ok, %{text: "late result"}}}
+
+    assert {:stop, :normal, %Worker{pending_result: nil}} =
+             Worker.handle_info(:persist_result, state)
   end
 
   test "reconciliation errors cancel the adapter runtime before failing the task" do

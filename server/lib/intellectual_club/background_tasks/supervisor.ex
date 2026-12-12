@@ -30,6 +30,14 @@ defmodule IntellectualClub.BackgroundTasks.Supervisor do
     end
   end
 
+  @doc false
+  def discard_task(task_id) when is_binary(task_id) do
+    GenServer.cast(
+      {:via, Registry, {IntellectualClub.BackgroundTasks.ProcessRegistry, task_id}},
+      :discard
+    )
+  end
+
   @spec cancel_task(Ecto.UUID.t()) :: :ok | {:error, term()} | :not_found
   def cancel_task(task_id) when is_binary(task_id) do
     case Registry.lookup(IntellectualClub.BackgroundTasks.ProcessRegistry, task_id) do

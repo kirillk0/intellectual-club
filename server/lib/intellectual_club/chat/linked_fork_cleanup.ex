@@ -11,7 +11,7 @@ defmodule IntellectualClub.Chat.LinkedForkCleanup do
 
   alias Ash.Changeset
   alias IntellectualClub.BackgroundTasks
-  alias IntellectualClub.BackgroundTasks.BackgroundTask
+  alias IntellectualClub.BackgroundTasks.{BackgroundTask, ReadCursor}
   alias IntellectualClub.Chat.{Chat, ChatMessage, ChatMessageStep, ChatUploadSession}
 
   alias IntellectualClub.Chat.LinkedForkCleanup.{
@@ -45,8 +45,20 @@ defmodule IntellectualClub.Chat.LinkedForkCleanup do
   @doc "Runs inside an existing transaction, before any mutation or row fence."
   def with_scope(scope, actor, fun) when is_function(fun, 1) do
     case LinkedForkCleanupLocks.prepare!(scope, actor) do
-      nil -> raise ArgumentError, "Cleanup target no longer exists"
-      plan -> Operation.run(plan, fun)
+      nil ->
+        raise ArgumentError, "Cleanup target no longer exists"
+
+      plan ->
+        if Enum.any?(plan.deleted.messages, fn {_id, message} -> message.status == :generating end) do
+          error =
+            Ash.Error.Changes.InvalidChanges.exception(
+              message: "Stop generation before deleting this history."
+            )
+
+          Ash.DataLayer.rollback(Chat, Ash.Error.to_error_class(error))
+        end
+
+        Operation.run(plan, fun)
     end
   end
 
@@ -190,25 +202,24 @@ defmodule IntellectualClub.Chat.LinkedForkCleanup do
         ]
       ]
 
+      # The owning FKs delete tasks and events. Capture only what is needed to
+      # stop pending work and clear unread cursors after the outer commit.
       tasks =
         BackgroundTask
         |> Ash.Query.filter(^task_filter)
+        |> Ash.Query.select([
+          :id,
+          :status,
+          :adapter,
+          :owner_id,
+          :tool_instance_id,
+          :runner_ref,
+          :source_tool_call_item_id,
+          :target_chat_id
+        ])
         |> Ash.Query.sort(id: :asc)
         |> Ash.Query.lock(:for_update)
         |> Ash.read!(actor: actor)
-
-      task_ids = Enum.map(tasks, & &1.id)
-
-      if task_ids != [] do
-        BackgroundTask
-        |> Ash.Query.filter(id in ^task_ids)
-        |> Ash.bulk_update!(
-          :detach_deleted_references,
-          %{chat_ids: chats, message_ids: messages, step_ids: steps, item_ids: items},
-          bulk_opts(actor)
-        )
-        |> ensure_bulk_success!()
-      end
 
       retained_cancel_message_ids =
         cond do
@@ -266,16 +277,20 @@ defmodule IntellectualClub.Chat.LinkedForkCleanup do
       worker_messages =
         plan.deleted.messages
         |> Map.values()
-        |> Enum.filter(
-          &(&1.status == :generating or is_pid(GenerationSupervisor.generation_worker_pid(&1.id)))
-        )
+        |> Enum.filter(&is_pid(GenerationSupervisor.generation_worker_pid(&1.id)))
         |> Enum.map(& &1.id)
         |> Enum.uniq()
 
       work = %{
         message_ids: worker_messages,
         retained_cancel_message_ids: retained_cancel_message_ids,
-        task_ids: tasks |> Enum.filter(&(&1.status in [:queued, :running])) |> Enum.map(& &1.id),
+        task_ids: Enum.map(tasks, & &1.id),
+        cancellations:
+          for(
+            task <- tasks,
+            task.status in [:queued, :running],
+            do: BackgroundTasks.deletion_cancel_ref(task)
+          ),
         upload_ids: Enum.map(uploads, & &1.external_id),
         file_hashes: MapSet.new()
       }
@@ -367,6 +382,8 @@ defmodule IntellectualClub.Chat.LinkedForkCleanup do
     # another operation after this one rolls back. Only this xid's commit allows
     # side effects; polling holds no row lock or open transaction.
     if TransactionOutcome.await_committed?(transaction_id, actor) do
+      ReadCursor.delete_tasks(work.task_ids)
+
       Enum.each(work.file_hashes, &GarbageCollector.request_collection/1)
 
       Enum.each(work.upload_ids, fn external_id ->
@@ -396,15 +413,7 @@ defmodule IntellectualClub.Chat.LinkedForkCleanup do
         end
       end)
 
-      Enum.each(work.task_ids, fn task_id ->
-        case BackgroundTasks.cancel(task_id, actor.id) do
-          {:ok, _snapshot} ->
-            :ok
-
-          {:error, reason} ->
-            Logger.warning("Linked fork task cancellation failed: #{inspect(reason)}")
-        end
-      end)
+      Enum.each(work.cancellations, &BackgroundTasks.cancel_deleted_task/1)
     end
   rescue
     error -> Logger.error("Linked fork cleanup commit check failed: #{Exception.message(error)}")

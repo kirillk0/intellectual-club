@@ -11,6 +11,38 @@ defmodule IntellectualClub.Chat.SubagentTest do
   alias IntellectualClub.Generation.Worker, as: GenerationWorker
   alias IntellectualClub.Tools.ExecutionContext
 
+  describe "lifecycle cancellation" do
+    test "foreign lifecycle and call links do not authorize cancellation, including on recovery" do
+      %{user: owner} = user_fixture()
+      %{user: other} = user_fixture()
+      source = create_tool_call_anchor!(owner)
+      child = create_subchat!(owner, source.chat, :spawn)
+
+      owned =
+        create_generating_message!(owner, child, lifecycle_parent_message_id: source.message.id)
+
+      foreign =
+        for link <- [
+              [lifecycle_parent_message_id: source.message.id],
+              [source_tool_call_item_id: source.item.id]
+            ] do
+          create_generating_message!(other, create_empty_chat!(other), link)
+        end
+
+      assert :ok = Subagent.cancel_for_lifecycle_message(source.message.id)
+
+      assert Ash.get!(ChatMessage, owned.id, actor: owner).status ==
+               :canceled
+
+      assert :ok = Subagent.reconcile_inactive_lifecycle_subchats()
+
+      for msg <- foreign do
+        assert Ash.get!(ChatMessage, msg.id, actor: other).status ==
+                 :generating
+      end
+    end
+  end
+
   describe "start_invocation/5" do
     test "start invocation commits the reference before provider start and cancels start failures" do
       test_process = self()

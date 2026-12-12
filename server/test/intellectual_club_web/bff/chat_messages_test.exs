@@ -15,6 +15,22 @@ defmodule IntellectualClubWeb.Bff.ChatMessagesTest do
   alias IntellectualClub.Files
   alias IntellectualClub.Llm.Providers.Responses.HistoryInput
 
+  describe "POST /api/bff/chat-messages/:id/delete" do
+    test "a generating message cannot be deleted", %{conn: conn} do
+      %{user: actor} = fixture = user_fixture()
+      chat = create_empty_chat!(actor)
+      generation = create_generating_message!(actor, chat)
+
+      assert %{"error" => "Stop generation before deleting this history."} =
+               conn
+               |> sign_in_conn(fixture)
+               |> post("/api/bff/chat-messages/#{generation.id}/delete", %{})
+               |> json_response(422)
+
+      assert Ash.get!(ChatMessage, generation.id, actor: actor).status == :generating
+    end
+  end
+
   describe "PATCH /api/bff/chat-messages/:id" do
     test "updates single answer content via legacy content field",
          %{
@@ -519,6 +535,28 @@ defmodule IntellectualClubWeb.Bff.ChatMessagesTest do
       assert preserved_step.id == step_1.id
       assert retried_step.sequence == 2
       assert retried_step.id != step_2.id
+    end
+
+    test "retry cannot remove the source step of a generating linked child", %{conn: conn} do
+      %{user: actor} = fixture = user_fixture()
+      chat = create_generation_chat!(actor)
+      {message, step} = create_retryable_assistant_message!(chat, actor, :done, "hello")
+      item = create_item!(actor, step, type: :tool_call)
+      child = create_linked_chat!(actor, %{chat: chat, message: message, step: step, item: item})
+      active = create_generating_message!(actor, child)
+
+      assert %{"error" => "Stop generation before deleting this history."} =
+               conn
+               |> sign_in_conn(fixture)
+               |> post(
+                 ~p"/api/bff/chat-messages/#{message.id}/steps/#{step.id}/retry-from-step",
+                 %{}
+               )
+               |> json_response(422)
+
+      assert Ash.get!(ChatMessageStep, step.id, actor: actor).id == step.id
+      assert Ash.get!(ChatMessage, message.id, actor: actor).status == :done
+      assert Ash.get!(ChatMessage, active.id, actor: actor).status == :generating
     end
 
     test "POST /api/bff/chat-messages/:message_id/steps/:step_id/retry-from-step rejects generating messages",

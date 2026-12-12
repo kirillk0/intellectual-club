@@ -641,6 +641,9 @@ defmodule IntellectualClub.Generation.LeaseTest do
         await_unleased!(unrelated.message.id)
 
         Sandbox.unboxed_run(Repo, fn ->
+          set_message_status!(actor, source.message, :canceled)
+          set_message_status!(actor, unrelated.message, :canceled)
+
           Chat
           |> Ash.Query.filter(owner_id == ^actor.id)
           |> Ash.Query.sort(id: :desc)

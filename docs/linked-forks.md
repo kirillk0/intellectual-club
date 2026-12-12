@@ -161,9 +161,14 @@ unanchored subchats attached to their parent chat. Ordinary chat copies survive
 deletion of the parent. A legacy subchat owned by another user moves to that
 owner's archive when its parent is deleted. The migration also restores
 previously orphaned subchats to their owners' archives with their history and
-nested subchats intact. Runtime work stops after the outer transaction commits.
-A rollback lets a surviving generation continue. Accounting ledger snapshots and
-background-task envelopes survive with live foreign keys cleared where needed.
+nested subchats intact. Stop any generation whose message would be deleted first;
+active messages in surviving branches do not block deletion. Pending runtime work
+is stopped best effort after the outer transaction commits, never on rollback.
+Deleting the source chat, message, step (including retry) or tool call deletes
+its background tasks and their output events in the same transaction. Deleting a
+referenced lifecycle message or target chat also removes its envelope. A deleted
+handle no longer serves results. Accounting ledger snapshots, unlike task
+payloads, survive with the affected live foreign keys cleared.
 New child statistics count only the child's own actual provider steps.
 
 Usage creation requires both the live usage user and its historical ID to match
@@ -182,7 +187,7 @@ Each of the three discovery passes uses frontier batches and visits each linked
 node once. After the initial `FOR NO KEY UPDATE` chat locks and the message
 locks, each chat scheduled for deletion is locked `FOR UPDATE`. This closes
 the window for new subchats to attach before final discovery. Step locks,
-usage and task updates follow. Growth requiring an earlier lock
+usage updates and task locks follow. Growth requiring an earlier lock
 fails closed rather than acquiring locks out of order.
 
 Nested destroys receive a capability valid only in the same process, transaction

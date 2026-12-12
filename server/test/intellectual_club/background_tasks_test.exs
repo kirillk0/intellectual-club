@@ -1,19 +1,144 @@
+Code.require_file(
+  "../../priv/repo/migrations/20261211174332_cascade_owned_background_tasks.exs",
+  __DIR__
+)
+
 defmodule IntellectualClub.BackgroundTasksTest do
   use IntellectualClub.DataCase, async: false
 
   import IntellectualClub.SubagentFixtures
 
   alias IntellectualClub.BackgroundTasks
-  alias IntellectualClub.BackgroundTasks.BackgroundTask
+  alias IntellectualClub.BackgroundTasks.{BackgroundTask, BackgroundTaskEvent}
+  alias IntellectualClub.BackgroundTasks.ReadCursor
   alias IntellectualClub.BackgroundTasks.Reaper
   alias IntellectualClub.BackgroundTasks.Supervisor, as: TaskSupervisor
   alias IntellectualClub.Generation.Lease
   alias IntellectualClub.Generation.Persistence
+  alias IntellectualClub.Repo.Migrations.CascadeOwnedBackgroundTasks
   alias IntellectualClub.Tools.Drivers.Ssh
   alias IntellectualClub.Tools.ExecutionContext
   alias IntellectualClub.Tools.ToolInstance
 
   require Ash.Query
+
+  describe "task history migration" do
+    test "purges detached tasks and their output but not tasks with an intact origin" do
+      version = 20_261_211_174_332
+      opts = [log: false, migration_lock: false]
+      assert :ok = Ecto.Migrator.down(Repo, version, CascadeOwnedBackgroundTasks, opts)
+      %{user: actor} = user_fixture()
+
+      examples =
+        for scope <- [:chat, :message, :step, :item, :lifecycle, :target, :keep] do
+          source = create_tool_call_anchor!(actor)
+
+          {attrs, delete} =
+            case scope do
+              :chat ->
+                {%{}, {"chats", source.chat.id}}
+
+              :message ->
+                Repo.query!("UPDATE chats SET last_message_id = NULL WHERE id = $1", [
+                  source.chat.id
+                ])
+
+                {%{}, {"chat_messages", source.message.id}}
+
+              :step ->
+                {%{}, {"chat_message_steps", source.step.id}}
+
+              :item ->
+                {%{}, {"chat_message_items", source.item.id}}
+
+              :lifecycle ->
+                moved = create_tool_call_anchor!(actor)
+
+                Repo.query!("UPDATE chats SET last_message_id = NULL WHERE id = $1", [
+                  moved.chat.id
+                ])
+
+                {%{
+                   lifecycle_message_id: moved.message.id,
+                   execution_context: %{"tool_call_item_id" => source.item.id}
+                 }, {"chat_messages", moved.message.id}}
+
+              :target ->
+                child = create_empty_chat!(actor)
+
+                {%{
+                   adapter: "spawn",
+                   kind: "spawn",
+                   target_chat_id: child.id,
+                   runner_ref: %{"spawn_chat_id" => child.id}
+                 }, {"chats", child.id}}
+
+              :keep ->
+                {%{}, nil}
+            end
+
+          task =
+            create_background_task!(
+              actor,
+              Map.merge(
+                %{
+                  generation: source.message,
+                  source_step_id: source.step.id,
+                  source_tool_call_item_id: source.item.id,
+                  status: :completed
+                },
+                attrs
+              )
+            )
+
+          assert {:ok, event} = BackgroundTasks.append_event(task, :stdout, "private output")
+
+          # Exercise the old database FK independently of the current chat destroy action.
+          if delete do
+            {table, id} = delete
+            assert %{num_rows: 1} = Repo.query!("DELETE FROM #{table} WHERE id = $1", [id])
+          end
+
+          assert Ash.get!(BackgroundTask, task.id, actor: actor)
+          {scope, task, event}
+        end
+
+      assert :ok = Ecto.Migrator.up(Repo, version, CascadeOwnedBackgroundTasks, opts)
+
+      for {scope, task, event} <- examples do
+        if scope == :keep do
+          assert Ash.get!(BackgroundTask, task.id, actor: actor).arguments == task.arguments
+          assert Ash.get!(BackgroundTaskEvent, event.id, actor: actor).data == event.data
+        else
+          assert_missing!(BackgroundTask, task.id, actor)
+          assert_missing!(BackgroundTaskEvent, event.id, actor)
+        end
+      end
+    end
+
+    test "a cascading history reference cannot point to another owner's record" do
+      %{user: owner} = user_fixture()
+      %{user: stranger} = user_fixture()
+      foreign = create_tool_call_anchor!(stranger)
+      task = create_background_task!(owner)
+
+      for {column, foreign_id} <- [
+            source_chat_id: foreign.chat.id,
+            source_message_id: foreign.message.id,
+            source_step_id: foreign.step.id,
+            source_tool_call_item_id: foreign.item.id,
+            lifecycle_message_id: foreign.message.id,
+            target_chat_id: foreign.chat.id
+          ] do
+        assert {:error, %Postgrex.Error{postgres: %{code: :foreign_key_violation}}} =
+                 Repo.query(
+                   "UPDATE background_tasks SET #{column} = $1 WHERE id = $2::text::uuid",
+                   [foreign_id, task.id],
+                   mode: :savepoint
+                 )
+      end
+    end
+  end
 
   describe "start_tool/4" do
     test "is idempotent for a persisted source tool call" do
@@ -302,6 +427,26 @@ defmodule IntellectualClub.BackgroundTasksTest do
       assert {:ok, snapshot} = BackgroundTasks.snapshot(task.id, nil, actor.id)
       assert snapshot["status"] == "queued"
       assert snapshot["cancel_requested"] == false
+    end
+
+    test "deleting a task releases its buffered cursor text in every chat" do
+      id = Ecto.UUID.generate()
+      kept = Ecto.UUID.generate()
+
+      snapshot = %{
+        "status" => "running",
+        "next_cursor" => "1",
+        "progress" => [%{"text" => "private"}]
+      }
+
+      for {chat, task} <- [{1, id}, {2, id}, {1, kept}] do
+        assert {"p", :unread, true} = ReadCursor.read_task(chat, task, snapshot, max_bytes: 1)
+      end
+
+      assert :ok = ReadCursor.delete_tasks([id])
+      assert is_nil(ReadCursor.task_backend_cursor(1, id))
+      assert is_nil(ReadCursor.task_backend_cursor(2, id))
+      assert "1" == ReadCursor.task_backend_cursor(1, kept)
     end
 
     test "canceling an SSH task records unconfirmed remote termination" do
