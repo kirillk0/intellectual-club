@@ -67,6 +67,11 @@ defmodule IntellectualClub.Accounts.User do
   end
 
   relationships do
+    has_many :active_app_tokens, IntellectualClub.Accounts.AppToken do
+      destination_attribute(:owner_id)
+      filter(expr(is_nil(revoked_at)))
+    end
+
     has_many :user_knowledge_block_bindings, IntellectualClub.Accounts.UserKnowledgeBlock do
       destination_attribute(:owner_id)
     end
@@ -105,6 +110,11 @@ defmodule IntellectualClub.Accounts.User do
 
   actions do
     defaults([:read])
+
+    read :sign_in_with_app_token do
+      argument(:api_key, :string, allow_nil?: false, sensitive?: true)
+      prepare(AshAuthentication.Strategy.ApiKey.SignInPreparation)
+    end
 
     read :get_by_subject do
       description("Get a user by the subject claim in a JWT")
@@ -258,6 +268,10 @@ defmodule IntellectualClub.Accounts.User do
     end
 
     strategies do
+      api_key :app_token do
+        api_key_relationship(:active_app_tokens)
+      end
+
       password :password do
         identity_field(:username)
         hashed_password_field(:hashed_password)
@@ -271,6 +285,11 @@ defmodule IntellectualClub.Accounts.User do
   policies do
     bypass AshAuthentication.Checks.AshAuthenticationInteraction do
       authorize_if always()
+    end
+
+    policy action([:reset_password, :change_password]) do
+      forbid_if AshAuthentication.Checks.UsingApiKey
+      authorize_if actor_present()
     end
 
     policy action(:change_password) do

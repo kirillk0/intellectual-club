@@ -2,8 +2,8 @@
 
 The Ash API exposes message search and flat conversation reads independently of
 UI-specific BFF ranking. Both use the requesting actor's existing Ash policies;
-there is no owner impersonation or new authentication mechanism. Browser-session
-login is still required. The generated specification is `/api/ash/open_api`.
+use a browser session or an [app token](app-tokens.md). The generated
+specification is `/api/ash/open_api`.
 
 ## Search stored messages
 

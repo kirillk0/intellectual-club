@@ -31,6 +31,7 @@ defmodule IntellectualClub.Accounts do
     resource(IntellectualClub.Accounts.UserGroupMembership)
     resource(IntellectualClub.Accounts.UserKnowledgeBlock)
     resource(IntellectualClub.Accounts.Token)
+    resource(IntellectualClub.Accounts.AppToken)
   end
 
   json_api do

@@ -165,6 +165,8 @@
           </button>
         </div>
       </section>
+
+      <AppTokensCard />
     </template>
   </div>
 </template>
@@ -172,6 +174,7 @@
 <script setup lang="ts">
 import { useQuery } from '@tanstack/vue-query';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
+import AppTokensCard from '@/components/AppTokensCard.vue';
 import UserGroupsCard from '@/components/UserGroupsCard.vue';
 import KnowledgeBlockLinksCard from '@/components/KnowledgeBlockLinksCard.vue';
 import KnowledgeBlocksPickerModal from '@/components/KnowledgeBlocksPickerModal.vue';

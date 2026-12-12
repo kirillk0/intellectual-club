@@ -3,8 +3,6 @@ defmodule IntellectualClubWeb.Router do
 
   use AshAuthentication.Phoenix.Router
 
-  import AshAuthentication.Plug.Helpers
-
   pipeline :browser do
     plug :accepts, ["html"]
     plug :fetch_session
@@ -28,32 +26,19 @@ defmodule IntellectualClubWeb.Router do
   end
 
   pipeline :api_session do
-    plug :accepts, ["json"]
-    plug :fetch_session
-    plug :protect_from_forgery
-    plug IntellectualClubWeb.Plugs.LoadFromSession
-    plug :set_actor, :user
+    plug IntellectualClubWeb.Plugs.ApiAuthentication, session_only: true
     plug IntellectualClubWeb.Plugs.TrackUserActivity
     plug IntellectualClubWeb.Locale
   end
 
-  pipeline :api_mixed_session do
-    plug :fetch_session
-    plug :protect_from_forgery
-    plug IntellectualClubWeb.Plugs.LoadFromSession
-    plug :set_actor, :user
+  pipeline :api_user do
+    plug IntellectualClubWeb.Plugs.ApiAuthentication
     plug IntellectualClubWeb.Plugs.TrackUserActivity
     plug IntellectualClubWeb.Locale
   end
 
   pipeline :ash_json_api do
     plug :accepts, ["jsonapi", "json"]
-    plug :fetch_session
-    plug :protect_from_forgery
-    plug IntellectualClubWeb.Plugs.LoadFromSession
-    plug :set_actor, :user
-    plug IntellectualClubWeb.Plugs.TrackUserActivity
-    plug IntellectualClubWeb.Locale
   end
 
   scope "/", IntellectualClubWeb do
@@ -104,13 +89,13 @@ defmodule IntellectualClubWeb.Router do
   end
 
   scope "/api/outlet", IntellectualClubWeb do
-    pipe_through :api_session
+    pipe_through [:api, :api_session]
 
     post "/pair/approve/", OutletController, :pair_approve
   end
 
   scope "/api/bff", IntellectualClubWeb.Bff do
-    pipe_through :api_mixed_session
+    pipe_through :api_user
     get "/chat-events", ChatEventsController, :index
     get "/chat-drafts/:id/attachments", ChatDraftsController, :attachments
     put "/chat-drafts/:id/attachments/:attachment_id", ChatDraftsController, :mutate_attachment
@@ -121,18 +106,26 @@ defmodule IntellectualClubWeb.Router do
   end
 
   scope "/api/bff", IntellectualClubWeb.Bff do
-    pipe_through :api_session
+    pipe_through [:api, :api_session]
 
     get "/auth/bootstrap", SessionController, :bootstrap
-    get "/auth/me", SessionController, :show
     post "/auth/login", SessionController, :create
     post "/auth/logout", SessionController, :delete
 
+    post "/me/change-password", MeController, :change_password
+    get "/me/app-tokens", AppTokensController, :index
+    post "/me/app-tokens", AppTokensController, :create
+    delete "/me/app-tokens/:id", AppTokensController, :delete
+  end
+
+  scope "/api/bff", IntellectualClubWeb.Bff do
+    pipe_through [:api, :api_user]
+
+    get "/auth/me", SessionController, :show
     get "/me", MeController, :show
     patch "/me", MeController, :update
     get "/me/groups", MeController, :groups
     get "/me/groups/:id/resources", MeController, :group_resources
-    post "/me/change-password", MeController, :change_password
     get "/bookmarks", BookmarksController, :index
 
     get "/web-push/config", WebPushController, :config
@@ -243,7 +236,7 @@ defmodule IntellectualClubWeb.Router do
   end
 
   scope "/api/bff", IntellectualClubWeb.Bff do
-    pipe_through :api_mixed_session
+    pipe_through :api_user
 
     get "/bots/:id/image", BotImagesController, :show
     post "/bots/:id/image", BotImagesController, :update
@@ -274,7 +267,7 @@ defmodule IntellectualClubWeb.Router do
   end
 
   scope "/api/ash" do
-    pipe_through :ash_json_api
+    pipe_through [:ash_json_api, :api_user]
     forward "/", IntellectualClubWeb.AshJsonApiRouter
   end
 
