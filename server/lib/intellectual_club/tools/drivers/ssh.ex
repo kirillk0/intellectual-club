@@ -35,6 +35,7 @@ defmodule IntellectualClub.Tools.Drivers.Ssh do
   alias IntellectualClub.Tools.Drivers.SshKeyCb
   alias IntellectualClub.Tools.ExecutionContext
   alias IntellectualClub.Tools.ExecutionResult
+  alias IntellectualClub.Tools.MediaInput
   alias IntellectualClub.Tools.ToolInstance
 
   @default_port 22
@@ -204,23 +205,8 @@ defmodule IntellectualClub.Tools.Drivers.Ssh do
         "enabled" => false,
         "enabled_by_default" => false
       },
-      %{
-        "name" => "read_image",
-        "description" =>
-          "Read an image file from the remote host for model visual inspection only; not attached to the user-visible message.",
-        "schema" => %{
-          "type" => "object",
-          "properties" => %{
-            "local_path" => %{
-              "type" => "string",
-              "description" => "Remote path to the image file."
-            }
-          },
-          "required" => ["local_path"],
-          "additionalProperties" => false
-        },
-        "enabled" => true
-      },
+      media_reader("read_image", "image", "visual inspection"),
+      media_reader("read_audio", "audio", "audio analysis"),
       %{
         "name" => "download_file",
         "description" => "Download a chat file into the remote filesystem using `file_id`.",
@@ -256,6 +242,26 @@ defmodule IntellectualClub.Tools.Drivers.Ssh do
     ]
   end
 
+  defp media_reader(name, kind, purpose) do
+    %{
+      "name" => name,
+      "description" =>
+        "Read an #{kind} file from the remote host for model #{purpose} only; not attached to the user-visible message.",
+      "schema" => %{
+        "type" => "object",
+        "properties" => %{
+          "local_path" => %{
+            "type" => "string",
+            "description" => "Remote path to the #{kind} file."
+          }
+        },
+        "required" => ["local_path"],
+        "additionalProperties" => false
+      },
+      "enabled" => true
+    }
+  end
+
   @impl true
   def discover(%ToolInstance{} = _tool_instance) do
     {:error, "Discovery is not supported for this tool type."}
@@ -267,7 +273,8 @@ defmodule IntellectualClub.Tools.Drivers.Ssh do
     case function_name do
       "run_command" -> run_command(tool_instance, args, nil, [], execution_context)
       "run_command_background" -> start_background_command(tool_instance, args, execution_context)
-      "read_image" -> read_image(tool_instance, args)
+      "read_image" -> read_media(:image, tool_instance, args, execution_context)
+      "read_audio" -> read_media(:audio, tool_instance, args, execution_context)
       "download_file" -> download_file(tool_instance, args, execution_context)
       "upload_file" -> upload_file(tool_instance, args)
       _other -> {:error, "Unknown function: #{function_name}"}
@@ -585,18 +592,20 @@ defmodule IntellectualClub.Tools.Drivers.Ssh do
   defp safe_error_message(reason) when is_atom(reason), do: Atom.to_string(reason)
   defp safe_error_message(reason), do: inspect(reason)
 
-  defp read_image(%ToolInstance{} = tool_instance, args) when is_map(args) do
-    with {:ok, cfg} <- read_config(tool_instance),
+  defp read_media(kind, %ToolInstance{} = tool_instance, args, execution_context)
+       when is_map(args) do
+    with :ok <- MediaInput.ensure_supported(kind, execution_context),
+         {:ok, cfg} <- read_config(tool_instance),
          {:ok, auth} <- read_auth(tool_instance),
          {:ok, remote_path} <- read_required_path_arg(args, "local_path"),
          :ok <- ensure_ssh_started(),
          {:ok, payload} <-
            ToolExecution.interruptible(fn -> read_remote_file(cfg, auth, remote_path) end),
-         {:ok, mime_type} <- detect_image_mime(payload),
+         {:ok, mime_type} <- MediaInput.detect_mime(kind, payload, execution_context),
          {:ok, file} <- Files.create_from_binary(Path.basename(remote_path), mime_type, payload) do
       {:ok,
        %ExecutionResult{
-         text: "Image #{file.external_id} read from #{remote_path}",
+         text: "#{MediaInput.label(kind)} #{file.external_id} read from #{remote_path}",
          raw: %{"path" => remote_path},
          media: [file_result(file)],
          artifacts: []
@@ -608,14 +617,7 @@ defmodule IntellectualClub.Tools.Drivers.Ssh do
 
   @doc false
   @spec detect_image_mime(binary()) :: {:ok, String.t()} | {:error, String.t()}
-  def detect_image_mime(payload) when is_binary(payload) do
-    case ExImageInfo.info(payload) do
-      {mime_type, _width, _height, _variant} -> {:ok, mime_type}
-      nil -> {:error, "File content is not a valid image."}
-    end
-  end
-
-  def detect_image_mime(_payload), do: {:error, "File content is not a valid image."}
+  def detect_image_mime(payload), do: MediaInput.detect_mime(:image, payload)
 
   defp download_file(
          %ToolInstance{} = tool_instance,

@@ -347,6 +347,18 @@ defmodule IntellectualClubWeb.Bff.SerializerTest do
       assert summary.latest_successful_step_sequence == nil
     end
 
+    test "keeps the latest omitted media step across later transient retries" do
+      summary =
+        Serializer.working_summary([], [
+          %{step_sequence: 1, retry_reason: "image_rejected", text: "Image omitted"},
+          %{step_sequence: 3, retry_reason: "media_rejected", text: "Audio omitted"},
+          %{step_sequence: 5, text: "Network error"}
+        ])
+
+      assert summary.latest_media_retry_step_sequence == 3
+      assert summary.latest_retry_error_step_sequence == 5
+    end
+
     test "treats waiting tools as successful provider completion after retry error" do
       latest_retry_at = ~U[2026-04-16 10:00:01.000000Z]
 

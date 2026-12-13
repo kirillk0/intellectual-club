@@ -10,16 +10,46 @@ defmodule IntellectualClub.Llm.ModelDiscoveryTest do
 
   @no_usable_models "Provider model list response did not include any usable models."
 
-  defp model(id, label, context_length, supports_image_input) do
+  defp model(id, label, context_length, supports_image_input, supports_audio_input) do
     %{
       id: id,
       label: label,
       context_length: context_length,
-      supports_image_input: supports_image_input
+      supports_image_input: supports_image_input,
+      supports_audio_input: supports_audio_input
     }
   end
 
   describe "parse_models/1" do
+    test "audio and image support are independent and missing audio metadata stays unknown" do
+      assert {:ok,
+              [
+                %{supports_audio_input: true, supports_image_input: false},
+                %{supports_audio_input: nil}
+              ]} =
+               OpenRouterChatCompletion.ModelDiscovery.parse_models(%{
+                 "data" => [
+                   %{
+                     "id" => "audio",
+                     "architecture" => %{"input_modalities" => ["audio", "text"]}
+                   },
+                   %{"id" => "custom"}
+                 ]
+               })
+
+      assert {:ok, [%{supports_audio_input: true, supports_image_input: true}]} =
+               GoogleInteractions.ModelDiscovery.parse_models(%{
+                 "models" => [
+                   %{"name" => "models/custom", "supportedInputModalities" => ["AUDIO", "IMAGE"]}
+                 ]
+               })
+
+      assert {:ok, [%{supports_audio_input: true}]} =
+               Responses.ModelDiscovery.parse_models(%{
+                 "models" => [%{"slug" => "model", "input_modalities" => ["audio"]}]
+               })
+    end
+
     @cases [
       {"Anthropic data lists use display names", AnthropicMessages.ModelDiscovery,
        %{
@@ -33,7 +63,7 @@ defmodule IntellectualClub.Llm.ModelDiscoveryTest do
          "first_id" => "claude-sonnet-4-20250514",
          "has_more" => false,
          "last_id" => "claude-sonnet-4-20250514"
-       }, {:ok, [{"claude-sonnet-4-20250514", "Claude Sonnet 4", nil, nil}]}},
+       }, {:ok, [{"claude-sonnet-4-20250514", "Claude Sonnet 4", nil, nil, nil}]}},
       {"Anthropic accepts empty data lists", AnthropicMessages.ModelDiscovery, %{"data" => []},
        {:ok, []}},
       {"Anthropic rejects unsupported schemas", AnthropicMessages.ModelDiscovery,
@@ -60,8 +90,8 @@ defmodule IntellectualClub.Llm.ModelDiscoveryTest do
        },
        {:ok,
         [
-          {"gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", 1_048_576, true},
-          {"gemma-4-26b-a4b-it", "Gemma 4 26B A4B IT", 262_144, false}
+          {"gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", 1_048_576, true, nil},
+          {"gemma-4-26b-a4b-it", "Gemma 4 26B A4B IT", 262_144, false, nil}
         ]}},
       {"NVIDIA sparse lists do not invent capability metadata",
        NvidiaBuildChatCompletion.ModelDiscovery,
@@ -84,8 +114,8 @@ defmodule IntellectualClub.Llm.ModelDiscoveryTest do
        },
        {:ok,
         [
-          {"nvidia/nemotron-3-nano-30b-a3b", "nvidia/nemotron-3-nano-30b-a3b", nil, nil},
-          {"meta/llama-3.1-70b-instruct", "meta/llama-3.1-70b-instruct", nil, nil}
+          {"nvidia/nemotron-3-nano-30b-a3b", "nvidia/nemotron-3-nano-30b-a3b", nil, nil, nil},
+          {"meta/llama-3.1-70b-instruct", "meta/llama-3.1-70b-instruct", nil, nil, nil}
         ]}},
       {"NVIDIA rejects lists without usable ids", NvidiaBuildChatCompletion.ModelDiscovery,
        %{"data" => [%{"owned_by" => "nvidia"}, %{"id" => "   "}]}, {:error, @no_usable_models}},
@@ -108,8 +138,8 @@ defmodule IntellectualClub.Llm.ModelDiscoveryTest do
        },
        {:ok,
         [
-          {"openai/gpt-5-mini", "GPT 5 Mini", 128_000, true},
-          {"anthropic/claude-sonnet-4.5", "anthropic/claude-sonnet-4.5", 200_000, false}
+          {"openai/gpt-5-mini", "GPT 5 Mini", 128_000, true, false},
+          {"anthropic/claude-sonnet-4.5", "anthropic/claude-sonnet-4.5", 200_000, false, false}
         ]}},
       {"OpenRouter rejects lists without usable ids", OpenRouterChatCompletion.ModelDiscovery,
        %{"data" => [%{"name" => "No id"}, %{"id" => "   "}]}, {:error, @no_usable_models}},
@@ -123,7 +153,7 @@ defmodule IntellectualClub.Llm.ModelDiscoveryTest do
              "architecture" => %{"input_modalities" => ["text", "image"]}
            }
          ]
-       }, {:ok, [{"gpt-5.5", "GPT 5.5", 272_000, true}]}},
+       }, {:ok, [{"gpt-5.5", "GPT 5.5", 272_000, true, false}]}},
       {"Responses parses Codex model lists", Responses.ModelDiscovery,
        %{
          "models" => [
@@ -135,7 +165,7 @@ defmodule IntellectualClub.Llm.ModelDiscoveryTest do
              "input_modalities" => ["text", "image"]
            }
          ]
-       }, {:ok, [{"gpt-5.4", "gpt-5.4", 272_000, true}]}}
+       }, {:ok, [{"gpt-5.4", "gpt-5.4", 272_000, true, false}]}}
     ]
 
     for {name, module, payload, expected} <- @cases do
@@ -146,8 +176,12 @@ defmodule IntellectualClub.Llm.ModelDiscoveryTest do
       test name do
         expected =
           case @expected do
-            {:ok, models} -> {:ok, Enum.map(models, fn {i, l, c, s} -> model(i, l, c, s) end)}
-            error -> error
+            {:ok, models} ->
+              {:ok,
+               Enum.map(models, fn {i, l, c, image, audio} -> model(i, l, c, image, audio) end)}
+
+            error ->
+              error
           end
 
         assert @module.parse_models(@payload) == expected

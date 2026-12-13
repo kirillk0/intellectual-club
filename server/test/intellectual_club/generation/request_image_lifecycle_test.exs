@@ -140,8 +140,173 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
     end
   end
 
+  describe "media recovery" do
+    @audio_error %{status_code: 400, error_kind: "http", error_text: "Cannot decode input audio"}
+
+    for text <- ["", "Stop editing and listen"] do
+      @steer_text text
+      test "a refused steering recording is delivered once without losing #{if(text == "", do: "the attachment-only instruction", else: "its text")}" do
+        %{message: message, actor: actor} = generation = create_generation!(nil)
+        {:ok, file} = Files.create_from_binary("steer.wav", "audio/wav", wave(1))
+
+        assert {:ok, queued} =
+                 QueuedMessages.enqueue_steer(
+                   message.id,
+                   %{content: @steer_text, file_ids: [file.id]},
+                   actor
+                 )
+
+        context =
+          generation
+          |> worker_context(Adapters.ImageRejection, request_images: true)
+          |> Map.merge(%{supports_audio_input: true, test_outcomes: [{:error, @audio_error}]})
+
+        pid = start_worker_with_lease!(message.id, context)
+        assert_receive {:image_request, 1, _, failed_id, _, wire}, 2_000
+        assert Jason.encode!(wire) =~ "data:audio/wav;base64,"
+        assert_receive {:image_request, 2, _, _, retry, retry_wire}, 2_000
+        assert_worker_down!(pid)
+        assert retry == retry_wire
+        assert Jason.encode!(retry) =~ "Audio omitted"
+        if @steer_text != "", do: assert(Jason.encode!(retry) =~ @steer_text)
+
+        assert {:ok, %{status: :delivered, steering_item_id: item_id}} =
+                 QueuedMessages.get(queued.id, actor)
+
+        assert %{status: :done} = done = load_message!(generation)
+
+        assert [item] =
+                 for(step <- done.steps, item <- step.items, item.type == :steering, do: item)
+
+        assert item.id == item_id
+        assert item.chat_message_step_id == failed_id
+        assert Enum.any?(item.contents, &(&1.kind == :media and &1.file_id == file.id))
+      end
+    end
+
+    test "ambiguous audio failures omit those occurrences on replay, not a fresh copy or an image" do
+      first = wave(1)
+
+      %{files: [a, b, image]} =
+        generation = create_generation!(first, extra_images: [wave(2), png_1x1()])
+
+      step = followup_step!(generation, [a, b, image])
+      pid = start_rejection_worker!(step, [{:error, @audio_error}])
+      assert_receive {:image_request, 1, _, _, original, wire}, 2_000
+      assert first_block(wire)["audio_url"] == "data:audio/wav;base64," <> Base.encode64(first)
+      assert is_map(first_block(original)["audio_url"])
+      assert_receive {:image_request, 2, _, _, retry, _}, 2_000
+      assert_worker_down!(pid)
+      assert [%{"text" => x}, %{"text" => y}, %{"type" => "input_image"}] = blocks(retry)
+      assert x =~ "Audio omitted"
+      assert x =~ a.external_id
+      assert y =~ b.external_id
+      assert suspected?(a, step)
+      assert suspected?(b, step)
+      assert accepted?(image, step)
+      assert load_message!(step).status == :done
+      replay = next_generation!(step, [first])
+      assert map_size(replay.request_images.cache) == 1
+      assert [%{"type" => "input_text"}, %{"type" => "input_audio"}] = blocks(replay.raw_request)
+    end
+
+    test "an exact wire path selects the offending recording even among several new files" do
+      %{files: [a, b]} = generation = create_generation!(wave(1), extra_images: [wave(2)])
+      step = followup_step!(generation, [a, b])
+
+      error =
+        Map.put(@audio_error, :raw_response, %{
+          "error" => %{"param" => "input[0].content[1].audio_url"}
+        })
+
+      pid = start_rejection_worker!(step, [{:error, error}])
+      assert_receive {:image_request, 2, _, _, retry, _}, 2_000
+      assert_worker_down!(pid)
+      assert [%{"type" => "input_audio"}, %{"text" => text}] = blocks(retry)
+      assert text =~ b.external_id
+      assert accepted?(a, step)
+      assert rejected?(b, step)
+    end
+
+    for {label, error} <- [
+          {"an audio size limit", "Audio too large"},
+          {"an unsupported modality", "This model does not support audio input"}
+        ] do
+      @message error
+      test "#{label} only changes the retry, not the file verdict" do
+        %{files: [file]} = generation = create_generation!(wave(1))
+
+        pid =
+          start_rejection_worker!(generation, [{:error, %{@audio_error | error_text: @message}}])
+
+        assert_receive {:image_request, 2, _, _, retry, _}, 2_000
+        assert_worker_down!(pid)
+        assert [%{"type" => "input_text", "text" => text}] = blocks(retry)
+        assert text =~ "Audio omitted"
+        assert image_provider_verdicts(file.sha256) == %{}
+        assert load_message!(generation).status == :done
+      end
+    end
+
+    test "OpenRouter's missing audio route retries as text and leaves the recording reusable" do
+      %{files: [file]} = generation = create_generation!(wave(1))
+
+      error = %{
+        provider: :openrouter_chat_completion,
+        error_kind: "http",
+        status_code: 404,
+        error_text: "No endpoints found that support input audio"
+      }
+
+      pid = start_rejection_worker!(generation, [{:error, error}])
+      assert_receive {:image_request, 2, _, _, retry, _}, 2_000
+      assert_worker_down!(pid)
+      assert [%{"text" => text}] = blocks(retry)
+      assert text =~ "Audio omitted"
+      assert image_provider_verdicts(file.sha256) == %{}
+      assert load_message!(generation).status == :done
+    end
+
+    for {name, meta} <-
+          ProviderImageRejections.rejections() ++ ProviderImageRejections.unrelated(),
+        String.contains?(name, [
+          "10 MB",
+          "decoder memory limit",
+          "mislabeled media type",
+          "a model without image input",
+          "image input disabled for the model",
+          "OpenRouter without image endpoints"
+        ]) do
+      @meta meta
+      test "#{name} substitutes without a permanent payload verdict" do
+        %{files: [file]} = generation = create_generation!(png_1x1())
+        pid = start_rejection_worker!(generation, [{:error, @meta}])
+        assert_receive {:image_request, 2, _, _, retry, _}, 2_000
+        assert_worker_down!(pid)
+        assert [%{"text" => text}] = blocks(retry)
+        assert text =~ "Image omitted"
+        refute rejected?(file, generation)
+        assert load_message!(generation).status == :done
+      end
+    end
+
+    test "an invalid local recording does not reach transport" do
+      generation = create_generation!("RIFFbad")
+      assert [%{"type" => "input_text", "text" => text}] = blocks(generation.raw_request)
+      assert text =~ "Audio omitted"
+      assert bindings_for_step(generation.step_id) == []
+    end
+  end
+
+  defp wave(sample) do
+    <<"RIFF", 38::little-32, "WAVEfmt ", 16::little-32, 1::little-16, 1::little-16,
+      8000::little-32, 16000::little-32, 2::little-16, 16::little-16, "data", 2::little-32,
+      sample::little-16>>
+  end
+
   describe "Worker reaction to a provider rejecting an image" do
-    for {name, meta} <- ProviderImageRejections.rejections() do
+    for {name, meta} <- ProviderImageRejections.rejections(),
+        not String.contains?(name, ["10 MB", "decoder memory limit", "mislabeled media type"]) do
       @meta meta
       test "#{name} marks the image rejected by the configuration and retries once with text in its place" do
         %{step_id: step_id, files: [file]} = generation = create_generation!(png_1x1())
@@ -166,10 +331,10 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
         assert {failed.status, retry.status} == {:error, :done}
         assert failed.id == step_id
 
-        assert {retry_text, %{"retry_reason" => "image_rejected", "attempt" => 1}} =
+        assert {retry_text, %{"retry_reason" => "media_rejected", "attempt" => 1}} =
                  retry_error!(failed)
 
-        assert retry_text =~ "The provider rejected an image on attempt 1."
+        assert retry_text =~ "The provider rejected media on attempt 1."
         assert bindings_for_step(retry.id) == []
       end
     end
@@ -218,7 +383,7 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
         assert_receive {:image_request, 2, _task, _retry_step_id, retry_request, wire}, 2_000
         assert_worker_down!(pid)
 
-        assert rejected?(added, generation)
+        assert suspected?(added, generation)
         assert accepted?(accepted, generation)
         [kept, replaced] = blocks(retry_request)
         assert kept["type"] == "input_image"
@@ -247,8 +412,8 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
             retry_request
           end)
 
-        assert log =~ "image-rejection retry"
-        assert log =~ "marked_images=1 fallback=true"
+        assert log =~ "media-rejection retry"
+        assert log =~ "omitted=1 fallback=true"
         assert rejected?(file, generation)
         assert_rejected_text(retry_request, file)
         assert load_message!(generation).status == :done
@@ -272,7 +437,7 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
       assert_receive {:image_request, 2, _task, _retry_step_id, retry_request, retry_wire}, 2_000
       assert_worker_down!(pid)
 
-      assert rejected?(added, next)
+      assert suspected?(added, next)
 
       assert image_provider_verdicts(history.sha256) == %{
                next.configuration_id => {:accepted, nil}
@@ -374,7 +539,7 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
       assert [:error, :error] == message |> ordered_steps() |> Enum.map(& &1.status)
     end
 
-    test "a second rejection in the same generation fails it without further marks" do
+    test "a second rejection in the same retry chain fails it without further marks" do
       generation = create_generation!(png_1x1(), extra_images: [png(2, 2)])
       %{files: [accepted, added]} = generation
       :ok = ImageProviderVerdicts.record_accepted([accepted.sha256], generation.configuration_id)
@@ -386,7 +551,7 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
       assert_worker_down!(pid)
       refute_received {:image_request, 3, _task, _step_id, _request, _wire}
 
-      assert rejected?(added, generation)
+      assert suspected?(added, generation)
       assert accepted?(accepted, generation)
       message = load_message!(generation)
       assert message.status == :error
@@ -464,7 +629,7 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
         assert rejected?(added, generation)
         assert [_, _, failed, _] = steps = ordered_steps(message)
         assert [:error, :done, :error, :done] == Enum.map(steps, & &1.status)
-        assert {_text, %{"retry_reason" => "image_rejected"}} = retry_error!(failed)
+        assert {_text, %{"retry_reason" => "media_rejected"}} = retry_error!(failed)
       end
     end
 
@@ -488,7 +653,7 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
                message |> ordered_steps() |> Enum.map(& &1.status)
     end
 
-    test "recovery of a generation after an image-rejection retry does not retry a newly rejected image" do
+    test "recovery after a completed round grants a fresh media retry for the next round" do
       %{actor: actor, files: [_earlier, added]} = step = after_image_rejection_retry!()
       rejection = image_rejection()
       put_provider_script!([{:error, rejection}])
@@ -501,15 +666,18 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
       assert step_sequence(step_id) == 3
       assert [%{"type" => "input_text"}, %{"type" => "input_image"}] = blocks(wire)
       message = await_terminal_message!(step)
-      refute_received {:image_request, 2, _task, _step_id, _request, _wire}
-
-      refute rejected?(added, step)
-      assert message.status == :error
-      assert message.error_detail =~ rejection.error_text
-      assert [:error, :done, :error] == message |> ordered_steps() |> Enum.map(& &1.status)
+      assert_received {:image_request, 2, _task, _step_id, _request, _wire}
+      assert rejected?(added, step)
+      assert message.status == :done
+      assert [:error, :done, :error, :done] == message |> ordered_steps() |> Enum.map(& &1.status)
     end
 
-    for {name, meta} <- ProviderImageRejections.unrelated() do
+    for {name, meta} <- ProviderImageRejections.unrelated(),
+        name not in [
+          "a model without image input",
+          "image input disabled for the model",
+          "OpenRouter without image endpoints"
+        ] do
       @meta meta
       test "#{name} ends the generation without marking images" do
         %{files: [file]} = generation = create_generation!(png_1x1())
@@ -581,30 +749,43 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
       assert message.error_detail =~ rejection.error_text
     end
 
-    test "a failed mark ends the generation with the provider error" do
+    test "a failed verdict cache write does not prevent the media retry" do
       %{files: [file]} = generation = create_generation!(png_1x1())
       inject_sql_failure!("image_provider_verdicts", "BEFORE INSERT", "TRUE", "22023")
       rejection = image_rejection()
       pid = start_rejection_worker!(generation, [{:error, rejection}])
-
       assert_receive {:image_request, 1, _task, _step_id, _request, _wire}, 2_000
+      assert_receive {:image_request, 2, _, _, retry, _}, 2_000
       assert_worker_down!(pid)
-      refute_received {:image_request, 2, _task, _step_id, _request, _wire}
-
+      assert_rejected_text(retry, file)
       assert image_provider_verdicts(file.sha256) == %{}
-      message = load_message!(generation)
-      assert message.status == :error
-      assert message.error_detail =~ rejection.error_text
-      assert [%{status: :error}] = ordered_steps(message)
+      assert load_message!(generation).status == :done
+    end
+
+    test "a media error with a transient hint still substitutes and retries only once" do
+      generation = create_generation!(wave(3))
+
+      error = %{
+        status_code: 400,
+        retryable: true,
+        error_text: "Invalid audio. You can retry your request."
+      }
+
+      pid = start_rejection_worker!(generation, [{:error, error}, {:error, error}])
+      assert_receive {:image_request, 2, _, _, retry, _}, 2_000
+      assert_worker_down!(pid)
+      assert [%{"type" => "input_text"}] = blocks(retry)
+      refute_received {:image_request, 3, _, _, _, _}
+      assert load_message!(generation).status == :error
     end
 
     test "cancel during the retry publication cancels the retry step before it is sent" do
       %{message: message, files: [file]} = generation = create_generation!(png_1x1())
-      Barrier.gate_persistence(message.id, image_rejection_retry: :stop)
+      Barrier.gate_persistence(message.id, media_rejection_retry: :stop)
       pid = start_rejection_worker!(generation, [{:error, image_rejection()}])
       monitor_ref = Process.monitor(pid)
 
-      writer = Barrier.await_persistence(:image_rejection_retry, :stop)
+      writer = Barrier.await_persistence(:media_rejection_retry, :stop)
       assert rejected?(file, generation)
       cancel_ref = command(pid, :cancel_and_wait)
       assert :sys.get_state(pid).cancel_requested?
@@ -845,7 +1026,13 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
       payloads
       |> Enum.with_index(first_index)
       |> Enum.map(fn {bytes, index} ->
-        {:ok, file} = Files.create_from_binary("request-image-#{index}.png", "image/png", bytes)
+        {name, mime} =
+          case bytes do
+            <<"RIFF", _::binary>> -> {"audio-#{index}.wav", "audio/wav"}
+            _ -> {"request-image-#{index}.png", "image/png"}
+          end
+
+        {:ok, file} = Files.create_from_binary(name, mime, bytes)
         file
       end)
 
@@ -908,9 +1095,14 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
 
   defp image_request(files) do
     blocks =
-      Enum.map(files, fn file ->
-        marker = RequestImages.marker(to_string(file.external_id), "image/png", :data_url)
-        %{"type" => "input_image", "image_url" => marker}
+      Enum.map(files, fn
+        %{mime_type: "audio/wav"} = file ->
+          marker = RequestImages.audio_marker(to_string(file.external_id), "audio/wav", :data_url)
+          %{"type" => "input_audio", "audio_url" => marker}
+
+        file ->
+          marker = RequestImages.marker(to_string(file.external_id), "image/png", :data_url)
+          %{"type" => "input_image", "image_url" => marker}
       end)
 
     %{
@@ -997,12 +1189,14 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
     |> followup_step!([earlier, added])
   end
 
-  # `after_image_rejection_retry!/0` whose step 3 failed: the provider rejected
-  # the new image too, after the image-rejection retry of the generation, so
-  # nothing was marked and every retry as before would fail the same way.
+  # An unrelated request error ends the later step before a manual retry.
   defp failed_after_image_rejection_retry! do
     %{files: [_earlier, added]} = step = after_image_rejection_retry!()
-    pid = start_rejection_worker!(step, [{:error, image_rejection()}])
+
+    pid =
+      start_rejection_worker!(step, [
+        {:error, %{status_code: 400, error_text: "Invalid parameter"}}
+      ])
 
     assert_receive {:image_request, 1, _task, _step_id, _request, _wire}, 2_000
     assert_worker_down!(pid)
@@ -1067,6 +1261,13 @@ defmodule IntellectualClub.Generation.RequestImageLifecycleTest do
     assert text =~ "file_id=#{file.external_id}"
     assert text =~ "was rejected by the model provider"
     text
+  end
+
+  defp suspected?(file, generation) do
+    {:ok, facts} =
+      ImageProviderVerdicts.load([file.sha256], generation.configuration_id, [file.external_id])
+
+    facts[{file.sha256, file.external_id}] == :suspected and is_nil(facts[file.sha256])
   end
 
   defp rejected?(file, generation), do: provider_status(file, generation) == :rejected

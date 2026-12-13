@@ -56,6 +56,23 @@ describe('ChatMessageWorkingBlock canonical trace', () => {
     setPreferredLocale(null);
   });
 
+  it('keeps the media warning visible after the provider retry succeeded', async () => {
+    const step: ChatMessageStep = { id: 21, sequence: 2, status: 'done', items: [] };
+    const wrapper = mount(ChatMessageWorkingBlock, {
+      props: {
+        messageId: 10, messageStatus: 'done', selectedStep: step, open: false,
+        summary: {
+          step_count: 2, completed_step_duration_ms: 100, latest_successful_step_sequence: 2,
+          retry_error_count: 1, latest_retry_error_step_sequence: 1, latest_media_retry_step_sequence: 1,
+        },
+      },
+    });
+    expect(wrapper.get('.working-toggle-status').text()).toBe('Media omitted');
+    await wrapper.setProps({ open: true });
+    expect(wrapper.get('.working-retry-notice').text()).toContain('attachments were replaced with text');
+    wrapper.unmount();
+  });
+
   it('renders answer and steering previews in item sequence with a 50-character limit', () => {
     const longAnswer = '1234567890'.repeat(6);
     const step: ChatMessageStep = {

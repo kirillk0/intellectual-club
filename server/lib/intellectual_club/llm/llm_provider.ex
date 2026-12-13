@@ -220,6 +220,7 @@ defmodule IntellectualClub.Llm.LlmProvider do
       accept(@editable_fields)
       validate(ValidCustomHeaders)
       require_atomic?(false)
+      change(&IntellectualClub.Files.ImageProviderVerdicts.clear_on_route_change/2)
       change({ValidateProviderAuth, []})
     end
 

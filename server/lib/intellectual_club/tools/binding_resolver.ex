@@ -5,10 +5,12 @@ defmodule IntellectualClub.Tools.BindingResolver do
 
   alias IntellectualClub.Chat.{BindingOverrides, BotBindings}
   alias IntellectualClub.Knowledge.PromptContent
+  alias IntellectualClub.Llm.LlmConfiguration
 
   alias IntellectualClub.Tools.{
     BackgroundTasksTool,
     ChatToolBinding,
+    MediaInput,
     Registry,
     ToolFunction
   }
@@ -38,6 +40,7 @@ defmodule IntellectualClub.Tools.BindingResolver do
       entries
       |> build_tool_groups(actor)
       |> gate_instance_steer_functions()
+      |> gate_media_functions(chat, actor)
       |> gate_unavailable_functions(chat, actor)
       |> maybe_inject_background_tasks_group()
 
@@ -235,6 +238,64 @@ defmodule IntellectualClub.Tools.BindingResolver do
   end
 
   defp build_tool_groups(_other, _actor), do: []
+
+  # Media readers depend on the selected model, not on the subchat policy.
+  # Forks inherit that selection and the same filtered tool prefix. Pinned
+  # requests are never rewritten here; Executor also checks every actual call.
+  defp gate_media_functions(groups, chat, actor) do
+    if Enum.any?(groups, fn group ->
+         Enum.any?(group.functions, &(&1.name in ["read_image", "read_audio"]))
+       end) do
+      capabilities = media_capabilities(chat, actor)
+
+      Enum.flat_map(groups, fn group ->
+        functions =
+          Enum.filter(group.functions, fn function ->
+            kind =
+              MediaInput.required_modality(
+                group.tool_instance,
+                function.name,
+                function.parameters_schema
+              )
+
+            MediaInput.ensure_supported(kind, capabilities) == :ok
+          end)
+
+        if functions == [], do: [], else: [%{group | functions: functions}]
+      end)
+    else
+      groups
+    end
+  end
+
+  defp media_capabilities(%{llm_configuration: %LlmConfiguration{} = config}, actor) do
+    config =
+      if config.supports_audio_input == true and match?(%Ash.NotLoaded{}, config.provider) do
+        Ash.load!(config, [provider: [:type]], actor: actor, strict?: true)
+      else
+        config
+      end
+
+    %{
+      supports_image_input: config.supports_image_input == true,
+      supports_audio_input: LlmConfiguration.audio_input_enabled?(config)
+    }
+  end
+
+  # Prompt previews and policy-only lookups may not have loaded the relationship.
+  defp media_capabilities(%{llm_configuration_id: id}, actor) when is_integer(id) do
+    config =
+      Ash.get!(LlmConfiguration, id,
+        actor: actor,
+        not_found_error?: false,
+        load: [:supports_image_input, :supports_audio_input, provider: [:type]],
+        strict?: true
+      )
+
+    media_capabilities(%{llm_configuration: config}, actor)
+  end
+
+  defp media_capabilities(_, _), do: %{supports_audio_input: false, supports_image_input: false}
 
   # Linked forks reuse the parent's cached request prefix, so their tool list must
   # stay unchanged. Fork steering announces their unavailable functions instead.

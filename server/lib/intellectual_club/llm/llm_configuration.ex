@@ -11,10 +11,33 @@ defmodule IntellectualClub.Llm.LlmConfiguration do
   alias IntellectualClub.Duplication
   alias IntellectualClub.Llm.LlmConfigurationKnowledgeBlock
   alias IntellectualClub.Llm.LlmConfigurationTagBinding
+  alias IntellectualClub.Llm.Providers.Common.Registry, as: ProviderRegistry
   alias IntellectualClub.Llm.Validations.CompleteManualPricing
   alias IntellectualClub.Ownership.Changes.RequireRelatedAccessByActor
 
   require Ash.Query
+
+  @doc "Whether the selected model and its loaded provider both support native audio."
+  def audio_input_enabled?(%{supports_audio_input: true, provider: %{type: type}}) do
+    match?({:ok, %{supports_audio_input: true}}, ProviderRegistry.metadata_for_type(type))
+  end
+
+  def audio_input_enabled?(_other), do: false
+
+  # A partial API update that switches the model must not carry an old opt-in to a new endpoint.
+  defp reset_audio_on_model_change(changeset, _context) do
+    switched? =
+      Ash.Changeset.changing_attribute?(changeset, :provider_id) or
+        Ash.Changeset.changing_attribute?(changeset, :model_name)
+
+    explicit? =
+      Map.has_key?(changeset.params, :supports_audio_input) or
+        Map.has_key?(changeset.params, "supports_audio_input")
+
+    if switched? and not explicit?,
+      do: Ash.Changeset.change_attribute(changeset, :supports_audio_input, false),
+      else: changeset
+  end
 
   defp maybe_manage_knowledge_block_bindings(changeset, _context) do
     case Ash.Changeset.fetch_argument(changeset, :knowledge_block_bindings) do
@@ -157,6 +180,12 @@ defmodule IntellectualClub.Llm.LlmConfiguration do
       default(false)
     end
 
+    attribute :supports_audio_input, :boolean do
+      allow_nil?(false)
+      public?(true)
+      default(false)
+    end
+
     attribute :fix_role_alteration, :boolean do
       allow_nil?(false)
       public?(true)
@@ -264,6 +293,7 @@ defmodule IntellectualClub.Llm.LlmConfiguration do
         :output_price_per_million_tokens,
         :supports_cache_control,
         :supports_image_input,
+        :supports_audio_input,
         :fix_role_alteration
       ])
 
@@ -341,6 +371,7 @@ defmodule IntellectualClub.Llm.LlmConfiguration do
           output_price_per_million_tokens: source.output_price_per_million_tokens,
           supports_cache_control: source.supports_cache_control,
           supports_image_input: source.supports_image_input,
+          supports_audio_input: source.supports_audio_input,
           fix_role_alteration: source.fix_role_alteration
         })
         |> Ash.Changeset.manage_relationship(
@@ -384,10 +415,13 @@ defmodule IntellectualClub.Llm.LlmConfiguration do
         :output_price_per_million_tokens,
         :supports_cache_control,
         :supports_image_input,
+        :supports_audio_input,
         :fix_role_alteration
       ])
 
       require_atomic?(false)
+      change(&IntellectualClub.Files.ImageProviderVerdicts.clear_on_route_change/2)
+      change(&reset_audio_on_model_change/2)
       change({RequireRelatedAccessByActor, relationships: [:provider], access: :writable})
       validate({CompleteManualPricing, []})
 

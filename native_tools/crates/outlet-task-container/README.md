@@ -78,6 +78,8 @@ so files remain in the writable layer and cleanup has no hidden persistent volum
   to the user-visible message). JPEG/PNG/GIF/WebP files
   within the inline limits are read unchanged; other decodable images, BMP
   included, are converted as described in [Image Input](../../README.md#image-input).
+- `read_audio(local_path)`: original audio for model input only; no transcoding or
+  user-visible artifact. See [Audio Input](../../README.md#audio-input).
 
 Relative paths start at `/workspace`; absolute paths are also container paths, never
 runner-host paths. Upload one regular file at a time: zip/tar directories yourself.

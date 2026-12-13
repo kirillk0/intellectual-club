@@ -37,6 +37,7 @@ defmodule IntellectualClub.Llm.Providers.Common.ProviderType do
           required(:base_url_options) => [String.t()],
           required(:default_base_url) => String.t() | nil,
           required(:supports_model_discovery) => boolean(),
+          optional(:supports_audio_input) => boolean(),
           required(:supports_hosted_web_search) => boolean(),
           optional(:selectable) => boolean()
         }
@@ -45,7 +46,8 @@ defmodule IntellectualClub.Llm.Providers.Common.ProviderType do
           required(:id) => String.t(),
           required(:label) => String.t(),
           required(:context_length) => integer() | nil,
-          required(:supports_image_input) => boolean() | nil
+          required(:supports_image_input) => boolean() | nil,
+          optional(:supports_audio_input) => boolean() | nil
         }
 
   @type reasoning_effort :: :none | :minimal | :low | :medium | :high | :xhigh | :max
@@ -58,6 +60,8 @@ defmodule IntellectualClub.Llm.Providers.Common.ProviderType do
 
   @type request_image_reference :: %{
           required(:marker) => map(),
+          optional(:modality) => :image | :audio,
+          optional(:path) => [String.t() | non_neg_integer()],
           required(:encoding) => String.t(),
           required(:mime_type) => term(),
           required(:format_key) => term(),
@@ -74,7 +78,10 @@ defmodule IntellectualClub.Llm.Providers.Common.ProviderType do
           (request_image_reference(), term() -> {request_image_change(), term()})
 
   @doc """
-  Maps compact image references only at this provider's supported image paths.
+  Maps compact media references only at this provider's supported media paths.
+  The original callback name is retained for existing image-only providers.
+  Each built-in adapter reports the modality and the path to the containing
+  native block, including zero-based indexes into this specific request.
 
   The mapper receives the inner file marker, expected encoding ("data_url" or
   "base64"), native MIME field, and a stable format key plus formatter accepting
@@ -82,9 +89,9 @@ defmodule IntellectualClub.Llm.Providers.Common.ProviderType do
   formatting across providers that share a hydration cache.
 
   Implementations own traversal, native field updates and omission text blocks.
-  Legacy inline images and opaque user/tool JSON must remain untouched. A marker
+  Legacy inline media and opaque user/tool JSON must remain untouched. A marker
   change supplies the complete new inner marker and corrected native MIME; a
-  wire change supplies the already formatted image value and native MIME.
+  wire change supplies the already formatted media value and native MIME.
   """
   @callback map_request_images(map(), term(), request_image_mapper()) :: {map(), term()}
 

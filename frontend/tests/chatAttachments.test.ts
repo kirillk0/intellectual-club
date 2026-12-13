@@ -1,6 +1,7 @@
 import {
   canTogglePendingImageOriginal,
   createPendingChatFiles,
+  describeChatUploadPolicy,
   describePendingFileUploadStatus,
   describePendingImage,
   getAttachmentPreviewKind,
@@ -10,6 +11,7 @@ import {
   pendingImageStateAfterConversion,
   pendingImageStateAfterInspection,
   pendingImageStatePatch,
+  resolveChatUploadPolicy,
   validateFilesForChatUpload,
   validatePendingFilesForChatUpload,
   type ChatUploadPolicy,
@@ -264,6 +266,35 @@ describe('pending image attachments', () => {
     expect(describePendingFileUploadStatus(pendingImage({ phase: 'processing', keepOriginal: true }))).toBe(
       '5.1 MB ready to upload'
     );
+  });
+});
+
+describe('native attachment policy', () => {
+  const audio = new File(['audio'], 'clip.wav', { type: 'audio/wav' });
+  const image = new File(['image'], 'photo.png', { type: 'image/png' });
+  const video = new File(['video'], 'clip.mp4', { type: 'video/mp4' });
+  const files = [audio, image, video];
+  const config = { id: 3, label: 'test', enabled: true, supports_audio_input: true };
+
+  it('accepts audio independently of images and rechecks pending files after a switch', () => {
+    const policy = resolveChatUploadPolicy(null, config);
+    expect(policy.accept).toBe('audio/*');
+    expect(describeChatUploadPolicy(policy)).toContain('Only audio files');
+    expect(validateFilesForChatUpload(files, policy).accepted).toEqual([audio]);
+    expect(validatePendingFilesForChatUpload(createPendingChatFiles(files), policy)).toEqual([
+      'Only audio files are allowed. "photo.png" was rejected.',
+      'Only audio files are allowed. "clip.mp4" was rejected.',
+    ]);
+  });
+
+  it('accepts both native types without enabling arbitrary files unless file tools are available', () => {
+    const policy = resolveChatUploadPolicy(null, { ...config, supports_image_input: true });
+    expect(policy.accept).toBe('image/*,audio/*');
+    expect(describeChatUploadPolicy(policy)).toContain('Only image and audio files');
+    expect(validateFilesForChatUpload(files, policy).accepted).toEqual([audio, image]);
+    const withTools = resolveChatUploadPolicy(null, config, true);
+    expect(withTools.accept).toBe('');
+    expect(validateFilesForChatUpload(files, withTools).accepted).toEqual(files);
   });
 });
 

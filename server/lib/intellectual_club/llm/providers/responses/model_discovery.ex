@@ -78,6 +78,7 @@ defmodule IntellectualClub.Llm.Providers.Responses.ModelDiscovery do
       label: CommonModelDiscovery.label_or_id(Map.get(model, "name"), id),
       context_length:
         CommonModelDiscovery.parse_positive_integer(Map.get(model, "context_length")),
+      supports_audio_input: CommonModelDiscovery.supports_audio_input?(model),
       supports_image_input:
         CommonModelDiscovery.input_modalities_include_image?(
           get_in(model, ["architecture", "input_modalities"])
@@ -94,6 +95,7 @@ defmodule IntellectualClub.Llm.Providers.Responses.ModelDiscovery do
       context_length:
         CommonModelDiscovery.parse_positive_integer(Map.get(model, "context_window")) ||
           CommonModelDiscovery.parse_positive_integer(Map.get(model, "max_context_window")),
+      supports_audio_input: CommonModelDiscovery.supports_audio_input?(model),
       supports_image_input:
         CommonModelDiscovery.input_modalities_include_image?(Map.get(model, "input_modalities"))
     }

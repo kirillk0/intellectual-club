@@ -30,6 +30,7 @@ defmodule IntellectualClub.Llm.Providers.Demo do
       ],
       base_url_options: [],
       default_base_url: nil,
+      supports_audio_input: false,
       supports_model_discovery: false,
       supports_hosted_web_search: false
     }
@@ -63,6 +64,7 @@ defmodule IntellectualClub.Llm.Providers.Demo do
       ChatAdapterHelpers.build_initial_messages(
         opts
         |> Map.put(:provider_type, type())
+        |> Map.put(:supports_audio_input, false)
         |> Map.put(:cache_control_enabled, false)
       )
 
@@ -80,6 +82,7 @@ defmodule IntellectualClub.Llm.Providers.Demo do
       ChatAdapterHelpers.build_followup_messages(
         opts
         |> Map.put(:provider_type, type())
+        |> Map.put(:supports_audio_input, false)
         |> Map.put(:cache_control_enabled, false)
       )
 
@@ -100,7 +103,11 @@ defmodule IntellectualClub.Llm.Providers.Demo do
     messages =
       Steering.append_input(
         RequestPayload.messages(payload),
-        Steering.chat_messages(steering_items, context, type()),
+        Steering.chat_messages(
+          steering_items,
+          Map.put(context, :supports_audio_input, false),
+          type()
+        ),
         steering_items,
         :chat
       )

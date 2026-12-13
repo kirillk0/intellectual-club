@@ -1,6 +1,6 @@
 defmodule IntellectualClub.Generation.RequestImages.Cache do
   @moduledoc """
-  Worker-owned, content-addressed wire image cache. Entries contain verified
+  Worker-owned, content-addressed wire media cache. Entries contain verified
   metadata and the final wire binary, never raw payloads or file ownership.
   A hit does not grant access: callers must first resolve a step-local binding.
   """
@@ -36,8 +36,8 @@ defmodule IntellectualClub.Generation.RequestImages.Cache do
         cached = %{
           wire: encoded,
           mime_type: image.mime_type,
-          width: image.width,
-          height: image.height,
+          width: Map.get(image, :width),
+          height: Map.get(image, :height),
           size_bytes: image.file.size_bytes
         }
 

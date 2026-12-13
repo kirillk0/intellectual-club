@@ -40,7 +40,7 @@ defmodule IntellectualClub.Llm.Providers.Common.RequestHydration do
       url: nil,
       retryable: false,
       error_kind: "request_hydration",
-      error_text: "Failed to hydrate request images: #{error_text(reason)}",
+      error_text: "Failed to hydrate request media: #{error_text(reason)}",
       raw_request: raw_request,
       raw_response: nil
     }

@@ -4,15 +4,19 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.ImageMapper do
   alias IntellectualClub.Llm.Providers.Common.ImageTraversal
 
   def map_request_images(request, acc, mapper) when is_function(mapper, 2) do
-    ImageTraversal.map(request, acc, ["input"], &map_block(&1, &2, mapper), &child_key/1)
+    ImageTraversal.map(request, acc, ["input"], &map_block(&1, &2, &3, mapper), &child_key/1)
   end
 
   defp map_block(
-         %{"type" => "image", "data" => %{"$intellectual_club_file" => %{} = marker}} = block,
+         %{"type" => type, "data" => %{"$intellectual_club_file" => %{} = marker}} = block,
          acc,
+         path,
          mapper
-       ) do
+       )
+       when type in ["image", "audio"] do
     reference = %{
+      modality: if(type == "audio", do: :audio, else: :image),
+      path: path,
       marker: marker,
       encoding: "base64",
       mime_type: Map.get(block, "mime_type"),
@@ -28,10 +32,10 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.ImageMapper do
           block
 
         {:marker, updated_marker, mime} ->
-          put_image(block, %{"$intellectual_club_file" => updated_marker}, mime)
+          put_media(block, %{"$intellectual_club_file" => updated_marker}, mime)
 
         {:wire, wire, mime} ->
-          put_image(block, wire, mime)
+          put_media(block, wire, wire_mime(mime))
 
         {:omit, text} ->
           omit(block, text)
@@ -40,7 +44,7 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.ImageMapper do
     {mapped, acc}
   end
 
-  defp map_block(_block, _acc, _mapper), do: :skip
+  defp map_block(_block, _acc, _path, _mapper), do: :skip
 
   defp child_key(%{"role" => role}) when is_binary(role) and role != "", do: "content"
 
@@ -54,7 +58,12 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.ImageMapper do
 
   defp format(base64, _mime), do: base64
 
-  defp put_image(block, value, mime) do
+  # Google spells AAC in an MP4 audio container audio/m4a. Keep canonical
+  # audio/mp4 on the compact marker and binding until the wire projection.
+  defp wire_mime("audio/mp4"), do: "audio/m4a"
+  defp wire_mime(mime), do: mime
+
+  defp put_media(block, value, mime) do
     block
     |> Map.put("mime_type", mime)
     |> Map.put("data", value)

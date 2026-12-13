@@ -76,6 +76,51 @@ defmodule IntellectualClubWeb.Bff.ChatUploadsControllerTest do
     end
   end
 
+  test "native audio requires both a configuration opt-in and an adapter that supports it", %{
+    conn: conn
+  } do
+    %{user: actor} = fixture = user_fixture()
+
+    audio =
+      create_configuration!(actor,
+        provider_attrs: [type: :openrouter_chat_completion],
+        supports_audio_input: true
+      )
+
+    images = create_configuration!(actor, supports_image_input: true)
+    unsupported = create_configuration!(actor, supports_audio_input: true)
+    chat = create_empty_chat!(actor, llm_configuration_id: audio.id)
+    path = ~p"/api/bff/chat-uploads/#{chat.id}"
+    attrs = %{"filename" => "clip.wav", "mime_type" => "audio/wav", "size_bytes" => 9}
+
+    upload = conn |> sign_in_conn(fixture) |> post(path, attrs) |> json_response(200)
+    assert get_in(upload, ["upload", "status"]) == "uploading"
+
+    for rejected <- [
+          Map.put(attrs, "mime_type", "image/png"),
+          Map.put(attrs, "mime_type", "video/mp4"),
+          Map.put(attrs, "llm_configuration_id", images.id),
+          Map.put(attrs, "llm_configuration_id", unsupported.id)
+        ] do
+      assert %{"error" => _} =
+               build_conn() |> sign_in_conn(fixture) |> post(path, rejected) |> json_response(422)
+    end
+
+    upload_id = get_in(upload, ["upload", "upload_id"])
+
+    assert {:ok, _} =
+             IntellectualClub.Chat.Uploads.append_chunk(chat.id, upload_id, 0, "not audio", actor)
+
+    policy = IntellectualClub.Chat.UploadPolicy.load_for_chat(chat.id, actor)
+
+    assert {:error, "The attached audio file is invalid or unsupported."} =
+             IntellectualClub.Chat.Uploads.materialize_uploads(chat.id, [upload_id], actor,
+               policy: policy
+             )
+
+    assert {:ok, _} = IntellectualClub.Chat.Uploads.abort_upload(chat.id, upload_id, actor)
+  end
+
   test "chunk upload tracks progress and rejects wrong offsets", %{conn: conn} do
     %{user: actor, password: password} = user_fixture()
     conn = sign_in_conn(conn, actor.username, password)

@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+pub mod inline_audio;
 pub mod inline_image;
 
 pub const DISCOVERY_FUNCTION: &str = "outlet.list_tools";

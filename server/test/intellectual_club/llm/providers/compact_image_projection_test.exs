@@ -2,6 +2,8 @@ defmodule IntellectualClub.Llm.Providers.CompactImageProjectionTest do
   use ExUnit.Case, async: true
 
   alias IntellectualClub.Files.File, as: StoredFile
+  alias IntellectualClub.Llm.Providers.Demo
+  alias IntellectualClub.Llm.Providers.ResponsesWss
   alias IntellectualClub.Llm.Providers.AnthropicMessages.Payload, as: AnthropicPayload
   alias IntellectualClub.Llm.Providers.Common.RequestHydration
   alias IntellectualClub.Llm.Providers.Common.PreparedRequest
@@ -134,6 +136,156 @@ defmodule IntellectualClub.Llm.Providers.CompactImageProjectionTest do
 
     assert get_in(marker, ["$intellectual_club_file", "source_file_external_id"]) ==
              source_file_external_id
+  end
+
+  @audio_adapters [
+    Responses,
+    ResponsesWss,
+    OpenRouterChatCompletion,
+    NvidiaBuildChatCompletion,
+    GoogleInteractions
+  ]
+
+  test "audio input is independent from images in user history, steering and snapshots" do
+    media = audio_content()
+
+    context = %{
+      supports_audio_input: true,
+      supports_image_input: false,
+      model_name: "test",
+      tools: [],
+      parameters: %{}
+    }
+
+    history = [
+      %{
+        role: :user,
+        steps: [%{sequence: 1, items: [%{type: :input, sequence: 1, contents: [media]}]}]
+      }
+    ]
+
+    for adapter <- @audio_adapters do
+      assert adapter.metadata().supports_audio_input
+
+      root =
+        if adapter in [OpenRouterChatCompletion, NvidiaBuildChatCompletion],
+          do: "messages",
+          else: "input"
+
+      initial = adapter.build_initial_request(Map.put(context, :history, history))
+      [user] = initial.raw_request[root]
+      assert initial.request_snapshot.model_input == [user]
+      [placeholder, block] = user["content"]
+      assert placeholder["text"] =~ media.file.external_id
+      assert_audio_marker(adapter, block, media.file.external_id)
+
+      spec = %{type: :steering, sequence: 1, contents: [media]}
+      injected = adapter.inject_steering(%{root => []}, [spec], context)
+      assert injected.raw_request[root] == [user]
+      assert injected.request_snapshot.model_input == [user]
+      replay = [%{role: :assistant, steps: [%{sequence: 1, items: [spec]}]}]
+
+      assert adapter.build_initial_request(Map.put(context, :history, replay)).raw_request[root] ==
+               [user]
+    end
+
+    for adapter <- @audio_adapters ++ [Demo, AnthropicMessages] do
+      supports_audio_input = adapter in [Demo, AnthropicMessages]
+      opts = %{context | supports_audio_input: supports_audio_input, supports_image_input: true}
+
+      initial = adapter.build_initial_request(Map.put(opts, :history, history))
+      json = Jason.encode!(initial.raw_request)
+      assert json =~ media.file.external_id
+      refute json =~ "$intellectual_club_file"
+    end
+  end
+
+  test "Google reprojects opaque function-result media according to the current configuration" do
+    media = audio_content()
+    result = %{name: "read_audio", call_id: "call_1", text: "Retrieved", media_contents: [media]}
+    old_step = GooglePayload.function_result_step(result, supports_audio_input: true)
+
+    opaque = %{
+      kind: :opaque,
+      sequence: 10_000,
+      content_json: %{"google_interaction_step" => old_step}
+    }
+
+    text = %{kind: :text, sequence: 1, content_text: "Retrieved"}
+    item = %{type: :tool_result, sequence: 1, contents: [text, media, opaque]}
+    history = [%{role: :assistant, steps: [%{sequence: 1, items: [item]}]}]
+
+    assert GooglePayload.build_input_steps(history, supports_audio_input: true) == [old_step]
+
+    assert [%{"result" => [%{"text" => "Retrieved"}, %{"text" => placeholder}]}] =
+             GooglePayload.build_input_steps(history, supports_audio_input: false)
+
+    assert placeholder =~ media.file.external_id
+
+    assert %{"is_error" => true} =
+             GooglePayload.function_result_step(
+               Map.put(result, :result_raw, %{"isError" => true})
+             )
+  end
+
+  test "audio formats unsupported by an API are omitted and audio artifacts are never user input" do
+    media = audio_content("audio/flac")
+    context = %{supports_audio_input: true}
+    spec = %{contents: [media]}
+
+    for adapter <- [NvidiaBuildChatCompletion, Responses] do
+      request = adapter.inject_steering(%{}, [spec], context).raw_request
+      assert Jason.encode!(request) =~ "Audio omitted"
+      refute Jason.encode!(request) =~ "$intellectual_club_file"
+    end
+
+    assert [] ==
+             IntellectualClub.Chat.Media.artifact_followup_input_items([spec],
+               supports_audio_input: true
+             )
+  end
+
+  defp audio_content(mime \\ "audio/x-wav;rate=16000") do
+    file = %StoredFile{
+      id: 42,
+      external_id: Ash.UUID.generate(),
+      filename: "clip.wav",
+      mime_type: mime,
+      size_bytes: 64,
+      sha256: String.duplicate("a", 64)
+    }
+
+    %{kind: :media, sequence: 2, external_id: Ash.UUID.generate(), file_id: file.id, file: file}
+  end
+
+  defp assert_audio_marker(adapter, block, external_id) do
+    {reference, encoding} =
+      case adapter do
+        GoogleInteractions ->
+          assert %{"type" => "audio", "mime_type" => "audio/wav", "data" => reference} = block
+          {reference, "base64"}
+
+        adapter when adapter in [Responses, ResponsesWss] ->
+          assert %{"type" => "input_audio", "audio_url" => reference} = block
+          {reference, "data_url"}
+
+        _ ->
+          assert %{
+                   "type" => "input_audio",
+                   "input_audio" => %{"format" => "wav", "data" => reference}
+                 } = block
+
+          {reference, "base64"}
+      end
+
+    assert %{
+             "$intellectual_club_file" => %{
+               "mime_type" => "audio/wav",
+               "encoding" => ^encoding,
+               "source_file_external_id" => ^external_id,
+               "rendition" => %{"kind" => "identity"}
+             }
+           } = reference
   end
 
   test "Responses WSS computes continuation prefixes before marker hydration" do

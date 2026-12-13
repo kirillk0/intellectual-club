@@ -39,6 +39,7 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages do
       ],
       base_url_options: [@anthropic_base_url, @deepseek_anthropic_base_url],
       default_base_url: @anthropic_base_url,
+      supports_audio_input: false,
       supports_model_discovery: true,
       supports_hosted_web_search: true
     }
@@ -85,6 +86,7 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages do
     {system, messages} =
       opts
       |> Map.put(:provider_type, type())
+      |> Map.put(:supports_audio_input, false)
       |> Map.put(:assistant_message_builder, &Payload.history_assistant_message/3)
       |> ChatAdapterHelpers.build_initial_messages()
       |> Payload.from_chat_messages()
@@ -146,7 +148,9 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages do
     payload = RequestPayload.stringify_keys(raw_request)
 
     {_system, steering_messages} =
-      steering_items |> Steering.chat_messages(context, type()) |> Payload.from_chat_messages()
+      steering_items
+      |> Steering.chat_messages(Map.put(context, :supports_audio_input, false), type())
+      |> Payload.from_chat_messages()
 
     steering_blocks = Enum.flat_map(steering_messages, &Map.fetch!(&1, "content"))
 

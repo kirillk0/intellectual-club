@@ -36,6 +36,7 @@ defmodule IntellectualClub.Llm.Providers.OpenRouterChatCompletion do
       ],
       base_url_options: ["https://openrouter.ai/api/v1"],
       default_base_url: "https://openrouter.ai/api/v1",
+      supports_audio_input: true,
       supports_model_discovery: true,
       supports_hosted_web_search: true
     }
@@ -111,6 +112,7 @@ defmodule IntellectualClub.Llm.Providers.OpenRouterChatCompletion do
         |> Map.put(:cache_control_enabled, Map.get(context, :cache_control_enabled, false))
         |> Map.put(:history_length, Map.get(context, :history_length))
         |> Map.put(:supports_image_input, Map.get(context, :supports_image_input, false))
+        |> Map.put(:supports_audio_input, Map.get(context, :supports_audio_input, false))
       )
 
     raw_request =

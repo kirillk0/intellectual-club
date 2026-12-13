@@ -13,10 +13,12 @@ defmodule IntellectualClub.Tools.Drivers.Outlet do
   alias IntellectualClub.Accounts.User
   alias IntellectualClub.BackgroundTasks
   alias IntellectualClub.BackgroundTasks.BackgroundTask
+  alias IntellectualClub.Files
   alias IntellectualClub.Outlets.Runtime
   alias IntellectualClub.Secrets.Prompt, as: SecretPrompt
   alias IntellectualClub.Tools.ExecutionContext
   alias IntellectualClub.Tools.ExecutionResult
+  alias IntellectualClub.Tools.MediaInput
   alias IntellectualClub.Tools.ToolInstance
 
   require Ash.Query
@@ -136,7 +138,12 @@ defmodule IntellectualClub.Tools.Drivers.Outlet do
       when is_binary(function_name) and is_map(args) do
     case Runtime.enqueue_and_wait(tool_instance, function_name, args, execution_context) do
       {:ok, %{text: _text, raw: _raw, media: _media, artifacts: _artifacts} = result} ->
-        {:ok, runtime_execution_result(result)}
+        validate_model_media(
+          runtime_execution_result(result),
+          result.uploaded_files,
+          execution_context,
+          MediaInput.required_modality(tool_instance, function_name)
+        )
 
       {:error, reason} ->
         {:error, to_string(reason || "Outlet call failed.")}
@@ -751,6 +758,55 @@ defmodule IntellectualClub.Tools.Drivers.Outlet do
       artifacts: artifacts
     })
   end
+
+  # The runner's file descriptor is not an authorization grant. Use only files
+  # uploaded by this exact call, and never read payloads inside the Runtime server.
+  defp validate_model_media(
+         %ExecutionResult{media: [_ | _]} = result,
+         uploads,
+         %ExecutionContext{} = context,
+         kind
+       ) do
+    with :ok <- validate_uploads(result.media, uploads, context, kind) do
+      {:ok, result}
+    else
+      {:error, reason} ->
+        Enum.each(uploads, fn {id, _file} -> Files.delete_file_and_maybe_payload(id) end)
+        {:error, reason}
+    end
+  end
+
+  defp validate_model_media(result, _uploads, _context, _kind), do: {:ok, result}
+
+  defp validate_uploads(media, uploads, context, kind) do
+    Enum.reduce_while(media, :ok, fn item, :ok ->
+      with %{file_id: id, file_external_id: uuid, mime_type: mime, sha256: sha} <- item,
+           %{external_id: ^uuid, mime_type: ^mime, sha256: ^sha} <- Map.get(uploads, id),
+           :ok <- validate_upload(id, String.downcase(String.trim(mime)), context, kind) do
+        {:cont, :ok}
+      else
+        {:error, reason} -> {:halt, {:error, reason}}
+        _ -> {:halt, {:error, "Media file was not uploaded by this tool call."}}
+      end
+    end)
+  end
+
+  defp validate_upload(id, "audio/" <> _, context, kind) when kind in [nil, :audio] do
+    with :ok <- MediaInput.ensure_supported(kind, context),
+         {:ok, {_file, payload}} <- Files.load_payload(id),
+         {:ok, _mime} <- MediaInput.detect_mime(:audio, payload, if(kind, do: context)) do
+      :ok
+    else
+      {:error, reason} when is_binary(reason) -> {:error, reason}
+      _ -> {:error, "Cannot read uploaded audio file."}
+    end
+  end
+
+  defp validate_upload(_id, "image/" <> _, context, :image),
+    do: MediaInput.ensure_supported(:image, context)
+
+  defp validate_upload(_id, _mime, _context, nil), do: :ok
+  defp validate_upload(_id, _mime, _context, kind), do: {:error, "Expected a valid #{kind} file."}
 
   defp runner_execution_result(result) when is_map(result) do
     ExecutionResult.normalize(%ExecutionResult{

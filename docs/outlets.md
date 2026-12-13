@@ -391,7 +391,7 @@ Synchronous outlet calls upload artifacts with `POST /api/outlet/calls/:call_id/
 `Content-Type: application/octet-stream`, **not** the document MIME type: sending
 `application/json` or a form type as the transport content type lets the general HTTP
 body parser consume the document before the streaming file endpoint. The response's
-`file` object can be returned as an artifact or image media item.
+`file` object can be returned as an artifact or as an image or audio media item.
 
 Shell outlet `read_image` reads the local file once. Image validation, SHA-256 and
 upload all use that same byte snapshot, never a later read of the path. A writer
@@ -401,6 +401,13 @@ rejected by the decoder. Callers must await file creation before invoking
 WebP files within 2000 px per side and 7.5 MB pass byte for byte; larger or other
 decodable images are downscaled and/or converted by the outlet itself (the server
 never resizes), and the tool result notes the conversion and the unchanged original.
+
+Shell and task container `read_audio(local_path)` are synchronous only. They return
+one `media` item and no `artifacts` or public link. The runner checks a buffered
+prefix for an audio signature and streams the original file without conversion.
+The server validates the uploaded content; a matching signature alone does not
+prove that the file is decodable or supported by the model. As with `read_image`,
+finish writing the source file before calling the tool.
 
 `GET /api/outlet/calls/:call_id/files/:file_id` downloads an authorized attachment.
 Both operations use the outlet bearer token and the server's immutable call context;

@@ -35,6 +35,7 @@ defmodule IntellectualClub.Llm.Providers.NvidiaBuildChatCompletion do
       ],
       base_url_options: ["https://integrate.api.nvidia.com/v1"],
       default_base_url: "https://integrate.api.nvidia.com/v1",
+      supports_audio_input: true,
       supports_model_discovery: true,
       supports_hosted_web_search: false
     }
@@ -106,6 +107,7 @@ defmodule IntellectualClub.Llm.Providers.NvidiaBuildChatCompletion do
         |> Map.put(:cache_control_enabled, false)
         |> Map.put(:history_length, nil)
         |> Map.put(:supports_image_input, Map.get(context, :supports_image_input, false))
+        |> Map.put(:supports_audio_input, Map.get(context, :supports_audio_input, false))
       )
 
     raw_request =
@@ -132,7 +134,11 @@ defmodule IntellectualClub.Llm.Providers.NvidiaBuildChatCompletion do
       payload
       |> RequestPayload.messages()
       |> Steering.append_input(
-        Steering.chat_messages(steering_items, context, type()),
+        Steering.chat_messages(
+          steering_items,
+          context,
+          type()
+        ),
         steering_items,
         :chat
       )

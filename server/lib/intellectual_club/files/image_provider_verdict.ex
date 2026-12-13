@@ -1,8 +1,9 @@
 defmodule IntellectualClub.Files.ImageProviderVerdict do
   @moduledoc """
-  What one LLM configuration did with one image payload, keyed by the payload
-  SHA-256 and the configuration: `:accepted` it in a completed response or
-  `:rejected` it with an image error.
+  Provider observations about an image or audio payload. Confirmed facts apply
+  to all copies (scope "payload"). Ambiguous failures apply only to the source
+  file UUID, so a fresh read of identical bytes can still succeed. The original
+  image table and resource names are retained for compatibility.
 
   Unlike the structural `IntellectualClub.Files.ImageVerdict`, which depends only
   on the bytes, these are facts about a configuration: providers have different
@@ -37,9 +38,15 @@ defmodule IntellectualClub.Files.ImageProviderVerdict do
       constraints(max_length: 64, min_length: 64)
     end
 
+    attribute :scope, :string do
+      allow_nil?(false)
+      primary_key?(true)
+      default("payload")
+    end
+
     attribute :status, :atom do
       allow_nil?(false)
-      constraints(one_of: [:accepted, :rejected])
+      constraints(one_of: [:accepted, :rejected, :suspected])
     end
 
     attribute :details, :string, constraints: [max_length: 1_000]
@@ -66,6 +73,14 @@ defmodule IntellectualClub.Files.ImageProviderVerdict do
       change(set_attribute(:status, :rejected))
       upsert?(true)
       upsert_fields([:status, :details, :updated_at])
+    end
+
+    create :mark_suspected do
+      description("Suppresses a single ambiguous attachment, not every copy of the payload.")
+      accept([:sha256, :llm_configuration_id, :scope, :details])
+      change(set_attribute(:status, :suspected))
+      upsert?(true)
+      upsert_fields([:details, :updated_at])
     end
 
     create :record_accepted do

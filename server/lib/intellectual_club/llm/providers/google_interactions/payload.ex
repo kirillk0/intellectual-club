@@ -152,7 +152,11 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.Payload do
         )
     }
     |> maybe_delete_blank("name")
+    |> put_result_error(result_value(result, :result_raw))
   end
+
+  defp put_result_error(step, %{"isError" => true}), do: Map.put(step, "is_error", true)
+  defp put_result_error(step, _raw), do: step
 
   @spec tool_result_content(term(), term(), keyword()) :: list(map()) | String.t() | map()
   def tool_result_content(text, media_contents, opts \\ []) when is_list(opts) do
@@ -307,8 +311,51 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.Payload do
 
   defp projected_steps(item, opts) do
     case google_step_from_opaque(item) do
-      %{} = step -> [step]
-      _other -> step_from_generic_trace_item(item, opts)
+      %{"type" => "function_result"} = step ->
+        # A saved native step describes the original model, not necessarily
+        # the one replaying this history. Always prefer canonical attachments.
+        case History.media_contents_for_item(item) do
+          [] ->
+            [filter_media(step, "result", opts)]
+
+          media ->
+            [Map.put(step, "result", tool_result_content(History.item_text(item), media, opts))]
+        end
+
+      %{"type" => "user_input"} = step ->
+        [filter_media(step, "content", opts)]
+
+      %{} = step ->
+        [step]
+
+      _other ->
+        step_from_generic_trace_item(item, opts)
+    end
+  end
+
+  defp filter_media(step, key, opts) do
+    case Map.get(step, key) do
+      blocks when is_list(blocks) ->
+        blocks =
+          Enum.map(blocks, fn
+            %{"type" => "audio"} = block ->
+              if opts[:supports_audio_input],
+                do: block,
+                else: %{"type" => "text", "text" => "[Audio omitted: audio input disabled.]"}
+
+            %{"type" => "image"} = block ->
+              if opts[:supports_image_input],
+                do: block,
+                else: %{"type" => "text", "text" => "[Image omitted: image input disabled.]"}
+
+            block ->
+              block
+          end)
+
+        Map.put(step, key, blocks)
+
+      _ ->
+        step
     end
   end
 
@@ -435,6 +482,7 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.Payload do
           )
       }
       |> maybe_delete_blank("name")
+      |> put_result_error(Map.get(meta, "raw"))
     end
   end
 
@@ -495,6 +543,10 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.Payload do
       type == "image" ->
         [RequestPayload.stringify_keys(content)]
 
+      type == "audio" and opts[:supports_audio_input] == true and
+          match?(%{"$intellectual_club_file" => %{}}, content["data"]) ->
+        [RequestPayload.stringify_keys(content)]
+
       true ->
         []
     end
@@ -510,52 +562,23 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.Payload do
     end
   end
 
-  defp media_content_blocks(content, opts) when is_map(content) and is_list(opts) do
-    supports_image_input = Keyword.get(opts, :supports_image_input, false)
-    placeholder = [%{"type" => "text", "text" => Media.placeholder_text(content)}]
+  defp media_content_blocks(content, opts) do
+    placeholder = %{"type" => "text", "text" => Media.placeholder_text(content)}
 
-    if supports_image_input do
-      case NativeModalities.project_media_content(content, Keyword.put(opts, :encoding, :base64)) do
-        {:ok, %{modality: :image, mime_type: mime_type, data_url: data_url}} ->
-          case split_data_url(data_url) do
-            {:ok, data} ->
-              placeholder ++ [%{"type" => "image", "data" => data, "mime_type" => mime_type}]
+    case NativeModalities.project_media_content(content, Keyword.put(opts, :encoding, :base64)) do
+      {:ok, %{modality: modality, mime_type: mime_type, data_url: marker}} ->
+        [
+          placeholder,
+          %{"type" => to_string(modality), "data" => marker, "mime_type" => mime_type}
+        ]
 
-            :error ->
-              placeholder
-          end
+      {:error, text} ->
+        [placeholder, %{"type" => "text", "text" => text}]
 
-        {:error, text} when is_binary(text) ->
-          placeholder ++ [%{"type" => "text", "text" => text}]
-
-        _other ->
-          placeholder
-      end
-    else
-      placeholder
+      :skip ->
+        [placeholder]
     end
   end
-
-  defp split_data_url("data:" <> rest) do
-    case String.split(rest, ",", parts: 2) do
-      [_meta, data] when data != "" -> {:ok, data}
-      _other -> :error
-    end
-  end
-
-  defp split_data_url(%{} = reference) do
-    reference = RequestPayload.stringify_keys(reference)
-
-    case Map.get(reference, "$intellectual_club_file") do
-      %{"version" => 1} ->
-        {:ok, put_in(reference, ["$intellectual_club_file", "encoding"], "base64")}
-
-      _other ->
-        :error
-    end
-  end
-
-  defp split_data_url(_data_url), do: :error
 
   defp normalize_parameters(nil), do: %{}
 
@@ -770,7 +793,10 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.Payload do
   defp sanitize_step(step, "user_input") do
     step
     |> Map.take(["type", "content"])
-    |> Map.put("content", normalize_content_list(Map.get(step, "content")))
+    |> Map.put(
+      "content",
+      normalize_content_list(Map.get(step, "content"), supports_audio_input: true)
+    )
   end
 
   defp sanitize_step(step, "model_output") do
@@ -804,21 +830,23 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.Payload do
 
   defp sanitize_step(step, _type), do: step
 
-  defp normalize_content_list(content) when is_list(content) do
+  defp normalize_content_list(content, opts \\ [])
+
+  defp normalize_content_list(content, opts) when is_list(content) do
     content
     |> Enum.filter(&is_map/1)
     |> Enum.flat_map(fn content ->
-      case payload_content_blocks(content, []) do
+      case payload_content_blocks(content, opts) do
         [] -> []
         blocks -> blocks
       end
     end)
   end
 
-  defp normalize_content_list(content) when is_binary(content),
-    do: payload_content_blocks(content, [])
+  defp normalize_content_list(content, opts) when is_binary(content),
+    do: payload_content_blocks(content, opts)
 
-  defp normalize_content_list(_content), do: []
+  defp normalize_content_list(_content, _opts), do: []
 
   defp maybe_put_content_list(step, key, value) do
     content = normalize_content_list(value)

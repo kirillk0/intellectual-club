@@ -21,7 +21,7 @@ defmodule IntellectualClub.Tools.Drivers.DriverContractTest do
   describe "fixed_functions/1" do
     for {driver, type, expected} <- [
           {NativeArtifactReader, "native-artifact-reader",
-           {:exactly, ["read_file", "search_file", "read_image", "upload_file"]}},
+           {:exactly, ["read_file", "search_file", "read_image", "read_audio", "upload_file"]}},
           {NativeBraveSearch, "native-web-search", {:includes, ["web_search"]}},
           {NativeGameTools, "native-game-tools", {:includes, ["random_select"]}},
           {NativeWebReader, "native-web-reader", {:includes, ["read_url", "search_url"]}}
@@ -50,13 +50,16 @@ defmodule IntellectualClub.Tools.Drivers.DriverContractTest do
       @driver driver
       @instance %ToolInstance{type: type, config: config, secrets: secrets}
 
-      test "#{inspect(driver)} documents read_image as model-only and upload_file with file:// links" do
+      test "#{inspect(driver)} documents read_image and read_audio as model-only and upload_file with file:// links" do
         functions = @driver.fixed_functions(@instance)
         read_image = Enum.find(functions, &(Map.get(&1, "name") == "read_image"))
+        read_audio = Enum.find(functions, &(Map.get(&1, "name") == "read_audio"))
         upload_file = Enum.find(functions, &(Map.get(&1, "name") == "upload_file"))
 
         assert read_image["description"] =~ "model visual inspection only"
         assert read_image["description"] =~ "not attached to the user-visible message"
+        assert read_audio["description"] =~ "not attached to the user-visible message"
+        assert read_audio["schema"]["required"] == read_image["schema"]["required"]
         assert upload_file["description"] =~ "file://<UUID>"
       end
     end

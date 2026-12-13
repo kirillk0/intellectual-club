@@ -98,6 +98,7 @@ defmodule IntellectualClubWeb.Bff.Serializer do
       tag_names: loaded_names(Map.get(configuration, :tags)),
       context_length: configuration.context_length,
       supports_image_input: configuration.supports_image_input,
+      supports_audio_input: LlmConfiguration.audio_input_enabled?(configuration),
       can_edit: loaded_value(Map.get(configuration, :can_edit)),
       shared_incoming: loaded_value(Map.get(configuration, :shared_incoming)),
       shared_outgoing: loaded_value(Map.get(configuration, :shared_outgoing))
@@ -767,8 +768,15 @@ defmodule IntellectualClubWeb.Bff.Serializer do
 
     latest = List.last(errors)
 
+    media_retry =
+      Enum.find(
+        Enum.reverse(errors),
+        &(Map.get(&1, :retry_reason) in ["media_rejected", "image_rejected"])
+      )
+
     %{
       retry_error_count: length(errors),
+      latest_media_retry_step_sequence: media_retry && media_retry.step_sequence,
       latest_retry_error_text: if(latest, do: Map.get(latest, :text), else: nil),
       latest_retry_error_at:
         if(latest, do: normalize_datetime_value(Map.get(latest, :created_at)), else: nil),

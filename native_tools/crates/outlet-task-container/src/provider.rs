@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use bollard::container::{DownloadFromContainerOptions, LogOutput, UploadToContainerOptions};
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use futures_util::StreamExt;
+use outlet_core::inline_audio::upload_inline_audio;
 use outlet_core::inline_image::read_inline_image;
 use outlet_core::{
     CallContext, ExecutionOutcomeUnknown as UnconfirmedExecution, ToolProvider, ToolResult,
@@ -330,7 +331,7 @@ impl ContainerOutlet {
         lease: &ContainerLease,
         args: LocalPathArgs,
         context: &CallContext,
-        media: bool,
+        kind: UploadKind,
     ) -> Result<ToolResult> {
         let path = normalize_path(&args.local_path, false)?;
         let (_, filename) = split_file_path(&path)?;
@@ -369,55 +370,69 @@ impl ContainerOutlet {
         let mut raw = json!({
             "path": path, "sha256": sha256, "size_bytes": size,
         });
-        let (uploaded, notice) = if media {
-            let image = read_inline_image(&output_path).await?;
-            let notice = image.notice(&path);
-            if let Some(conversion) = &image.conversion {
-                raw["conversion"] = serde_json::to_value(conversion)?;
+        let (uploaded, notice) = match kind {
+            UploadKind::Audio => (
+                upload_inline_audio(context, &filename, &output_path).await?,
+                None,
+            ),
+            UploadKind::Image => {
+                let image = read_inline_image(&output_path).await?;
+                let notice = image.notice(&path);
+                if let Some(conversion) = &image.conversion {
+                    raw["conversion"] = serde_json::to_value(conversion)?;
+                }
+                let upload_name = image.upload_file_name(&filename);
+                let uploaded = context
+                    .upload_call_file(&upload_name, image.mime_type, image.bytes)
+                    .await?;
+                (uploaded, notice)
             }
-            let upload_name = image.upload_file_name(&filename);
-            let uploaded = context
-                .upload_call_file(&upload_name, image.mime_type, image.bytes)
-                .await?;
-            (uploaded, notice)
-        } else {
-            let mime_type = mime_guess::from_path(&filename)
-                .first_raw()
-                .unwrap_or("application/octet-stream");
-            let uploaded = context
-                .upload_call_file_path(&filename, mime_type, &output_path)
-                .await?;
-            (uploaded, None)
+            UploadKind::Artifact => {
+                let mime_type = mime_guess::from_path(&filename)
+                    .first_raw()
+                    .unwrap_or("application/octet-stream");
+                let uploaded = context
+                    .upload_call_file_path(&filename, mime_type, &output_path)
+                    .await?;
+                (uploaded, None)
+            }
         };
         let external_id = uploaded
             .get("file_external_id")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if !media && !external_id.is_empty() {
+        if kind == UploadKind::Artifact && !external_id.is_empty() {
             raw["link"] = json!(format!("file://{external_id}"));
         }
-        let mut text = format_file_transfer_text(media, external_id, &path);
+        let mut text = format_file_transfer_text(kind, external_id, &path);
         if let Some(notice) = notice {
             text.push('\n');
             text.push_str(&notice);
         }
         let mut result = ToolResult::new(text, raw);
-        if media {
-            result.media.push(uploaded);
-        } else {
-            result.artifacts.push(uploaded);
+        match kind {
+            UploadKind::Artifact => result.artifacts.push(uploaded),
+            UploadKind::Image | UploadKind::Audio => result.media.push(uploaded),
         }
         Ok(result)
     }
 }
 
-fn format_file_transfer_text(media: bool, external_id: &str, path: &str) -> String {
-    if media {
-        format!("Image {external_id} read from {path}")
-    } else if external_id.is_empty() {
-        format!("File uploaded from {path}")
-    } else {
-        format!("File {external_id} uploaded from {path}\nLink: file://{external_id}")
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UploadKind {
+    Artifact,
+    Image,
+    Audio,
+}
+
+fn format_file_transfer_text(kind: UploadKind, external_id: &str, path: &str) -> String {
+    match kind {
+        UploadKind::Audio => format!("Audio {external_id} retrieved from {path}"),
+        UploadKind::Image => format!("Image {external_id} read from {path}"),
+        UploadKind::Artifact if external_id.is_empty() => format!("File uploaded from {path}"),
+        UploadKind::Artifact => {
+            format!("File {external_id} uploaded from {path}\nLink: file://{external_id}")
+        }
     }
 }
 
@@ -443,7 +458,8 @@ fn container_tool_specs(default_timeout: Duration) -> Vec<ToolSpec> {
         })).with_background_support(),
         ToolSpec::new("download_file", "Download a chat attachment into the task container; create parent directories as needed.", download_schema),
         ToolSpec::new("upload_file", "Upload a regular file from the task container as a user-visible artifact and return its file://<UUID> link. Archive directories yourself first; symlinks are not followed.", path_schema.clone()),
-        ToolSpec::new("read_image", "Read an image from the task container for model visual inspection only; not attached to the user-visible message.", path_schema),
+        ToolSpec::new("read_image", "Read an image from the task container for model visual inspection only; not attached to the user-visible message.", path_schema.clone()),
+        ToolSpec::new("read_audio", "Read an audio file from the task container for model listening only; not attached to the user-visible message.", path_schema),
     ]
 }
 
@@ -504,11 +520,8 @@ impl ToolProvider for ContainerOutlet {
                 let operation = async {
                     match other {
                         Request::Download(args) => self.download_file(&lease, args, &context).await,
-                        Request::Upload(args) => {
-                            self.upload_file(&lease, args, &context, false).await
-                        }
-                        Request::Image(args) => {
-                            self.upload_file(&lease, args, &context, true).await
+                        Request::Upload(args, kind) => {
+                            self.upload_file(&lease, args, &context, kind).await
                         }
                         Request::Run(_) => unreachable!(),
                     }
@@ -624,8 +637,7 @@ struct DownloadFileArgs {
 enum Request {
     Run(RunCommandArgs),
     Download(DownloadFileArgs),
-    Upload(LocalPathArgs),
-    Image(LocalPathArgs),
+    Upload(LocalPathArgs, UploadKind),
 }
 impl Request {
     fn parse(name: &str, args: Value) -> Result<Self> {
@@ -641,16 +653,17 @@ impl Request {
                 normalize_path(&args.local_path, false)?;
                 Ok(Self::Download(args))
             }
-            "upload_file" | "read_image" => {
+            _ => {
+                let kind = match name {
+                    "upload_file" => UploadKind::Artifact,
+                    "read_image" => UploadKind::Image,
+                    "read_audio" => UploadKind::Audio,
+                    _ => bail!("Unknown container tool: {name}"),
+                };
                 let args: LocalPathArgs = serde_json::from_value(args)?;
                 normalize_path(&args.local_path, false)?;
-                Ok(if name == "upload_file" {
-                    Self::Upload(args)
-                } else {
-                    Self::Image(args)
-                })
+                Ok(Self::Upload(args, kind))
             }
-            _ => bail!("Unknown container tool: {name}"),
         }
     }
 }
@@ -919,10 +932,28 @@ mod tests {
     fn file_tools_document_visibility_and_return_canonical_links() {
         let tools = container_tool_specs(Duration::from_secs(300));
         let read_image = tools.iter().find(|tool| tool.name == "read_image").unwrap();
-        assert!(read_image.description.contains("model visual inspection only"));
+        assert!(read_image
+            .description
+            .contains("model visual inspection only"));
         assert!(read_image
             .description
             .contains("not attached to the user-visible message"));
+
+        let read_audio = tools.iter().find(|tool| tool.name == "read_audio").unwrap();
+        assert!(read_audio
+            .description
+            .contains("not attached to the user-visible message"));
+        assert!(!read_audio.supports_background);
+        assert_eq!(read_audio.input_schema, read_image.input_schema);
+        assert!(matches!(
+            Request::parse("read_audio", json!({"local_path": "recording.wav"})),
+            Ok(Request::Upload(_, UploadKind::Audio))
+        ));
+        assert!(Request::parse("read_audio", json!({"local_path": "folder/"})).is_err());
+        assert_eq!(
+            format_file_transfer_text(UploadKind::Audio, "a", "/workspace/clip.wav"),
+            "Audio a retrieved from /workspace/clip.wav"
+        );
 
         let upload_file = tools
             .iter()
@@ -932,7 +963,7 @@ mod tests {
 
         assert_eq!(
             format_file_transfer_text(
-                false,
+                UploadKind::Artifact,
                 "11111111-2222-3333-4444-555555555555",
                 "/workspace/report.docx"
             ),
@@ -940,7 +971,7 @@ mod tests {
         );
         assert_eq!(
             format_file_transfer_text(
-                true,
+                UploadKind::Image,
                 "11111111-2222-3333-4444-555555555555",
                 "/workspace/page.png"
             ),

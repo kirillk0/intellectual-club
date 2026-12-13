@@ -205,11 +205,12 @@ defmodule IntellectualClub.Chat.ChatDraftAttachment do
       with {:ok, attachment} <- matching(chat_id, spec, actor),
            {:ok, file} <- Ash.get(Files.File, selected_file_id(attachment), authorize?: false),
            :ok <-
-             UploadPolicy.validate_file_spec(
+             UploadPolicy.validate_staged_file(
                file.filename,
                file.mime_type,
                file.size_bytes,
-               policy
+               policy,
+               file.id
              ),
            {:ok, copied} <- Files.duplicate_file(file.id) do
         {:cont, {:ok, ids ++ [copied.id]}}

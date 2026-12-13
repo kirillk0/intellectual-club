@@ -14,7 +14,7 @@ defmodule IntellectualClubWeb.Bff.ChatPollPayload do
   @step_fields ~w(id chat_message_id sequence created_at updated_at finished_at status stop_reason response_final input_tokens output_tokens cached_input_tokens reasoning_tokens first_token_at last_token_at cost)a
   @item_fields ~w(id chat_message_step_id sequence type tool_call_item_id updated_at)a
   @content_fields ~w(id chat_message_item_id sequence kind file_id updated_at)a
-  @retry_fields ~w(retry_error_count latest_retry_error_text latest_retry_error_at latest_retry_error_step_sequence)a
+  @retry_fields ~w(retry_error_count latest_retry_error_text latest_retry_error_at latest_retry_error_step_sequence latest_media_retry_step_sequence)a
 
   @doc "Cheap cursor polling; revisions describe metadata, never accumulated text."
   def cursor_response(message, actor, runtime, params, meta) do

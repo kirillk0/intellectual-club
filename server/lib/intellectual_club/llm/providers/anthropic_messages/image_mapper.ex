@@ -4,7 +4,7 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages.ImageMapper do
   alias IntellectualClub.Llm.Providers.Common.ImageTraversal
 
   def map_request_images(request, acc, mapper) when is_function(mapper, 2) do
-    ImageTraversal.map(request, acc, ["messages"], &map_block(&1, &2, mapper), &child_key/1)
+    ImageTraversal.map(request, acc, ["messages"], &map_block(&1, &2, &3, mapper), &child_key/1)
   end
 
   defp map_block(
@@ -13,9 +13,12 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages.ImageMapper do
            "source" => %{"data" => %{"$intellectual_club_file" => %{} = marker}}
          } = block,
          acc,
+         path,
          mapper
        ) do
     reference = %{
+      modality: :image,
+      path: path,
       marker: marker,
       encoding: "base64",
       mime_type: get_in(block, ["source", "media_type"]),
@@ -43,7 +46,7 @@ defmodule IntellectualClub.Llm.Providers.AnthropicMessages.ImageMapper do
     {mapped, acc}
   end
 
-  defp map_block(_block, _acc, _mapper), do: :skip
+  defp map_block(_block, _acc, _path, _mapper), do: :skip
 
   defp child_key(%{"role" => role}) when is_binary(role) and role != "", do: "content"
 

@@ -133,11 +133,13 @@
           <div
             v-if="showRetryNotice"
             class="working-retry-notice"
-            :title="latestRetryErrorText"
+            :title="retryStatusTitle"
           >
-            <span class="working-retry-notice__label">{{ translate('Latest transient error') }}</span>
-            <span v-if="latestRetryStepSequence != null" class="working-retry-notice__step">
-              · {{ translate('Step') }} {{ latestRetryStepSequence }}
+            <span class="working-retry-notice__label">
+              {{ showMediaWarning ? translate('Media omitted') : translate('Latest transient error') }}
+            </span>
+            <span v-if="retryNoticeStep != null" class="working-retry-notice__step">
+              · {{ translate('Step') }} {{ retryNoticeStep }}
             </span>
             <span class="working-retry-notice__text">{{ latestRetryErrorPreview }}</span>
           </div>
@@ -421,8 +423,16 @@ const retryChainResolvedSuccessfully = computed(
 const showProminentRetryDiagnostics = computed(
   () => retryErrorCount.value > 0 && !retryChainResolvedSuccessfully.value
 );
-const latestRetryErrorPreview = computed(() => firstMeaningfulLine(latestRetryErrorText.value));
+// A successful retry resolves a transient error, but does not restore omitted attachments.
+const mediaRetryStep = computed(() => props.summary?.latest_media_retry_step_sequence);
+const showMediaWarning = computed(() => mediaRetryStep.value != null &&
+  (mediaRetryStep.value === latestRetryStepSequence.value || !showProminentRetryDiagnostics.value));
+const retryNoticeStep = computed(() => showMediaWarning.value ? mediaRetryStep.value : latestRetryStepSequence.value);
+const latestRetryErrorPreview = computed(() => showMediaWarning.value
+  ? translate('The provider could not process some media. The affected attachments were replaced with text.')
+  : firstMeaningfulLine(latestRetryErrorText.value));
 const retryStatusLabel = computed(() => {
+  if (showMediaWarning.value) return translate('Media omitted');
   const count = retryErrorCount.value;
   if (count <= 0 || !showProminentRetryDiagnostics.value) return '';
 
@@ -436,9 +446,11 @@ const retryStatusLabel = computed(() => {
     ? translate('Transient retry error')
     : translate('{count} transient retry errors', { count });
 });
-const retryStatusTitle = computed(() => latestRetryErrorText.value || retryStatusLabel.value);
+const retryStatusTitle = computed(() => showMediaWarning.value
+  ? latestRetryErrorPreview.value
+  : latestRetryErrorText.value || retryStatusLabel.value);
 const showRetryNotice = computed(
-  () => showProminentRetryDiagnostics.value && latestRetryErrorPreview.value !== ''
+  () => showMediaWarning.value || (showProminentRetryDiagnostics.value && latestRetryErrorPreview.value !== '')
 );
 
 const nowMs = ref(Date.now());

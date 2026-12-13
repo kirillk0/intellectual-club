@@ -81,6 +81,11 @@ defmodule IntellectualClubWeb.Bff.LlmProvidersControllerTest do
 
       demo = Enum.find(types, &(&1["type"] == "demo"))
       assert demo["supports_hosted_web_search"] == false
+
+      for type <- [google, nvidia, openrouter, responses, responses_wss],
+          do: assert(type["supports_audio_input"] == true)
+
+      for type <- [demo, anthropic], do: assert(type["supports_audio_input"] == false)
     end
   end
 
@@ -94,7 +99,8 @@ defmodule IntellectualClubWeb.Bff.LlmProvidersControllerTest do
     "id" => "gpt-5.5",
     "label" => "gpt-5.5",
     "context_length" => 272_000,
-    "supports_image_input" => true
+    "supports_image_input" => true,
+    "supports_audio_input" => false
   }
 
   @bearer {"authorization", "Bearer test-key"}
@@ -116,7 +122,8 @@ defmodule IntellectualClubWeb.Bff.LlmProvidersControllerTest do
          "id" => "nvidia/nemotron-3-nano-30b-a3b",
          "label" => "nvidia/nemotron-3-nano-30b-a3b",
          "context_length" => nil,
-         "supports_image_input" => nil
+         "supports_image_input" => nil,
+         "supports_audio_input" => nil
        }
      ], "", [@bearer]},
     {"loads OpenRouter tool-capable models", :openrouter_chat_completion, "",
@@ -141,13 +148,15 @@ defmodule IntellectualClubWeb.Bff.LlmProvidersControllerTest do
          "id" => "openai/gpt-5-mini",
          "label" => "GPT 5 Mini",
          "context_length" => 128_000,
-         "supports_image_input" => true
+         "supports_image_input" => true,
+         "supports_audio_input" => false
        },
        %{
          "id" => "anthropic/claude-sonnet-4.5",
          "label" => "anthropic/claude-sonnet-4.5",
          "context_length" => 200_000,
-         "supports_image_input" => false
+         "supports_image_input" => false,
+         "supports_audio_input" => false
        }
      ], "supported_parameters=tools", [@bearer]},
     {"loads Anthropic models", :anthropic_messages, "",
@@ -169,7 +178,8 @@ defmodule IntellectualClubWeb.Bff.LlmProvidersControllerTest do
          "id" => "claude-sonnet-4-20250514",
          "label" => "Claude Sonnet 4",
          "context_length" => nil,
-         "supports_image_input" => nil
+         "supports_image_input" => nil,
+         "supports_audio_input" => nil
        }
      ], "", @anthropic_headers},
     {"treats a missing Anthropic-compatible model list as empty", :anthropic_messages,
@@ -195,7 +205,8 @@ defmodule IntellectualClubWeb.Bff.LlmProvidersControllerTest do
          "id" => "gpt-5.4",
          "label" => "gpt-5.4",
          "context_length" => 272_000,
-         "supports_image_input" => true
+         "supports_image_input" => true,
+         "supports_audio_input" => false
        }
      ], "client_version=1.0.0", []},
     {"parses the Google models schema", :google_interactions, "",
@@ -205,7 +216,8 @@ defmodule IntellectualClubWeb.Bff.LlmProvidersControllerTest do
           %{
             "name" => "models/gemini-2.5-flash-lite",
             "displayName" => "Gemini 2.5 Flash-Lite",
-            "inputTokenLimit" => 1_048_576
+            "inputTokenLimit" => 1_048_576,
+            "supportedInputModalities" => ["IMAGE", "AUDIO"]
           }
         ]
       }},
@@ -214,7 +226,8 @@ defmodule IntellectualClubWeb.Bff.LlmProvidersControllerTest do
          "id" => "gemini-2.5-flash-lite",
          "label" => "Gemini 2.5 Flash-Lite",
          "context_length" => 1_048_576,
-         "supports_image_input" => true
+         "supports_image_input" => true,
+         "supports_audio_input" => true
        }
      ], "", [{"x-goog-api-key", "test-key"}]}
   ]

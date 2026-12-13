@@ -53,6 +53,7 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions.ModelDiscovery do
       label: CommonModelDiscovery.label_or_id(Map.get(model, "displayName"), id),
       context_length:
         CommonModelDiscovery.parse_positive_integer(Map.get(model, "inputTokenLimit")),
+      supports_audio_input: CommonModelDiscovery.supports_audio_input?(model),
       supports_image_input: supports_image_input?(model)
     }
   end

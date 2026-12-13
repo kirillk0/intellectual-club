@@ -15,7 +15,8 @@ defmodule IntellectualClub.Outlets.Runtime do
 
   use GenServer
 
-  alias IntellectualClub.Outlets.Config
+  alias IntellectualClub.Files
+  alias IntellectualClub.Outlets.{BackgroundTaskSupervisor, Config}
   alias IntellectualClub.Tools.ExecutionContext
 
   require Logger
@@ -82,11 +83,16 @@ defmodule IntellectualClub.Outlets.Runtime do
           {:ok, map()} | {:error, String.t()}
   def enqueue_and_wait(tool_instance, function_name, args, execution_context \\ nil)
       when is_map(tool_instance) and is_binary(function_name) and is_map(args) do
-    GenServer.call(
-      __MODULE__,
-      {:enqueue_and_wait, tool_instance, function_name, args, execution_context},
-      :infinity
-    )
+    request = {:enqueue_and_wait, tool_instance, function_name, args, execution_context}
+
+    case GenServer.call(__MODULE__, request, :infinity) do
+      {:with_uploads, runtime, ref, reply} ->
+        send(runtime, {:uploads_received, ref})
+        reply
+
+      reply ->
+        reply
+    end
   end
 
   @spec background_control_and_wait(
@@ -150,6 +156,25 @@ defmodule IntellectualClub.Outlets.Runtime do
   def fetch_running_call(tool_instance, call_id)
       when is_map(tool_instance) and is_binary(call_id) do
     GenServer.call(__MODULE__, {:fetch_running_call, tool_instance, call_id}, 5_000)
+  end
+
+  @doc "Binds a server-side upload to the running call that authorized it."
+  @spec register_uploaded_file(tool_instance(), String.t(), Files.File.t()) ::
+          :ok | {:error, :not_found}
+  def register_uploaded_file(tool_instance, call_id, %Files.File{} = file) do
+    case GenServer.call(
+           __MODULE__,
+           {:register_uploaded_file, tool_instance.id, call_id, file},
+           5_000
+         ) do
+      :ok ->
+        :ok
+
+      {:error, :not_found} = error ->
+        # The call ended while the server was receiving this upload.
+        Files.delete_file_and_maybe_payload(file.id)
+        error
+    end
   end
 
   @spec online?(tool_instance()) :: boolean()
@@ -242,8 +267,8 @@ defmodule IntellectualClub.Outlets.Runtime do
   end
 
   def handle_call(:reset, _from, state) do
-    drain_waiters(state, "Outlet runtime was reset.")
-    {:reply, :ok, %{instances: %{}, waiter_index: %{}}}
+    state = drain_waiters(state, "Outlet runtime was reset.")
+    {:reply, :ok, %{state | instances: %{}}}
   end
 
   def handle_call({:poll, tool_instance, payload}, from, state) do
@@ -446,6 +471,24 @@ defmodule IntellectualClub.Outlets.Runtime do
     end
   end
 
+  def handle_call({:register_uploaded_file, tool_id, call_id, file}, _from, state) do
+    case get_in(state.instances, [tool_id, :running, call_id]) do
+      %{operation: "execute"} = call ->
+        uploads = Map.put(Map.get(call, :uploaded_files, %{}), file.id, file)
+
+        state =
+          put_in(
+            state.instances[tool_id].running[call_id],
+            Map.put(call, :uploaded_files, uploads)
+          )
+
+        {:reply, :ok, state}
+
+      _ ->
+        {:reply, {:error, :not_found}, state}
+    end
+  end
+
   def handle_call({:complete, tool_instance, payload}, _from, state) do
     tool_instance_id = tool_instance.id
     cfg = Config.from_tool_instance(tool_instance)
@@ -530,28 +573,26 @@ defmodule IntellectualClub.Outlets.Runtime do
                   _ -> []
                 end
 
-              {waiter, instance, state} =
-                pop_call_waiter(instance, state, tool_instance_id, call_id)
+              {waiter, call_waiters} = Map.pop(instance.call_waiters, call_id)
+              running = Map.delete(instance.running, call_id)
+              instance = %{instance | running: running, call_waiters: call_waiters}
+              uploads = Map.get(call, :uploaded_files, %{})
 
-              instance = %{instance | running: Map.delete(instance.running, call_id)}
+              reply =
+                if status == "done" do
+                  {:ok,
+                   %{
+                     text: result_text,
+                     raw: result_raw,
+                     media: result_media,
+                     artifacts: result_artifacts,
+                     uploaded_files: uploads
+                   }}
+                else
+                  {:error, error_text |> blank_to_default("Outlet call failed.")}
+                end
 
-              if waiter do
-                reply =
-                  if status == "done" do
-                    {:ok,
-                     %{
-                       text: result_text,
-                       raw: result_raw,
-                       media: result_media,
-                       artifacts: result_artifacts
-                     }}
-                  else
-                    {:error, error_text |> blank_to_default("Outlet call failed.")}
-                  end
-
-                GenServer.reply(waiter.from, reply)
-              end
-
+              state = reply_to_call(state, waiter, reply, Map.keys(uploads))
               state = put_instance(state, tool_instance_id, instance)
               {:reply, :ok, state}
           end
@@ -589,10 +630,21 @@ defmodule IntellectualClub.Outlets.Runtime do
     end
   end
 
+  def handle_info({:uploads_received, ref}, state) do
+    case Map.get(state.waiter_index, ref) do
+      {:unclaimed_uploads, _ids} -> {:noreply, forget_waiter(state, ref)}
+      _ -> {:noreply, state}
+    end
+  end
+
   def handle_info({:DOWN, monitor_ref, :process, _pid, _reason}, state) do
     case Map.get(state.waiter_index, monitor_ref) do
       nil ->
         {:noreply, state}
+
+      {:unclaimed_uploads, ids} ->
+        cleanup_uploads_async(ids)
+        {:noreply, %{state | waiter_index: Map.delete(state.waiter_index, monitor_ref)}}
 
       {:poll, tool_instance_id, poll_id} ->
         {state, _dropped?} =
@@ -1294,20 +1346,27 @@ defmodule IntellectualClub.Outlets.Runtime do
     {instance, state}
   end
 
-  defp pop_call_waiter(instance, state, _tool_instance_id, call_id) do
-    {waiter, call_waiters} = Map.pop(instance.call_waiters, call_id)
-    instance = %{instance | call_waiters: call_waiters}
+  # Sending a reply is not proof of receipt. Keep the caller monitor until
+  # enqueue_and_wait acknowledges the handoff, before any subsequent DOWN.
+  defp reply_to_call(state, %{from: from, monitor_ref: ref}, {:ok, _} = reply, [_ | _] = ids) do
+    GenServer.reply(from, {:with_uploads, self(), ref, reply})
+    put_in(state.waiter_index[ref], {:unclaimed_uploads, ids})
+  end
 
-    state =
-      if waiter do
-        Process.demonitor(waiter.monitor_ref, [:flush])
-        waiter_index = Map.delete(state.waiter_index, waiter.monitor_ref)
-        %{state | waiter_index: waiter_index}
-      else
-        state
-      end
+  defp reply_to_call(state, waiter, reply, ids) do
+    cleanup_uploads_async(ids)
 
-    {waiter, instance, state}
+    if waiter do
+      GenServer.reply(waiter.from, reply)
+      forget_waiter(state, waiter.monitor_ref)
+    else
+      state
+    end
+  end
+
+  defp forget_waiter(state, ref) do
+    Process.demonitor(ref, [:flush])
+    %{state | waiter_index: Map.delete(state.waiter_index, ref)}
   end
 
   defp maybe_deliver_tasks(instance, state, _tool_instance_id, now_ms) do
@@ -1386,7 +1445,8 @@ defmodule IntellectualClub.Outlets.Runtime do
 
       instance ->
         pending = Enum.reject(instance.pending, &(&1.call_id == call_id))
-        running = Map.delete(instance.running, call_id)
+        {call, running} = Map.pop(instance.running, call_id)
+        discard_call_uploads([call])
         call_waiters = Map.delete(instance.call_waiters, call_id)
         instance = %{instance | pending: pending, running: running, call_waiters: call_waiters}
         put_instance(state, tool_instance_id, instance)
@@ -1451,8 +1511,9 @@ defmodule IntellectualClub.Outlets.Runtime do
         {instance_acc, state_acc}
       end)
 
-    instance = %{instance | running: Map.drop(instance.running, call_ids)}
-    {instance, state}
+    {failed, running} = Map.split(instance.running, call_ids)
+    discard_call_uploads(Map.values(failed))
+    {%{instance | running: running}, state}
   end
 
   defp fail_all_calls(instance, waiter_index, tool_instance_id, error_text) do
@@ -1464,9 +1525,45 @@ defmodule IntellectualClub.Outlets.Runtime do
       end)
 
     _tool_instance_id = tool_instance_id
+    discard_call_uploads(Map.values(instance.running))
 
     instance = %{instance | pending: [], running: %{}, call_waiters: %{}}
     {instance, waiter_index}
+  end
+
+  # Only server-registered uploads belong to the call, never IDs from the runner.
+  defp discard_call_uploads(calls) do
+    ids = for %{uploaded_files: uploads} <- calls, {id, _file} <- uploads, do: id
+    cleanup_uploads_async(ids)
+  end
+
+  defp cleanup_uploads_async([]), do: :ok
+
+  defp cleanup_uploads_async(ids) do
+    task = fn -> Enum.each(ids, &delete_upload/1) end
+
+    case Task.Supervisor.start_child(BackgroundTaskSupervisor, task) do
+      {:ok, _pid} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("Outlet upload cleanup failed to start: #{inspect(reason)}")
+    end
+  catch
+    :exit, reason -> Logger.warning("Outlet upload cleanup unavailable: #{inspect(reason)}")
+  end
+
+  defp delete_upload(id) do
+    case Files.delete_file_and_maybe_payload(id) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("Failed to delete outlet upload #{id}: #{inspect(reason)}")
+    end
+  catch
+    kind, reason ->
+      Logger.warning("Failed to delete outlet upload #{id}: #{inspect({kind, reason})}")
   end
 
   defp blank_to_default(value, default) when is_binary(value) and is_binary(default) do
@@ -1494,7 +1591,7 @@ defmodule IntellectualClub.Outlets.Runtime do
     if Code.ensure_loaded?(module) and function_exported?(module, function_name, length(args)) do
       _ =
         Task.Supervisor.start_child(
-          IntellectualClub.Outlets.BackgroundTaskSupervisor,
+          BackgroundTaskSupervisor,
           fn ->
             try do
               apply(module, function_name, args)
@@ -1521,7 +1618,7 @@ defmodule IntellectualClub.Outlets.Runtime do
   end
 
   defp await_background_notification_tasks(deadline_ms) do
-    supervisor = IntellectualClub.Outlets.BackgroundTaskSupervisor
+    supervisor = BackgroundTaskSupervisor
 
     if Process.whereis(supervisor) do
       case Task.Supervisor.children(supervisor) do
@@ -1542,23 +1639,11 @@ defmodule IntellectualClub.Outlets.Runtime do
   end
 
   defp drain_waiters(state, error_text) do
-    Enum.each(state.instances, fn {_tool_instance_id, instance} ->
-      case instance.poll_waiter do
-        nil ->
-          :ok
-
-        waiter ->
-          if waiter.timer_ref, do: Process.cancel_timer(waiter.timer_ref)
-          Process.demonitor(waiter.monitor_ref, [:flush])
-          maybe_reply_prev_poll(waiter)
-      end
-
-      Enum.each(instance.call_waiters, fn {_call_id, waiter} ->
-        Process.demonitor(waiter.monitor_ref, [:flush])
-        GenServer.reply(waiter.from, {:error, error_text})
-      end)
+    Enum.reduce(state.instances, state, fn {id, instance}, state ->
+      {instance, state, waiter} = pop_poll_waiter(instance, state, id)
+      maybe_reply_prev_poll(waiter)
+      {_instance, waiter_index} = fail_all_calls(instance, state.waiter_index, id, error_text)
+      %{state | waiter_index: waiter_index}
     end)
-
-    :ok
   end
 end

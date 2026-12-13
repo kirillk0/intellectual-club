@@ -4,6 +4,7 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReaderTest do
   alias IntellectualClub.Chat.ChatMessageContent
 
   alias IntellectualClub.Files
+  alias IntellectualClub.Tools.BindingResolver
   alias IntellectualClub.Tools.Drivers.NativeArtifactReader
   alias IntellectualClub.Tools.ExecutionContext
   alias IntellectualClub.Tools.DocumentReader
@@ -260,6 +261,110 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReaderTest do
     assert text =~ "Second DOCX needle paragraph"
     assert raw["file_id"] == file.external_id
     assert raw["pages_total"] >= 1
+  end
+
+  test "read_audio rejects a recognized recording that the API cannot express" do
+    %{user: actor} = user_fixture()
+    reader = create_tool_instance!(actor, type: "native-artifact-reader")
+    flac = <<"fLaC", 1::1, 0::7, 34::24, 0::80, 44_100::20, 0::172, 0xFF, 0xF8, 0::32>>
+    {source, context} = create_context_file!(actor, "voice.wav", "audio/wav", flac)
+
+    context = %{
+      context
+      | supports_audio_input: true,
+        provider_type: "nvidia_build_chat_completion"
+    }
+
+    assert {:error, message} =
+             NativeArtifactReader.execute(
+               reader,
+               "read_audio",
+               %{"file_id" => source.external_id},
+               context
+             )
+
+    assert message =~ "WAV or MP3"
+  end
+
+  test "read_audio authorizes the source, detects its MIME and gives the model a separate file" do
+    %{user: actor} = user_fixture()
+    reader = create_tool_instance!(actor, type: "native-artifact-reader")
+
+    payload =
+      <<"RIFF", 38::little-32, "WAVEfmt ", 16::little-32, 1::little-16, 1::little-16,
+        8000::little-32, 16000::little-32, 2::little-16, 16::little-16, "data", 2::little-32,
+        0::16>>
+
+    {source, context} =
+      create_context_file!(actor, "recording.bin", "application/octet-stream", payload)
+
+    args = %{"file_id" => source.external_id}
+
+    assert {:ok, result} =
+             NativeArtifactReader.execute(reader, "read_audio", args, %{
+               context
+               | supports_audio_input: true,
+                 supports_image_input: false
+             })
+
+    assert [%{mime_type: "audio/wav"} = media] = result.media
+    assert result.artifacts == []
+    assert result.raw["file_id"] == source.external_id
+    assert {:ok, {copy, ^payload}} = Files.load_payload(media.file_id)
+    assert copy.mime_type == "audio/wav"
+    refute copy.id == source.id
+    refute copy.external_id == source.external_id
+
+    assert {:error, "File not found or not available in this chat."} =
+             NativeArtifactReader.execute(reader, "read_audio", args, %{
+               context
+               | chat_id: create_chat!(actor).id
+             })
+  end
+
+  test "read_audio rejects mislabeled payloads without trusting a file extension" do
+    %{user: actor} = user_fixture()
+    reader = create_tool_instance!(actor, type: "native-artifact-reader")
+    {source, context} = create_context_file!(actor, "recording.wav", "audio/wav", png_1x1())
+
+    assert {:error, reason} =
+             NativeArtifactReader.execute(
+               reader,
+               "read_audio",
+               %{"file_id" => source.external_id},
+               context
+             )
+
+    assert reason =~ "audio"
+  end
+
+  test "the prompt and schemas advertise only supported native readers, leaving MCP names alone" do
+    %{user: actor} = user_fixture()
+    reader = create_tool_instance!(actor, type: "native-artifact-reader", alias: "files")
+    mcp = create_tool_instance!(actor, type: "mcp-http", alias: "external")
+    create_tool_function!(actor, mcp, name: "read_audio")
+
+    for {audio?, image?} <- [{true, false}, {false, true}, {false, false}, {true, true}] do
+      config =
+        create_configuration!(actor,
+          provider_attrs: %{type: :openrouter_chat_completion},
+          supports_audio_input: audio?,
+          supports_image_input: image?
+        )
+
+      chat = create_chat!(actor, llm_configuration_id: config.id)
+      create_chat_tool_binding!(actor, chat, reader)
+      create_chat_tool_binding!(actor, chat, mcp)
+      resolution = BindingResolver.resolve_for_chat(chat, actor)
+      names = Enum.map(resolution.tools_payload, &get_in(&1, ["function", "name"]))
+      assert "external__read_audio" in names
+      assert "files__upload_file" in names
+
+      for {name, expected?} <- [{"files__read_audio", audio?}, {"files__read_image", image?}] do
+        assert name in names == expected?
+        assert String.contains?(resolution.tool_context, name) == expected?
+      end
+    end
   end
 
   test "read_image gives model media its own file with the detected MIME type" do

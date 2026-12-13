@@ -1,7 +1,7 @@
 defmodule IntellectualClub.Generation.RequestImageProviderRejectionTest do
   @moduledoc """
   `IntellectualClub.Generation.RequestImages.ProviderRejection`: recognizing
-  provider errors that reject a request image, selecting the images to blame
+  provider errors that reject request media, selecting the images to blame
   among those an attempt sent and the diagnostic stored with the rejection.
   """
 
@@ -9,6 +9,220 @@ defmodule IntellectualClub.Generation.RequestImageProviderRejectionTest do
 
   alias IntellectualClub.Generation.RequestImages.ProviderRejection
   alias IntellectualClub.TestSupport.ProviderImageRejections
+
+  describe "classify/1" do
+    test "distinguishes invalid audio from model support and overall limits" do
+      for {text, reason} <- [
+            {"Unable to process input audio.", :content},
+            {"Failed to decode the audio file", :content},
+            {"Unsupported audio format: AAC", :content},
+            {"Invalid MIME type: audio/foo", :content},
+            {"MIME type 'audio/mp4' is not supported", :content},
+            {"The audio data you provided does not represent a valid audio file.", :content},
+            {"Audio input modality is not enabled for this model", :unsupported},
+            {"This model does not support audio input", :unsupported},
+            {"Unsupported input modality: audio", :unsupported},
+            {"unsupported_input_audio", :unsupported},
+            {"Too many audio files", :limit},
+            {"The total audio duration exceeds the limit", :limit}
+          ] do
+        meta = %{status_code: 400, error_text: text}
+        assert ProviderRejection.classify(meta) == %{modality: :audio, reason: reason, path: nil}
+        refute ProviderRejection.image_rejection?(meta)
+      end
+    end
+
+    test "resource limits, unsupported endpoints and contradictory paths do not poison the file" do
+      alias IntellectualClub.Generation.RequestImages.Recovery
+
+      sent = [
+        %{
+          modality: :image,
+          source_file_external_id: Ash.UUID.generate(),
+          sha256: "hash",
+          accepted?: false,
+          path: ["messages", 12, "content", 0, "content", 2]
+        }
+      ]
+
+      assert %{reason: :limit} =
+               ProviderRejection.classify(%{
+                 status_code: 400,
+                 error_text: "input_image image_url could not parse image: Memory limit exceeded"
+               })
+
+      assert %{reason: :unsupported} =
+               ProviderRejection.classify(%{
+                 status_code: 404,
+                 error_text: "No endpoints found that support audio input"
+               })
+
+      path = ["messages", 12, "content", 0, "tool_result", "content", 2, "image", "source"]
+      error = %{modality: :image, reason: :content, path: path}
+      assert %{reason: :provider_rejected} = Recovery.plan(sent, error)
+
+      assert %{reason: :suspected} =
+               Recovery.plan(sent, %{error | path: ["input", 4, "content", 1]})
+    end
+
+    test "names the broader media category when no modality can be singled out" do
+      meta = %{status_code: 422, error_text: "Failed to process one or more media inputs."}
+      assert ProviderRejection.classify(meta) == %{modality: :media, reason: :content, path: nil}
+    end
+
+    test "a specific media code cannot override a model support error or cumulative limit" do
+      meta = %{
+        status_code: 400,
+        raw_response: %{"error" => %{"code" => "invalid_audio"}},
+        error_text: "Audio input is not supported by this model"
+      }
+
+      assert %{modality: :audio, reason: :unsupported} = ProviderRejection.classify(meta)
+
+      assert %{modality: :audio, reason: :limit} =
+               ProviderRejection.classify(%{meta | error_text: "Audio data exceeds 64 MiB"})
+    end
+
+    test "a 413 requires an explicit media limit, not just a bad file or large request" do
+      meta = %{status_code: 413, error_text: "Request entity too large"}
+      refute ProviderRejection.classify(meta)
+      refute ProviderRejection.classify(%{meta | error_text: "Could not process image"})
+
+      assert %{modality: :audio, reason: :limit} =
+               ProviderRejection.classify(%{meta | error_text: "Audio payload too large"})
+    end
+
+    test "uses structured provider error codes in the absence of an HTTP status" do
+      meta = %{
+        error_kind: "provider",
+        raw_response: %{"error" => %{"code" => "audio_too_large", "message" => "Bad input"}}
+      }
+
+      assert %{modality: :audio, reason: :limit} = ProviderRejection.classify(meta)
+      refute ProviderRejection.classify(%{meta | error_kind: "network"})
+
+      meta = %{
+        error_kind: "provider",
+        raw_response: %{
+          "error" => %{"type" => "invalid_request_error", "code" => "invalid_audio"}
+        }
+      }
+
+      assert %{modality: :audio, reason: :content} = ProviderRejection.classify(meta)
+    end
+
+    test "keeps an indexed param, not a root-only param" do
+      error = %{"message" => "Invalid audio data", "param" => "input[0].content[1].audio_url"}
+      meta = %{status_code: 400, raw_response: %{"error" => error}}
+
+      assert %{modality: :audio, path: ["input", 0, "content", 1, "audio_url"]} =
+               ProviderRejection.classify(meta)
+
+      for param <- [
+            nil,
+            "input",
+            "input[0]",
+            "tools[0].parameters",
+            "input[0].content[99999999999]"
+          ] do
+        assert %{path: nil} =
+                 ProviderRejection.classify(
+                   put_in(meta, [:raw_response, "error", "param"], param)
+                 )
+      end
+    end
+
+    test "accepts dotted paths in native error text, never paths in upstream errors" do
+      text =
+        "messages.12.content.0.tool_result.content.2.image.source.base64: image exceeds 10 MB maximum"
+
+      meta = %{status_code: 400, error_text: text}
+
+      assert %{
+               reason: :limit,
+               modality: :image,
+               path: [
+                 "messages",
+                 12,
+                 "content",
+                 0,
+                 "tool_result",
+                 "content",
+                 2,
+                 "image",
+                 "source",
+                 "base64"
+               ]
+             } =
+               ProviderRejection.classify(meta)
+
+      assert %{path: nil} =
+               ProviderRejection.classify(Map.put(meta, :provider, :openrouter_chat_completion))
+
+      raw = %{"error" => %{"metadata" => %{"raw" => text}}}
+      assert %{path: nil} = ProviderRejection.classify(Map.put(meta, :raw_response, raw))
+    end
+
+    test "only a unique field violation can identify a block" do
+      first = %{"field" => "input[3].result[0].data", "description" => "Invalid audio data"}
+      second = %{first | "field" => "input[3].result[1].data"}
+      fields = %{"fieldViolations" => [first]}
+      raw = %{"error" => %{"status" => "INVALID_ARGUMENT", "details" => [fields]}}
+      meta = %{error_kind: "provider", raw_response: raw}
+
+      assert %{modality: :audio, reason: :content, path: ["input", 3, "result", 0, "data"]} =
+               ProviderRejection.classify(meta)
+
+      both =
+        put_in(meta, [:raw_response, "error", "details"], [
+          %{"fieldViolations" => [first, second]}
+        ])
+
+      assert %{modality: :audio, path: nil} = ProviderRejection.classify(both)
+    end
+
+    test "does not recover policy, technical, unrelated or generic errors" do
+      for {status, text} <- [
+            {400, "Invalid request"},
+            {400, "Invalid audio output format"},
+            {400, "Could not process image generation request"},
+            {422, "Unable to process audio: internal server error"},
+            {422, "Unable to process audio: content policy violation"},
+            {400, "Could not process audio: context length exceeded"},
+            {400, "Could not process audio: invalid API key"},
+            {400, "Cannot decode input video"},
+            {401, "Bad credentials: invalid audio"},
+            {429, "Invalid audio"},
+            {500, "Invalid audio"}
+          ] do
+        refute ProviderRejection.classify(%{status_code: status, error_text: text})
+      end
+
+      refute ProviderRejection.classify(nil)
+
+      refute ProviderRejection.classify(%{
+               status_code: 400,
+               raw_response: %{"output" => [%{"message" => "Invalid audio"}]}
+             })
+    end
+
+    test "limits scanning of large strings and omits inline data from diagnostics" do
+      payload = String.duplicate("A", 8_000)
+
+      refute ProviderRejection.classify(%{
+               status_code: 400,
+               error_text: payload <> " Invalid audio"
+             })
+
+      meta = %{
+        status_code: 400,
+        error_text: "Invalid audio data: data:audio/mpeg;base64," <> payload
+      }
+
+      assert ProviderRejection.details("responses", meta) ==
+               "responses: Invalid audio data: [media]"
+    end
+  end
 
   describe "image_rejection?/1" do
     for {name, meta} <- ProviderImageRejections.rejections() do

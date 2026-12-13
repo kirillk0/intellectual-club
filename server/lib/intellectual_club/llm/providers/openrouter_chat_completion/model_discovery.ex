@@ -49,6 +49,7 @@ defmodule IntellectualClub.Llm.Providers.OpenRouterChatCompletion.ModelDiscovery
       label: CommonModelDiscovery.label_or_id(Map.get(model, "name"), id),
       context_length:
         CommonModelDiscovery.parse_positive_integer(Map.get(model, "context_length")),
+      supports_audio_input: CommonModelDiscovery.supports_audio_input?(model),
       supports_image_input:
         CommonModelDiscovery.input_modalities_include_image?(
           get_in(model, ["architecture", "input_modalities"])

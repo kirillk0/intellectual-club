@@ -3,6 +3,7 @@ defmodule IntellectualClub.Chat.UploadPolicy do
   Chat attachment policy derived from the current bot and configuration.
   """
 
+  alias IntellectualClub.AudioProcessor
   alias IntellectualClub.Bots.Bot
   alias IntellectualClub.Chat.Chat
   alias IntellectualClub.Chat.Media
@@ -10,10 +11,14 @@ defmodule IntellectualClub.Chat.UploadPolicy do
   alias IntellectualClub.Tools.BindingResolver
 
   @default_max_file_size_bytes 500 * 1024 * 1024
+  # Avoid materializing large uploads just for preflight. Request preparation validates
+  # all native audio, including files above this threshold and historical attachments.
+  @preflight_bytes 1024 * 1024
 
   @type t :: %{
           allow_any_files: boolean(),
           allow_images: boolean(),
+          allow_audio: boolean(),
           max_file_size_bytes: pos_integer()
         }
 
@@ -25,7 +30,10 @@ defmodule IntellectualClub.Chat.UploadPolicy do
     chat =
       Ash.get!(Chat, chat_id,
         actor: actor,
-        load: [:bot, :llm_configuration],
+        load: [
+          :bot,
+          llm_configuration: [:supports_image_input, :supports_audio_input, provider: [:type]]
+        ],
         strict?: true
       )
 
@@ -48,12 +56,15 @@ defmodule IntellectualClub.Chat.UploadPolicy do
 
   def load_for_chat_configuration(chat_id, configuration_id, actor)
       when is_integer(chat_id) and is_integer(configuration_id) do
-    case Ash.get(LlmConfiguration, configuration_id, actor: actor) do
+    case Ash.get(LlmConfiguration, configuration_id,
+           actor: actor,
+           load: [provider: [:type]],
+           strict?: true
+         ) do
       {:ok, %LlmConfiguration{id: ^configuration_id} = configuration} ->
         chat = Ash.get!(Chat, chat_id, actor: actor, load: [:bot], strict?: true)
-        tool_resolution = BindingResolver.resolve_for_chat(chat, actor)
-
         chat = %{chat | llm_configuration_id: configuration.id, llm_configuration: configuration}
+        tool_resolution = BindingResolver.resolve_for_chat(chat, actor)
 
         {:ok, from_chat(chat, artifact_tools_available: tool_resolution.artifact_tools_available)}
 
@@ -86,6 +97,7 @@ defmodule IntellectualClub.Chat.UploadPolicy do
     %{
       allow_any_files: allow_any_files,
       allow_images: allow_images,
+      allow_audio: allow_any_files or LlmConfiguration.audio_input_enabled?(configuration),
       max_file_size_bytes: normalize_max_file_size(bot && bot.max_file_size_bytes)
     }
   end
@@ -93,7 +105,14 @@ defmodule IntellectualClub.Chat.UploadPolicy do
   @spec validate_upload(Plug.Upload.t(), t()) :: :ok | {:error, String.t()}
   def validate_upload(%Plug.Upload{} = upload, policy) when is_map(policy) do
     with {:ok, stat} <- File.stat(upload.path),
-         :ok <- validate_file_spec(upload.filename, upload.content_type, stat.size, policy) do
+         :ok <-
+           validate_staged_file(
+             upload.filename,
+             upload.content_type,
+             stat.size,
+             policy,
+             upload.path
+           ) do
       :ok
     else
       {:error, :enoent} ->
@@ -108,6 +127,34 @@ defmodule IntellectualClub.Chat.UploadPolicy do
   end
 
   def validate_upload(_other, _policy), do: {:error, "Invalid file upload."}
+
+  @doc "Rechecks a new attachment against its destination before publishing the message."
+  def validate_staged_file(filename, mime_type, size, policy, source) do
+    with :ok <- validate_file_spec(filename, mime_type, size, policy) do
+      if size <= @preflight_bytes and not policy.allow_any_files and audio_mime_type?(mime_type) do
+        validate_audio(source, size)
+      else
+        :ok
+      end
+    end
+  end
+
+  defp validate_audio(source, size) do
+    with {:ok, path} <- audio_path(source),
+         {:ok, {:ok, bytes}} <- File.open(path, [:read, :raw, :binary], &:file.read(&1, size + 1)),
+         true <- byte_size(bytes) == size,
+         {:ok, _metadata} <- AudioProcessor.validate(bytes) do
+      :ok
+    else
+      _ -> {:error, "The attached audio file is invalid or unsupported."}
+    end
+  end
+
+  defp audio_path(path) when is_binary(path), do: {:ok, path}
+
+  defp audio_path(file_id) when is_integer(file_id) do
+    with {:ok, {_file, path}} <- IntellectualClub.Files.load_path(file_id), do: {:ok, path}
+  end
 
   @spec validate_file_spec(String.t() | nil, String.t() | nil, integer(), t()) ::
           :ok | {:error, String.t()}
@@ -143,17 +190,35 @@ defmodule IntellectualClub.Chat.UploadPolicy do
 
   defp validate_type(_mime_type, %{allow_any_files: true}), do: :ok
 
-  defp validate_type(mime_type, %{allow_images: true}) do
-    if Media.image_mime_type?(mime_type) do
-      :ok
-    else
-      {:error, "Only image files are allowed for the current bot and configuration."}
+  defp validate_type(mime_type, policy) do
+    images? = Map.get(policy, :allow_images, false)
+    audio? = Map.get(policy, :allow_audio, false)
+
+    cond do
+      images? and Media.image_mime_type?(mime_type) ->
+        :ok
+
+      audio? and audio_mime_type?(mime_type) ->
+        :ok
+
+      images? and audio? ->
+        {:error, "Only image and audio files are allowed for the current bot and configuration."}
+
+      images? ->
+        {:error, "Only image files are allowed for the current bot and configuration."}
+
+      audio? ->
+        {:error, "Only audio files are allowed for the current bot and configuration."}
+
+      true ->
+        {:error, "File uploads are disabled for the current bot and configuration."}
     end
   end
 
-  defp validate_type(_mime_type, _policy) do
-    {:error, "File uploads are disabled for the current bot and configuration."}
-  end
+  defp audio_mime_type?(mime_type) when is_binary(mime_type),
+    do: String.starts_with?(String.downcase(String.trim(mime_type)), "audio/")
+
+  defp audio_mime_type?(_mime_type), do: false
 
   defp normalize_max_file_size(value) when is_integer(value) and value > 0, do: value
   defp normalize_max_file_size(_other), do: @default_max_file_size_bytes

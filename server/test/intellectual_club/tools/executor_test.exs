@@ -2,6 +2,7 @@ defmodule IntellectualClub.Tools.ExecutorTest do
   use ExUnit.Case, async: true
 
   alias IntellectualClub.Tools.BackgroundTasksTool
+  alias IntellectualClub.Tools.ExecutionContext
   alias IntellectualClub.Tools.ExecutionResult
   alias IntellectualClub.Tools.Executor
   alias IntellectualClub.Tools.ToolInstance
@@ -18,9 +19,10 @@ defmodule IntellectualClub.Tools.ExecutorTest do
       {"native-web-reader", ~w(read_url search_url), []},
       {"native-knowledge-library", ~w(search_blocks),
        ~w(list_blocks read_block create_block edit_block delete_block)},
-      {"native-artifact-reader", [], ~w(read_file search_file read_image upload_file)},
+      {"native-artifact-reader", [], ~w(read_file search_file read_image read_audio upload_file)},
       {"native-game-tools", [], ~w(random_select)},
-      {"ssh", [], ~w(run_command run_command_background download_file upload_file read_image)}
+      {"ssh", [],
+       ~w(run_command run_command_background download_file upload_file read_image read_audio)}
     ]
 
     Enum.each(cases, fn {type, safe, ordinary} ->
@@ -44,6 +46,18 @@ defmodule IntellectualClub.Tools.ExecutorTest do
     refute Executor.safe_to_interrupt?(bg_tools, "background_tasks__cancel", nil)
     refute Executor.safe_to_interrupt?(bg_tools, "background_tasks__unknown", nil)
     refute Executor.safe_to_interrupt?(%{}, "background_tasks__wait", nil)
+  end
+
+  test "pinned reader names cannot bypass the executing model's modalities" do
+    context = %ExecutionContext{supports_image_input: false, supports_audio_input: false}
+
+    for type <- ["ssh", "native-artifact-reader"], name <- ["read_audio", "read_image"] do
+      tools = %{"files" => %ToolInstance{type: type}}
+      result = Executor.execute_llm_tool(tools, "files__" <> name, %{}, context)
+      assert result.raw["isError"]
+      assert result.raw["code"] == "unsupported_media_modality"
+      assert result.media == []
+    end
   end
 
   test "sanitize_execution_result removes null bytes recursively" do

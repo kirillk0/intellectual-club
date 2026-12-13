@@ -408,46 +408,42 @@ defmodule IntellectualClub.Generation.Persistence do
     end)
   end
 
-  def retry_attempt_before_step!(message_id, step_sequence)
-      when is_integer(message_id) and is_integer(step_sequence) and step_sequence > 1 do
+  @doc "Resume the immediately preceding retry chain, not retries of earlier tool rounds."
+  def retry_state_before_step!(message_id, step_sequence) do
     actor = actor_for_message!(message_id)
 
-    case get_step_by_sequence(message_id, step_sequence - 1, actor) do
-      %ChatMessageStep{} = step ->
-        step
-        |> load_step_with_items!(actor)
-        |> retry_attempt_from_step()
+    with %ChatMessageStep{} = step <- get_step_by_sequence(message_id, step_sequence - 1, actor),
+         %{"attempt" => attempt} = meta <-
+           step |> load_step_with_items!(actor) |> retry_metadata_from_step() do
+      used? =
+        Map.get_lazy(meta, "media_retry_used", fn ->
+          legacy_media_retry?(message_id, step_sequence, attempt)
+        end)
 
-      nil ->
-        nil
+      {attempt, used? == true}
+    else
+      _ -> {0, false}
     end
   end
 
-  def retry_attempt_before_step!(_message_id, _step_sequence), do: nil
-
-  @doc """
-  Whether any step of the message before `step_sequence` was retried because a
-  provider rejected a request image (`"retry_reason": "image_rejected"` in the
-  metadata of its retry error), regardless of later transient retries. One query.
-  """
-  def image_rejection_retried_before_step?(message_id, step_sequence)
-      when is_integer(message_id) and is_integer(step_sequence) and step_sequence > 1 do
+  # Old snapshots don't have an explicit flag. Only inspect the predecessor's chain.
+  defp legacy_media_retry?(message_id, step_sequence, attempts) do
     actor = actor_for_message!(message_id)
+    first = max(step_sequence - attempts, 1)
 
     ChatMessageContent
     |> Ash.Query.filter(
       kind == :opaque and chat_message_item.type == :error and
         chat_message_item.chat_message_step.chat_message_id == ^message_id and
+        chat_message_item.chat_message_step.sequence >= ^first and
         chat_message_item.chat_message_step.sequence < ^step_sequence and
-        fragment("(? ->> 'retry_reason') = 'image_rejected'", content_json)
+        fragment("(? ->> 'retry_reason') IN ('image_rejected', 'media_rejected')", content_json)
     )
     |> Ash.Query.select([:id])
     |> Ash.Query.limit(1)
     |> Ash.read_one!(actor: actor)
     |> is_struct(ChatMessageContent)
   end
-
-  def image_rejection_retried_before_step?(_message_id, _step_sequence), do: false
 
   def mark_step_done!(step_id) when is_integer(step_id) do
     actor = actor_for_step!(step_id)
@@ -1590,15 +1586,15 @@ defmodule IntellectualClub.Generation.Persistence do
     delay_ms = Keyword.get(opts, :retry_delay_ms)
     retry_in = retry_delay_text(delay_ms)
     detail = error_text |> to_string() |> String.trim()
-    image_rejected? = Keyword.get(opts, :retry_reason) == :image_rejected
+    media_rejected? = Keyword.get(opts, :retry_reason) in [:image_rejected, :media_rejected]
 
     prefix =
-      case {image_rejected?, attempt} do
+      case {media_rejected?, attempt} do
         {true, value} when is_integer(value) and value > 0 ->
-          "The provider rejected an image on attempt #{value}."
+          "The provider rejected media on attempt #{value}."
 
         {true, _other} ->
-          "The provider rejected an image."
+          "The provider rejected media."
 
         {false, value} when is_integer(value) and value > 0 ->
           "Transient provider error on attempt #{value}."
@@ -1608,8 +1604,8 @@ defmodule IntellectualClub.Generation.Persistence do
       end
 
     suffix =
-      case {image_rejected?, retry_in} do
-        {true, _retry_in} -> " Retrying with the suspected images replaced by text."
+      case {media_rejected?, retry_in} do
+        {true, _retry_in} -> " Retrying with the affected attachments replaced by text."
         {false, ""} -> " Retrying."
         {false, value} -> " Retrying in #{value}."
       end
@@ -1647,6 +1643,18 @@ defmodule IntellectualClub.Generation.Persistence do
     |> maybe_put_metadata("error_kind", Keyword.get(opts, :error_kind))
     |> maybe_put_metadata("retryable", Keyword.get(opts, :retryable))
     |> maybe_put_metadata("retry_reason", retry_reason(Keyword.get(opts, :retry_reason)))
+    |> maybe_put_metadata("media_omissions", media_omissions(opts))
+    |> maybe_put_metadata("media_retry_used", Keyword.get(opts, :media_retry_used))
+  end
+
+  defp media_omissions(opts) do
+    case Keyword.get(opts, :media_omissions) do
+      map when is_map(map) and map_size(map) > 0 ->
+        Map.new(map, fn {id, reason} -> {id, Atom.to_string(reason)} end)
+
+      _ ->
+        nil
+    end
   end
 
   defp retry_reason(reason) when is_atom(reason) and not is_nil(reason),
@@ -1658,7 +1666,7 @@ defmodule IntellectualClub.Generation.Persistence do
   defp maybe_put_metadata(map, _key, value) when is_binary(value) and value == "", do: map
   defp maybe_put_metadata(map, key, value), do: Map.put(map, key, value)
 
-  defp retry_attempt_from_step(%ChatMessageStep{} = step) do
+  defp retry_metadata_from_step(%ChatMessageStep{} = step) do
     step.items
     |> List.wrap()
     |> ordered_by_sequence()
@@ -1670,19 +1678,11 @@ defmodule IntellectualClub.Generation.Persistence do
       |> Enum.filter(&(&1.kind == :opaque))
       |> Enum.map(&Map.get(&1, :content_json))
     end)
-    |> Enum.find_value(&retry_attempt_from_metadata/1)
+    |> Enum.find(fn
+      %{"retryable" => true, "attempt" => n} when is_integer(n) and n > 0 -> true
+      _ -> false
+    end)
   end
-
-  defp retry_attempt_from_metadata(%{} = metadata) do
-    if Map.get(metadata, "retryable") == true do
-      case Map.get(metadata, "attempt") do
-        attempt when is_integer(attempt) and attempt > 0 -> attempt
-        _other -> nil
-      end
-    end
-  end
-
-  defp retry_attempt_from_metadata(_metadata), do: nil
 
   defp create_contents!(%ChatMessageItem{} = item, contents, actor) when is_list(contents) do
     item.id

@@ -12,6 +12,8 @@ defmodule IntellectualClub.Tools.ExecutionContext do
     :step_id,
     :generation_fence_token,
     :provider_type,
+    :supports_image_input,
+    :supports_audio_input,
     :available_file_external_ids,
     :available_secret_binding_external_ids,
     :tool_call_item_id,

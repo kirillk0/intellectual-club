@@ -40,6 +40,7 @@ vi.mock('@/api/jsonApi', async () => {
 
 import { HttpError } from '@/api/client';
 import CrudHeader from '@/components/CrudHeader.vue';
+import EditableCombobox from '@/components/EditableCombobox.vue';
 import LlmConfigurationTagsPickerModal from '@/components/LlmConfigurationTagsPickerModal.vue';
 import { useNavigationStack } from '@/features/stack/navigationStack';
 import { serverStateQueryClient } from '@/features/serverState/queryClient';
@@ -62,6 +63,7 @@ type ConfigurationAttributes = {
   output_price_per_million_tokens: number | null;
   supports_cache_control: boolean;
   supports_image_input: boolean;
+  supports_audio_input: boolean;
   fix_role_alteration: boolean;
   can_edit: boolean;
   shared_incoming: boolean;
@@ -84,6 +86,7 @@ const defaultAttributes: ConfigurationAttributes = {
   output_price_per_million_tokens: null,
   supports_cache_control: false,
   supports_image_input: false,
+  supports_audio_input: false,
   fix_role_alteration: false,
   can_edit: true,
   shared_incoming: false,
@@ -197,7 +200,7 @@ describe('LlmConfigurationEditView standard parameters', () => {
           types: [
             { type: 'responses', supports_hosted_web_search: true },
             { type: 'responses_wss', supports_hosted_web_search: true },
-            { type: 'openrouter_chat_completion', supports_hosted_web_search: true },
+            { type: 'openrouter_chat_completion', supports_hosted_web_search: true, supports_audio_input: true },
             { type: 'google_interactions', supports_hosted_web_search: true },
             { type: 'anthropic_messages', supports_hosted_web_search: true },
             { type: 'nvidia_build_chat_completion', supports_hosted_web_search: false },
@@ -206,7 +209,11 @@ describe('LlmConfigurationEditView standard parameters', () => {
         };
       }
       if (path.endsWith('/shares')) return { group_ids: [] };
-      if (path.endsWith('/models')) return { models: [] };
+      if (path.endsWith('/models')) return { models: [
+        { id: 'audio-model', supports_audio_input: true, supports_image_input: false },
+        { id: 'vision-model', supports_audio_input: false, supports_image_input: true },
+        { id: 'unknown', supports_audio_input: null },
+      ] };
       throw new Error(`Unexpected GET request: ${path}`);
     });
     clientMocks.put.mockReset();
@@ -403,6 +410,48 @@ describe('LlmConfigurationEditView standard parameters', () => {
     expect(view.get('#llm-configuration-output-price').attributes('disabled')).toBeDefined();
   });
 
+  it('uses discovered audio input and clears it when the model or provider changes', async () => {
+    const view = await mountView('/catalogs/llm-configurations/new');
+    const provider = view.get<HTMLSelectElement>('select.full');
+    const models = view.getComponent(EditableCombobox);
+    const audio = view.get<HTMLInputElement>('#llm-configuration-audio-input');
+    expect(audio.element.disabled).toBe(true);
+    await provider.setValue('4');
+    await flushPromises();
+    expect(audio.element.disabled).toBe(false);
+    for (const name of ['vision-model', 'unknown', 'custom']) {
+      models.vm.$emit('update:modelValue', 'audio-model');
+      await nextTick();
+      expect(audio.element.checked).toBe(true);
+      models.vm.$emit('update:modelValue', name);
+      await nextTick();
+      expect(audio.element.checked).toBe(false);
+    }
+    models.vm.$emit('update:modelValue', 'audio-model');
+    await nextTick();
+    await audio.setValue(false);
+    models.vm.$emit('update:modelValue', 'audio-model');
+    await nextTick();
+    expect(audio.element.checked).toBe(true);
+    await provider.setValue('9');
+    await flushPromises();
+    expect(audio.element.checked).toBe(false);
+    expect(audio.element.disabled).toBe(true);
+  });
+
+  it('preserves a saved manual audio setting until the checkbox is changed', async () => {
+    jsonApiMocks.get.mockResolvedValue(configurationDocument({ supports_audio_input: true }));
+    jsonApiMocks.update.mockResolvedValue(configurationDocument({ supports_audio_input: false }));
+    const view = await mountView('/catalogs/llm-configurations/27');
+    const audio = view.get<HTMLInputElement>('#llm-configuration-audio-input');
+    expect(audio.element.checked).toBe(true);
+    await audio.setValue(false);
+    expect(header(view).props('dirty')).toBe(true);
+    header(view).vm.$emit('save');
+    await vi.waitFor(() => expect(jsonApiMocks.update).toHaveBeenCalledTimes(1));
+    expect(jsonApiMocks.update.mock.calls[0]?.[3]).toMatchObject({ supports_audio_input: false });
+  });
+
   it('enables hosted web search by provider type and preserves the value across unsupported types', async () => {
     const view = await mountView('/catalogs/llm-configurations/new');
     const provider = view.get<HTMLSelectElement>('select.full');
@@ -485,6 +534,9 @@ describe('LlmConfigurationEditView standard parameters', () => {
       'Hosted web search',
       'Hosted web search is not available for this provider type.',
       'Images from messages are passed to the model.',
+      'Supports audio input',
+      'Audio input is not available for this provider type.',
+      'Audio from messages and tools is passed to the model.',
       'Limits',
       'Low',
       'Manual prices must be non-negative.',

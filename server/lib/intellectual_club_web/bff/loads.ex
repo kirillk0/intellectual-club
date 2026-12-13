@@ -126,12 +126,13 @@ defmodule IntellectualClubWeb.Bff.Loads do
       :note,
       :enabled,
       :context_length,
-      :supports_image_input
+      :supports_image_input,
+      :supports_audio_input
     ]
   end
 
   def llm_configuration_option_load do
-    [:can_edit, :shared_incoming, :shared_outgoing, tags: [:id, :name]]
+    [:can_edit, :shared_incoming, :shared_outgoing, tags: [:id, :name], provider: [:type]]
   end
 
   def knowledge_block_option_select do

@@ -1,6 +1,7 @@
 defmodule IntellectualClub.OutletsReconciliationTest do
   use IntellectualClub.DataCase, async: false
 
+  alias IntellectualClub.Files
   alias IntellectualClub.Outlets.Runtime
   alias IntellectualClub.Tools.ToolInstance
 
@@ -31,6 +32,61 @@ defmodule IntellectualClub.OutletsReconciliationTest do
     assert {:ok, %{tasks: [discovery]}} = poll(context, 1, [])
     complete(context, discovery.call_id)
     context
+  end
+
+  describe "call uploads" do
+    test "an error discards registered uploads but not files named by the runner", context do
+      {waiter, call} = claim(context, 2, [])
+      user_file = create_file!()
+      first = register_upload(context, call)
+      second = register_upload(context, call)
+      assert first.sha256 == user_file.sha256
+      descriptor = %{"file_id" => user_file.id, "file_external_id" => user_file.external_id}
+
+      payload =
+        Map.merge(context.runner, %{
+          "call_id" => call.call_id,
+          "status" => "error",
+          "error_text" => "reader failed",
+          "result_media" => [descriptor],
+          "result_artifacts" => [descriptor]
+        })
+
+      assert :ok = Runtime.complete(context.tool, payload)
+      assert {:error, "reader failed"} = Task.await(waiter)
+      assert_discarded(first)
+      assert_discarded(second)
+      assert {:ok, {_, "content"}} = Files.load_payload(user_file.id)
+    end
+
+    test "caller cancellation discards uploads before the runner completes", context do
+      {waiter, call} = claim(context, 2, [])
+      file = register_upload(context, call)
+
+      assert nil == Task.shutdown(waiter, :brutal_kill)
+      assert_discarded(file)
+      assert {:error, :not_found} = Runtime.fetch_running_call(context.tool, call.call_id)
+    end
+
+    test "uploads are discarded if the caller dies with the reply still unread", context do
+      {waiter, call} = claim(context, 2, [])
+      file = register_upload(context, call)
+
+      # Hold the caller between the server sending the reply and the caller receiving it.
+      assert :erlang.suspend_process(waiter.pid)
+      complete(context, call.call_id)
+      assert nil == Task.shutdown(waiter, :brutal_kill)
+      assert_discarded(file)
+    end
+
+    test "completion without a waiter cannot transfer ownership of an upload", context do
+      assert :ok = Runtime.enqueue_if_absent(context.tool, "inspect", %{})
+      assert {:ok, %{tasks: [call]}} = poll(context, 2, [])
+      file = register_upload(context, call)
+
+      complete(context, call.call_id)
+      assert_discarded(file)
+    end
   end
 
   test "a fresh empty snapshot fails calls lost with a poll response and releases their waiters",
@@ -118,6 +174,8 @@ defmodule IntellectualClub.OutletsReconciliationTest do
        context do
     {missing_waiter, missing} = claim(context, 2, [])
     {tracked_waiter, tracked} = claim(context, 3, [missing.call_id])
+    discarded = register_upload(context, missing)
+    retained = register_upload(context, tracked)
     assert :ok = Runtime.enqueue_if_absent(context.tool, "next_call", %{})
     tool = %{context.tool | config: %{"max_concurrency" => 2}}
 
@@ -128,12 +186,17 @@ defmodule IntellectualClub.OutletsReconciliationTest do
 
     complete(context, tracked.call_id)
     complete(context, next.call_id)
-    assert {:ok, _result} = Task.await(tracked_waiter)
+    assert {:ok, %{uploaded_files: uploads}} = Task.await(tracked_waiter)
+    assert uploads == %{retained.id => retained}
+    assert_discarded(discarded)
+    assert :ok = Runtime.reset!()
+    assert {:ok, {_, "content"}} = Files.load_payload(retained.id)
   end
 
   test "a conflicting runner cannot reconcile calls and a restarted runner resets the sequence",
        context do
     {waiter, call} = claim(context, 100, [])
+    file = register_upload(context, call)
     competing = %{context | runner: Map.put(context.runner, "runner_id", "another-runner")}
     assert {:error, :runner_already_active} = poll(competing, 101, [])
     assert {:ok, _call} = Runtime.fetch_running_call(context.tool, call.call_id)
@@ -141,13 +204,15 @@ defmodule IntellectualClub.OutletsReconciliationTest do
     restarted = %{context | runner: Map.put(context.runner, "runner_session_id", "new-session")}
     assert {:ok, %{tasks: [discovery]}} = poll(restarted, 1, [])
     assert {:error, "Runner session replaced before completion."} = Task.await(waiter)
+    assert_discarded(file)
     assert {:error, :not_found} = Runtime.fetch_running_call(context.tool, call.call_id)
     complete(restarted, discovery.call_id)
     assert {:ok, %{tasks: []}} = poll(restarted, 2, [])
   end
 
   test "disconnect timeout still applies to runners reporting active calls", context do
-    {waiter, _call} = claim(context, 2, [])
+    {waiter, call} = claim(context, 2, [])
+    file = register_upload(context, call)
     now = System.monotonic_time(:millisecond)
 
     :sys.replace_state(Runtime, fn state ->
@@ -159,6 +224,17 @@ defmodule IntellectualClub.OutletsReconciliationTest do
     send(Process.whereis(Runtime), :sweep)
     _state = :sys.get_state(Runtime)
     assert {:error, "Runner disconnected."} = Task.await(waiter)
+    assert_discarded(file)
+  end
+
+  defp register_upload(context, call) do
+    file = create_file!()
+    assert :ok = Runtime.register_uploaded_file(context.tool, call.call_id, file)
+    file
+  end
+
+  defp assert_discarded(file) do
+    wait_until(fn -> Files.get_by_external_id(file.external_id) == {:error, :not_found} end)
   end
 
   defp poll(context, sequence, active_call_ids, overrides \\ %{}) do

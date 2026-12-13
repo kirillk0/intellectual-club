@@ -13,6 +13,7 @@ defmodule IntellectualClub.Tools.Executor do
   alias IntellectualClub.TokenCounter
   alias IntellectualClub.Tools.BackgroundTasksTool
   alias IntellectualClub.Tools.ExecutionResult
+  alias IntellectualClub.Tools.MediaInput
   alias IntellectualClub.Tools.RateLimiter
   alias IntellectualClub.Tools.Registry
   alias IntellectualClub.Tools.ToolFunction
@@ -40,7 +41,17 @@ defmodule IntellectualClub.Tools.Executor do
                BackgroundTasksTool.builtin_marker?(tool_instance) do
             execute_background_tasks_tool(function_name, args, execution_context)
           else
-            execute_tool_instance(tool_instance, function_name, args, execution_context)
+            kind = MediaInput.required_modality(tool_instance, function_name)
+
+            case MediaInput.ensure_supported(kind, execution_context) do
+              :ok ->
+                tool_instance
+                |> execute_tool_instance(function_name, args, execution_context)
+                |> MediaInput.check_result(kind)
+
+              {:error, message} ->
+                MediaInput.unsupported_error(message)
+            end
           end
 
         {:error, message} ->

@@ -1,11 +1,11 @@
 defmodule IntellectualClub.Files.ImageProviderVerdicts do
   @moduledoc """
-  Facts about what one LLM configuration did with an image payload, keyed by the
+  Facts about what one LLM configuration did with an image or audio payload, keyed by the
   payload SHA-256 (lowercase hex, as stored on `IntellectualClub.Files.File`) and
   the configuration id.
 
   A configuration has `:accepted` an image when a response to a request with it
-  completed, and `:rejected` it when the provider refused a request image and
+  completed, and `:rejected` it when the provider refused request media and
   the image was blamed. Request preparation and hydration replace only images
   rejected by the current configuration with text; other configurations still
   receive them. A rejection overwrites an earlier fact; an acceptance never
@@ -23,7 +23,10 @@ defmodule IntellectualClub.Files.ImageProviderVerdicts do
   @max_details_length 1_000
 
   @type status :: :accepted | :rejected
-  @type facts :: %{optional(String.t()) => status()}
+  @type facts :: %{
+          optional(String.t()) => status(),
+          optional({String.t(), String.t()}) => :suspected
+        }
 
   @doc """
   Loads the facts of `llm_configuration_id` for `sha256s` with one query:
@@ -31,20 +34,93 @@ defmodule IntellectualClub.Files.ImageProviderVerdicts do
   no query is made; malformed hashes are ignored.
   """
   @spec load([String.t()], integer() | nil) :: {:ok, facts()} | {:error, term()}
-  def load(sha256s, llm_configuration_id) when is_list(sha256s) do
-    sha256s = sha256s |> Enum.filter(&ImageVerdicts.sha256?/1) |> Enum.uniq()
+  def load(sha256s, configuration_id), do: load(sha256s, configuration_id, [])
 
-    if sha256s == [] or not is_integer(llm_configuration_id) do
+  @doc "Loads payload and occurrence facts in a single query for a provider request."
+  def load(sha256s, configuration_id, sources)
+      when is_list(sha256s) and is_integer(configuration_id) and is_list(sources) do
+    sha256s = sha256s |> Enum.filter(&ImageVerdicts.sha256?/1) |> Enum.uniq()
+    scopes = ["payload" | Enum.uniq(sources)]
+
+    if sha256s == [] do
       {:ok, %{}}
     else
       ImageProviderVerdict
-      |> Ash.Query.filter(llm_configuration_id == ^llm_configuration_id and sha256 in ^sha256s)
-      |> Ash.Query.select([:sha256, :status])
+      |> Ash.Query.filter(
+        llm_configuration_id == ^configuration_id and sha256 in ^sha256s and scope in ^scopes
+      )
+      |> Ash.Query.select([:sha256, :status, :scope])
       |> Ash.read(authorize?: false)
       |> case do
-        {:ok, verdicts} -> {:ok, Map.new(verdicts, &{&1.sha256, &1.status})}
-        {:error, reason} -> {:error, reason}
+        {:ok, verdicts} ->
+          {:ok,
+           Map.new(verdicts, fn
+             %{scope: "payload"} = fact -> {fact.sha256, fact.status}
+             fact -> {{fact.sha256, fact.scope}, fact.status}
+           end)}
+
+        {:error, reason} ->
+          {:error, reason}
       end
+    end
+  end
+
+  def load(_sha256s, _configuration_id, _sources), do: {:ok, %{}}
+
+  @doc "Only a confirmed rejection applies to every occurrence."
+  def omission(facts, hash, source) do
+    cond do
+      Map.get(facts, hash) == :rejected -> :provider_rejected
+      Map.get(facts, {hash, source}) == :suspected -> :suspected
+      true -> nil
+    end
+  end
+
+  @doc "Remembers ambiguous failures for the original attachment UUIDs."
+  def mark_suspected(sent, configuration_id, details) when is_integer(configuration_id) do
+    rows =
+      for %{sha256: hash, source_file_external_id: id} <- sent do
+        {:ok, source} = Ecto.UUID.cast(id)
+
+        %{
+          sha256: hash,
+          scope: source,
+          llm_configuration_id: configuration_id,
+          details: String.slice(details, 0, @max_details_length)
+        }
+      end
+
+    rows |> Enum.uniq() |> Enum.sort_by(&{&1.sha256, &1.scope}) |> write_rows(:mark_suspected)
+  end
+
+  @doc "Discard stale provider facts when the target model or endpoint changes."
+  def clear_on_route_change(changeset, _context) do
+    fields =
+      case changeset.resource do
+        IntellectualClub.Llm.LlmConfiguration -> [:provider_id, :model_name, :parameters]
+        IntellectualClub.Llm.LlmProvider -> [:type, :base_url, :custom_headers]
+      end
+
+    if Enum.any?(fields, &Ash.Changeset.changing_attribute?(changeset, &1)) do
+      Ash.Changeset.after_action(changeset, fn changeset, record ->
+        id = record.id
+
+        query =
+          case changeset.resource do
+            IntellectualClub.Llm.LlmConfiguration ->
+              Ash.Query.filter(ImageProviderVerdict, llm_configuration_id == ^id)
+
+            IntellectualClub.Llm.LlmProvider ->
+              Ash.Query.filter(ImageProviderVerdict, llm_configuration.provider_id == ^id)
+          end
+
+        case Ash.bulk_destroy(query, :destroy, %{}, authorize?: false, return_errors?: true) do
+          %Ash.BulkResult{status: :success} -> {:ok, record}
+          result -> {:error, result.errors}
+        end
+      end)
+    else
+      changeset
     end
   end
 
@@ -133,17 +209,22 @@ defmodule IntellectualClub.Files.ImageProviderVerdicts do
         |> Enum.uniq()
         |> Enum.sort()
         |> Enum.map(&Map.merge(attrs, %{sha256: &1, llm_configuration_id: llm_configuration_id}))
-        |> Ash.bulk_create(ImageProviderVerdict, action,
-          authorize?: false,
-          transaction: false,
-          return_records?: false,
-          return_errors?: true,
-          stop_on_error?: true
-        )
-        |> case do
-          %Ash.BulkResult{status: :success} -> :ok
-          %Ash.BulkResult{errors: errors} -> {:error, {action, errors}}
-        end
+        |> write_rows(action)
+    end
+  end
+
+  defp write_rows(rows, action) do
+    rows
+    |> Ash.bulk_create(ImageProviderVerdict, action,
+      authorize?: false,
+      transaction: false,
+      return_records?: false,
+      return_errors?: true,
+      stop_on_error?: true
+    )
+    |> case do
+      %Ash.BulkResult{status: :success} -> :ok
+      %Ash.BulkResult{errors: errors} -> {:error, {action, errors}}
     end
   end
 

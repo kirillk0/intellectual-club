@@ -56,6 +56,7 @@ defmodule IntellectualClub.Llm.Providers.Responses do
         "wss://chatgpt.com/backend-api/codex"
       ],
       default_base_url: "https://api.openai.com/v1",
+      supports_audio_input: true,
       supports_model_discovery: true,
       supports_hosted_web_search: true
     }
@@ -99,9 +100,9 @@ defmodule IntellectualClub.Llm.Providers.Responses do
   @impl true
   def build_initial_request(opts) when is_map(opts) do
     input_items =
-      HistoryInput.build_input_items(Map.get(opts, :history, []),
-        supports_image_input: Map.get(opts, :supports_image_input, false),
-        provider_type: type()
+      HistoryInput.build_input_items(
+        Map.get(opts, :history, []),
+        Steering.media_options(opts, type())
       )
 
     raw_request =

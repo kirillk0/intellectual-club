@@ -74,7 +74,13 @@ defmodule IntellectualClub.Tools.RegistryTest do
 
       assert metadata["fixed_functions"]
              |> Enum.map(& &1["name"])
-             |> Enum.sort() == ["read_file", "read_image", "search_file", "upload_file"]
+             |> Enum.sort() == [
+               "read_audio",
+               "read_file",
+               "read_image",
+               "search_file",
+               "upload_file"
+             ]
     end
 
     test "Lua exposes editable defaults and static manifest metadata" do

@@ -290,3 +290,13 @@ images with a longest side of at most 2000 px and a size of at most 7,864,320 by
 Content that does not decode fails with `File content is not a valid image.`. Files
 over 256 MB and images whose decoded pixels would need more than 512 MB are rejected
 with an error stating the size. Decoding and conversion run on Tokio's blocking pool.
+
+## Audio Input
+
+`read_audio(local_path)` in `outlet-shell` and `outlet-task-container` is a
+synchronous, model-only reader. It inspects the file header, then streams the
+original bytes from the same handle without decoding or transcoding. WAV, MP3,
+FLAC, Ogg, M4A, AAC, audio WebM and AIFF are candidates; the server validates the
+uploaded content and decides whether the selected model can accept it. Wait for
+recording to finish before reading the file. To publish a recording to the user,
+use `upload_file` instead.

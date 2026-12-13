@@ -164,8 +164,15 @@ defmodule IntellectualClub.Tools.Discovery do
       |> Enum.reject(fn {name, _record} -> MapSet.member?(desired_names, name) end)
       |> Enum.sort_by(fn {name, _record} -> name end)
       |> Enum.reduce(0, fn {_name, record}, deleted ->
+        # A temporary runner downgrade must not silently turn a disabled reader
+        # back on when discovery encounters it again.
+        preserve? =
+          record.execution_mode == :background or
+            (tool_instance.type == "outlet" and record.name in ["read_audio", "read_image"] and
+               not record.enabled)
+
         cond do
-          record.execution_mode == :background and record.discovery_available == true ->
+          preserve? and record.discovery_available == true ->
             _ =
               record
               |> Ash.Changeset.for_update(
@@ -177,7 +184,7 @@ defmodule IntellectualClub.Tools.Discovery do
 
             deleted + 1
 
-          record.execution_mode == :background ->
+          preserve? ->
             deleted
 
           true ->

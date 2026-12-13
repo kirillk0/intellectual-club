@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
+use outlet_core::inline_audio::upload_inline_audio;
 use outlet_core::inline_image::read_inline_image;
 use outlet_core::{CallContext, ToolProvider, ToolResult, ToolSpec};
 use serde::Deserialize;
@@ -330,6 +331,25 @@ impl ShellOutlet {
         })
     }
 
+    async fn read_audio(&self, context: CallContext, args: Value) -> Result<ToolResult> {
+        let args: LocalPathArgs =
+            serde_json::from_value(args).context("invalid read_audio arguments")?;
+        let path = require_local_file(&args.local_path)?;
+        let filename = file_name(&path).unwrap_or_else(|| "audio".to_string());
+        let uploaded = upload_inline_audio(&context, &filename, &path).await?;
+        let external_id = uploaded["file_external_id"].as_str().unwrap_or_default();
+        Ok(ToolResult {
+            text: format!("Audio {external_id} retrieved from {}", path.display()),
+            raw: json!({
+                "path": path.to_string_lossy(),
+                "sha256": uploaded["sha256"],
+                "size_bytes": uploaded["size_bytes"],
+            }),
+            media: vec![uploaded],
+            artifacts: Vec::new(),
+        })
+    }
+
     async fn download_file(&self, context: CallContext, args: Value) -> Result<ToolResult> {
         let args: DownloadFileArgs =
             serde_json::from_value(args).context("invalid download_file arguments")?;
@@ -415,7 +435,12 @@ impl ToolProvider for ShellOutlet {
             ToolSpec::new(
                 "read_image",
                 "Read an image file from the runner filesystem for model visual inspection only; not attached to the user-visible message.",
-                read_image_schema(),
+                read_media_schema("image"),
+            ),
+            ToolSpec::new(
+                "read_audio",
+                "Read an audio file from the runner filesystem for model listening only; not attached to the user-visible message.",
+                read_media_schema("audio"),
             ),
             ToolSpec::new(
                 "download_file",
@@ -432,6 +457,7 @@ impl ToolProvider for ShellOutlet {
 
     fn metadata(&self) -> Map<String, Value> {
         let mut metadata = Map::new();
+        metadata.insert("runner_kind".to_string(), json!("shell-outlet"));
         metadata.insert("shell_kind".to_string(), json!(self.executor.kind));
         metadata.insert(
             "shell_display".to_string(),
@@ -452,6 +478,7 @@ impl ToolProvider for ShellOutlet {
                     .await
             }
             "read_image" => self.read_image(context, arguments).await,
+            "read_audio" => self.read_audio(context, arguments).await,
             "download_file" => self.download_file(context, arguments).await,
             "upload_file" => self.upload_file(context, arguments).await,
             other => Err(anyhow!("Unknown tool: {other}")),
@@ -539,13 +566,13 @@ fn run_command_schema() -> Value {
     })
 }
 
-fn read_image_schema() -> Value {
+fn read_media_schema(kind: &str) -> Value {
     json!({
         "type": "object",
         "properties": {
             "local_path": {
                 "type": "string",
-                "description": "Path to the image file on the runner filesystem."
+                "description": format!("Path to the {kind} file on the runner filesystem.")
             }
         },
         "required": ["local_path"],
@@ -1617,7 +1644,8 @@ mod tests {
 
     #[test]
     fn schemas_keep_expected_required_fields() {
-        assert_eq!(read_image_schema()["required"][0], "local_path");
+        assert_eq!(read_media_schema("image")["required"][0], "local_path");
+        assert_eq!(read_media_schema("audio")["required"][0], "local_path");
         assert_eq!(download_file_schema()["required"][0], "file_id");
         assert_eq!(upload_file_schema()["additionalProperties"], false);
     }
@@ -1705,6 +1733,60 @@ mod tests {
                 .unwrap();
             CapturedUpload { headers, body }
         })
+    }
+
+    #[tokio::test]
+    async fn read_audio_rejects_non_audio_before_upload() {
+        for bytes in [b"".as_slice(), b"<html>404</html>"] {
+            let path = unique_temp_path("file.mp3");
+            tokio::fs::write(&path, bytes).await.unwrap();
+            let context = CallContext::new(
+                reqwest::Client::new(),
+                "http://127.0.0.1:9",
+                "token",
+                "invalid-audio-call",
+            );
+            let error = ShellOutlet::new()
+                .call("read_audio", json!({"local_path": path}), context)
+                .await
+                .unwrap_err();
+            tokio::fs::remove_file(&path).await.unwrap();
+            assert!(error.to_string().contains("audio file"));
+        }
+    }
+
+    #[tokio::test]
+    async fn read_audio_streams_the_original_file_including_the_probed_prefix_as_model_media() {
+        // One second of mono, 16-bit 8 kHz PCM, larger than the prefix buffer.
+        let mut wav = b"RIFF\xa4\x3e\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x80\x3e\0\0".to_vec();
+        wav.extend((0..=255).cycle().take(16_000));
+        let path = unique_temp_path("audio.bin");
+        tokio::fs::write(&path, &wav).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = spawn_upload_server(listener, "audio-file");
+        let context = CallContext::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            format!("http://{address}"),
+            "token",
+            "audio-call",
+        );
+        let result = ShellOutlet::new()
+            .call("read_audio", json!({"local_path": path}), context)
+            .await
+            .unwrap();
+        let upload = server.await.unwrap();
+        tokio::fs::remove_file(&path).await.unwrap();
+        assert!(upload
+            .headers
+            .starts_with("POST /api/outlet/calls/audio-call/files?"));
+        assert!(upload.headers.contains("mime_type=audio%2Fwav"));
+        assert_eq!(upload.body, wav);
+        assert_eq!(result.media.len(), 1);
+        assert_eq!(result.media[0]["file_external_id"], "audio-file");
+        assert!(result.artifacts.is_empty());
+        assert!(result.raw.get("link").is_none());
+        assert!(!result.text.contains("file://"));
     }
 
     #[tokio::test]
@@ -1962,7 +2044,13 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             names,
-            ["run_command", "read_image", "download_file", "upload_file"]
+            [
+                "run_command",
+                "read_image",
+                "read_audio",
+                "download_file",
+                "upload_file"
+            ]
         );
         assert!(
             tools
@@ -1977,10 +2065,19 @@ mod tests {
             .all(|tool| !tool.supports_background));
 
         let read_image = tools.iter().find(|tool| tool.name == "read_image").unwrap();
-        assert!(read_image.description.contains("model visual inspection only"));
+        assert!(read_image
+            .description
+            .contains("model visual inspection only"));
         assert!(read_image
             .description
             .contains("not attached to the user-visible message"));
+
+        let read_audio = tools.iter().find(|tool| tool.name == "read_audio").unwrap();
+        assert!(read_audio
+            .description
+            .contains("not attached to the user-visible message"));
+        assert_eq!(read_audio.input_schema["required"], json!(["local_path"]));
+        assert_eq!(ShellOutlet::new().metadata()["runner_kind"], "shell-outlet");
 
         let upload_file = tools
             .iter()

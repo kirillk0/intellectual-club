@@ -25,7 +25,7 @@ defmodule IntellectualClub.Generation.Worker do
   alias IntellectualClub.Generation.PersistenceOperation
   alias IntellectualClub.Generation.PersistenceFailure
   alias IntellectualClub.Generation.RecoveryGate
-  alias IntellectualClub.Generation.RequestImages.ProviderRejection
+  alias IntellectualClub.Generation.RequestImages.{ProviderRejection, Recovery}
   alias IntellectualClub.Generation.QueueCoordinator
   alias IntellectualClub.Generation.QueueDispatcher
   alias IntellectualClub.Generation.RuntimePoll
@@ -88,7 +88,7 @@ defmodule IntellectualClub.Generation.Worker do
     # %{stream_ref: ref, step_id: id, images: %{sha256 => RequestImages.sent_image()}}.
     :sent_images,
     image_cache: %{},
-    image_rejection_retried?: false,
+    media_retried?: false,
     phase: :initializing,
     continuation: :idle,
     cancel_requested?: false,
@@ -265,7 +265,7 @@ defmodule IntellectualClub.Generation.Worker do
       |> Map.put(:step_id, runtime_step.id)
       |> Map.put(:request_payload, runtime_step.raw_request)
 
-    {step_attempt, image_rejection_retried?} = initial_retry_state(context, initial_step_sequence)
+    {step_attempt, media_retried?} = initial_retry_state(context, initial_step_sequence)
 
     state = %{
       context: context,
@@ -273,7 +273,7 @@ defmodule IntellectualClub.Generation.Worker do
       adapter: adapter,
       status: :generating,
       step_attempt: step_attempt,
-      image_rejection_retried?: image_rejection_retried?,
+      media_retried?: media_retried?,
       step_sequence: runtime_step.sequence,
       tool_round: 0,
       refusal_round: 0,
@@ -386,7 +386,7 @@ defmodule IntellectualClub.Generation.Worker do
       state
       | stream_task: task,
         stream_ref: stream_ref,
-        sent_images: %{stream_ref: stream_ref, step_id: step_id, images: %{}},
+        sent_images: %{stream_ref: stream_ref, step_id: step_id, images: []},
         retry_timer_ref: nil,
         phase: :provider
     }
@@ -413,7 +413,7 @@ defmodule IntellectualClub.Generation.Worker do
         } = state
       )
       when is_list(images) do
-    images = Enum.reduce(images, sent.images, &Map.put(&2, &1.sha256, &1))
+    # HTTP fallback replaces a WSS delta. Never apply a wire path to both sends.
     {:noreply, %{state | sent_images: %{sent | images: images}}}
   end
 
@@ -1436,14 +1436,17 @@ defmodule IntellectualClub.Generation.Worker do
 
   defp durable_waiting_tools_step?(_runtime_step), do: false
 
-  # Transient failures retry with backoff. A provider refusing a request image
-  # retries once with the suspected images replaced by text. Anything else ends
-  # the generation with the provider error.
+  # Some decoders include "please retry" in a permanent invalid-input error.
+  # Classify it before acting on a transport's generic retryable hint.
   defp handle_provider_error(state, error_text, meta) do
-    with :no_retry <- maybe_retry_current_step(state, meta),
-         :no_retry <- maybe_retry_rejected_images(state, error_text, meta) do
-      finalize_error(state, error_text, meta)
-    else
+    retry =
+      case ProviderRejection.classify(meta) do
+        nil -> maybe_retry_current_step(state, meta)
+        rejection -> maybe_retry_rejected_media(state, rejection, meta)
+      end
+
+    case retry do
+      :no_retry -> finalize_error(state, error_text, meta)
       {:retrying, state} -> {:noreply, state}
     end
   end
@@ -1475,27 +1478,24 @@ defmodule IntellectualClub.Generation.Worker do
     end
   end
 
-  # At most one image-rejection retry per run of the generation (see
-  # `initial_retry_state/2`): a repeated rejection is not an image problem the
-  # facts could fix, and must not blame more images.
-  defp maybe_retry_rejected_images(state, error_text, meta) do
-    configuration_id = Map.get(state.context, :llm_configuration_id)
-    sent = current_sent_images(state)
-
-    if not state.image_rejection_retried? and is_integer(configuration_id) and sent != [] and
-         ProviderRejection.image_rejection?(meta) do
+  # Only one substitution per logical provider step, including any transient
+  # retries. A later tool round or steering delivery starts a fresh step.
+  defp maybe_retry_rejected_media(state, rejection, meta) do
+    with false <- state.media_retried?,
+         id when is_integer(id) <- Map.get(state.context, :llm_configuration_id),
+         [_ | _] = sent <- current_sent_images(state),
+         %{} = plan <- Recovery.plan(sent, rejection) do
       attempt = state.step_attempt
-      suspects = ProviderRejection.suspects(sent)
-      state = %{cancel_stream_task(state) | image_rejection_retried?: true}
+      state = %{cancel_stream_task(state) | media_retried?: true}
 
       state =
-        begin_persistence(state, {:image_rejection_retry, attempt, error_text, meta}, fn ->
-          retry_rejected_images(state, meta, attempt, configuration_id, suspects)
+        begin_persistence(state, {:media_rejection_retry, attempt}, fn ->
+          retry_rejected_media(state, meta, attempt, id, plan)
         end)
 
       {:retrying, state}
     else
-      :no_retry
+      _ -> :no_retry
     end
   end
 
@@ -1507,51 +1507,40 @@ defmodule IntellectualClub.Generation.Worker do
          sent_images: %{stream_ref: ref, step_id: step_id, images: images}
        })
        when not is_nil(ref),
-       do: images |> Map.values() |> Enum.sort_by(& &1.sha256)
+       do: images
 
   defp current_sent_images(_state), do: []
 
-  # The facts make the retry step, prepared from the failed one, carry text
-  # instead of the suspected images. Without them nothing would change: the
-  # generation then fails with the provider error.
-  defp retry_rejected_images(state, meta, attempt, configuration_id, {sha256s, fallback?}) do
-    step_id = state.runtime_step.id
+  defp retry_rejected_media(state, meta, attempt, configuration_id, plan) do
     details = ProviderRejection.details(state.context.provider_type || "provider", meta)
 
-    case mark_rejected_images(sha256s, configuration_id, details) do
-      :ok ->
-        Logger.warning(
-          "generation step image-rejection retry message_id=#{state.context.message_id} " <>
-            "step_id=#{inspect(step_id)} attempt=#{attempt} " <>
-            "llm_configuration_id=#{configuration_id} marked_images=#{length(sha256s)} " <>
-            "fallback=#{fallback?} status_code=#{inspect(status_code_from_meta(meta))}" <>
-            if(fallback?,
-              do: " (every sent image was accepted by this configuration before)",
-              else: ""
-            )
-        )
-
-        persist_retry_error_and_start_next_step(
-          state,
-          error_text_from_meta(meta),
-          meta,
-          attempt,
-          0,
-          retry_reason: :image_rejected
-        )
-
-      {:error, reason} ->
-        Logger.warning(
-          "generation step image rejection not retried message_id=#{state.context.message_id} " <>
-            "step_id=#{inspect(step_id)} reason=#{inspect(reason, limit: 5, printable_limit: 200)}"
-        )
-
-        {:ok, {:image_rejection_not_retried, reason}}
+    # Publication is driven by the explicit omissions, not a successful write
+    # to the verdict cache. A cache failure must not stop the agent loop.
+    if match?({:error, _}, remember_media_failure(plan, configuration_id, details)) do
+      Logger.warning("Failed to cache media rejection step_id=#{state.runtime_step.id}")
     end
+
+    Logger.warning(
+      "generation step media-rejection retry message_id=#{state.context.message_id} " <>
+        "step_id=#{state.runtime_step.id} attempt=#{attempt} " <>
+        "llm_configuration_id=#{configuration_id} reason=#{plan.reason} " <>
+        "omitted=#{map_size(plan.omissions)} fallback=#{plan.fallback?} " <>
+        "status_code=#{inspect(status_code_from_meta(meta))}"
+    )
+
+    persist_retry_error_and_start_next_step(
+      state,
+      error_text_from_meta(meta),
+      meta,
+      attempt,
+      0,
+      retry_reason: :media_rejected,
+      media_omissions: plan.omissions
+    )
   end
 
-  defp mark_rejected_images(sha256s, configuration_id, details) do
-    ImageProviderVerdicts.mark_rejected(sha256s, configuration_id, details)
+  defp remember_media_failure(plan, configuration_id, details) do
+    Recovery.remember(plan, configuration_id, details)
   rescue
     exception -> {:error, exception}
   end
@@ -1623,6 +1612,8 @@ defmodule IntellectualClub.Generation.Worker do
              raw_response: Map.get(meta, :raw_response),
              retryable: true,
              retry_reason: Keyword.get(opts, :retry_reason),
+             media_omissions: Keyword.get(opts, :media_omissions, %{}),
+             media_retry_used: state.media_retried?,
              request_context: Map.put(state.context, :adapter_module, state.adapter),
              source_step_id: state.runtime_step.id,
              previous_request: state.runtime_step.raw_request,
@@ -1699,28 +1690,14 @@ defmodule IntellectualClub.Generation.Worker do
 
   defp backoff_delay_ms(_attempt), do: 0
 
-  # `{step_attempt, image_rejection_retried?}`. A Worker restarted on a retry step
-  # continues the attempt count of its predecessor. Independently of it, a Worker
-  # continuing an interrupted run does not repeat an image-rejection retry made by
-  # any earlier step of the generation. A manual retry by the user is a new run
-  # with its own image-rejection retry; otherwise an image newly rejected after an
-  # earlier one would fail every manual retry of the message.
+  # Recovery continues the current retry chain. A successful provider step or
+  # a newly delivered steering instruction never consumes the next step's retry.
   defp initial_retry_state(context, initial_step_sequence)
        when is_map(context) and is_integer(initial_step_sequence) and initial_step_sequence > 1 do
-    attempt =
-      case Persistence.retry_attempt_before_step!(context.message_id, initial_step_sequence) do
-        attempt when is_integer(attempt) and attempt > 0 -> attempt + 1
-        _other -> 1
-      end
+    {attempt, used?} =
+      Persistence.retry_state_before_step!(context.message_id, initial_step_sequence)
 
-    image_rejection_retried? =
-      Map.get(context, :manual_retry?) != true and
-        Persistence.image_rejection_retried_before_step?(
-          context.message_id,
-          initial_step_sequence
-        )
-
-    {attempt, image_rejection_retried?}
+    {attempt + 1, used? and Map.get(context, :manual_retry?) != true}
   end
 
   defp initial_retry_state(_context, _initial_step_sequence), do: {1, false}
@@ -2797,6 +2774,7 @@ defmodule IntellectualClub.Generation.Worker do
       |> install_runtime_step(runtime_step)
       |> install_request_images(next_step)
       |> Map.put(:step_attempt, 1)
+      |> Map.put(:media_retried?, false)
       |> Map.put(
         :tool_round,
         next_state.tool_round +
@@ -2898,20 +2876,10 @@ defmodule IntellectualClub.Generation.Worker do
 
   defp persistence_finished(
          state,
-         {:image_rejection_retry, attempt, _error_text, _meta},
+         {:media_rejection_retry, attempt},
          {:ok, %{runtime_step: _runtime_step} = result}
        ) do
     persistence_finished(state, {:auto_retry, attempt, 0}, {:ok, result})
-  end
-
-  defp persistence_finished(
-         state,
-         {:image_rejection_retry, _attempt, error_text, meta},
-         {:ok, {:image_rejection_not_retried, _reason}}
-       ) do
-    if state.cancel_requested?,
-      do: advance(state, :idle),
-      else: finalize_error(state, error_text, meta)
   end
 
   defp persistence_finished(
@@ -3101,6 +3069,7 @@ defmodule IntellectualClub.Generation.Worker do
       state
       | deferred_provider_event: nil,
         queued_steering_retry_attempt: queued_steering_retry_attempt,
+        media_retried?: false,
         step_attempt: state.step_attempt + attempt_delta
     }
 
@@ -3667,6 +3636,8 @@ defmodule IntellectualClub.Generation.Worker do
       assistant_message_id: Map.get(state.context, :message_id),
       step_id: Map.get(state.runtime_step, :id) || Map.get(state.context, :step_id),
       provider_type: Map.get(state.context, :provider_type),
+      supports_image_input: Map.get(state.context, :supports_image_input, false),
+      supports_audio_input: Map.get(state.context, :supports_audio_input, false),
       available_file_external_ids: Map.get(state.context, :available_file_external_ids, []),
       available_secret_binding_external_ids:
         Map.get(state.context, :available_secret_binding_external_ids, []),

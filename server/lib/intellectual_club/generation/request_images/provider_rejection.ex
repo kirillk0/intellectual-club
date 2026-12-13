@@ -1,69 +1,101 @@
 defmodule IntellectualClub.Generation.RequestImages.ProviderRejection do
   @moduledoc """
-  Recognizes provider errors that reject a request image and selects the images
-  to blame for them.
-
-  The predicate is provider-independent. It requires an invalid-request status,
-  that is HTTP 400, or no status on a `"provider"` error whose body carries an
-  `invalid_request` type or code (as the ChatGPT backend reports in-stream), and
-  an error text about processing, the format or the size of an image. Errors
-  saying that the model does not accept images at all, context-limit errors and
-  any other status never match: replacing images with text cannot fix them.
-
-  Suspects are chosen among the images the failed attempt actually sent (`S`,
-  as reported by hydration): those the configuration has not accepted before
-  (`S'`), or all of `S` when it accepted every one of them.
+  Recognizes provider rejections of image and audio inputs. A rejection can be
+  about the contents of one file, a request limit or an unsupported modality.
+  Only the first is evidence about file bytes. A path, when available, still
+  has to be matched against the actual inputs sent by this transport attempt.
   """
 
   @max_depth 6
-  @max_list_items 20
-  @max_text_length 2_000
+  @max_fields 32
+  @max_text_bytes 2_000
   @max_summary_length 300
 
-  # Checked first: these texts may mention images but are not about one image.
+  @codes ~w(type code status error_type provider_code)
+  @messages ~w(message detail description msg raw raw_text error)
+  @fields @codes ++
+            @messages ++ ~w(param field metadata details fieldViolations field_violations errors)
+
+  # Check these before looking for words that could also occur in unrelated errors.
   @unrelated_patterns [
-    ~r/\b(?:does not|doesn't|do not|don't|cannot|can't) (?:support|accept|handle) (?:images?|vision|multimodal)/i,
-    ~r/\bimages? (?:inputs? )?(?:is |are )?not (?:supported|enabled|allowed|available)/i,
-    ~r/\bunsupported image input/i,
-    ~r/\bsupports? image input/i,
-    ~r/\bvision (?:is )?not supported/i,
-    ~r/\bcontext (?:length|window)/i,
-    ~r/\bmaximum context/i,
-    ~r/\btoo many (?:input )?tokens/i,
-    ~r/\bprompt is too long/i
+    ~r/\b(?:context (?:length|window|limit)|maximum context|too many (?:input )?tokens|prompt is too long)\b/i,
+    ~r/\b(?:moderation|content (?:policy|filter)|safety|policy violation|misalignment)\b/i,
+    ~r/\b(?:authentication|unauthenticated|authorization|unauthorized|permission denied|forbidden|api key|quota|rate limit|billing)\b/i,
+    ~r/\b(?:image|audio) (?:output|generation)\b/i,
+    ~r/\b(?:server error|internal error|service unavailable|timed? out|timeout|network error|connection error)\b/i
   ]
 
-  @image_patterns [
-    # "could not parse image", "Could not process image", "Unable to process input image"
-    ~r/\b(?:could not|couldn't|unable to|failed to|cannot|can't) (?:parse|process|decode|read|load|open) (?:the |this |an |your )?(?:input |provided |uploaded |attached )?image\b/i,
-    # "unsupported image format: unknown", "You uploaded an unsupported image."
-    ~r/\bunsupported image\b/i,
-    ~r/\bimage (?:format|type|data|file|content) (?:is )?(?:not supported|unsupported|invalid|not valid|corrupt)/i,
-    # "The image data you provided does not represent a valid image."
-    ~r/\bnot (?:represent )?a valid image\b/i,
-    ~r/\binvalid image (?:data|file|format|content)\b/i,
-    # "... image/jpeg media type, but the image appears to be a image/png image"
-    ~r/\bbut the image appears to be\b/i,
-    ~r/\bdoes not match the provided media type\b/i,
-    # "...image.source.base64.media_type: Input should be 'image/jpeg', ..."
-    ~r/\bmedia_type: input should be '?image\//i,
-    # "image exceeds 10 MB maximum", "image dimensions exceed max allowed size"
-    ~r/\bimage (?:dimensions |size |file size )?exceeds?\b/i,
-    ~r/\bimage (?:is )?too (?:large|big)\b/i
+  # Normalize underscores in error codes as well as in field names. Keep input
+  # modality errors distinct from unsupported *formats* of a particular file.
+  @patterns [
+    {:unsupported, ~r/\bunsupported input (audio|image)\b(?! (?:format|codec|data))/i},
+    {:limit, ~r/\b(images?|audio)\b.{0,80}\bmemory limit exceeded\b/i},
+    {:unsupported,
+     ~r/\b(?:does not|doesn't|do not|don't|cannot|can't) (?:support|accept|handle) (?:input )?(images?|audio|vision|multimodal)\b(?! (?:input )?(?:format|codec|output))/i},
+    {:unsupported, ~r/\bno endpoints? (?:found )?that supports? (image|audio) input\b/i},
+    {:unsupported, ~r/\bno endpoints? (?:found )?that supports? input (images?|audio)\b/i},
+    {:unsupported,
+     ~r/\b(images?|audio|vision|multimodal) (?:inputs? )?(?:modality )?(?:is |are )?not (?:supported|enabled|allowed|available)\b/i},
+    {:unsupported, ~r/\bunsupported (image|audio) input\b(?! (?:format|codec|data))/i},
+    {:unsupported,
+     ~r/\b(?:unsupported input modality|input modality not supported):?\s*['"]?(image|audio)\b/i},
+    {:limit,
+     ~r/\b(images?|audio|media) (?:files? |inputs? |data |payload |recordings? )?(?:dimensions |size |length |duration |count )?(?:exceeds?|exceeded|(?:is |are )?too (?:large|big|long))\b/i},
+    {:limit,
+     ~r/\b(?:too many|maximum (?:number of|(?:of )?\d+)|at most \d+|only \d+) (?:input )?(images?|audio|media)\b/i},
+    {:limit, ~r/\b(images?|audio|media) (?:size |duration |input )?limit exceeded\b/i},
+    {:content,
+     ~r/\b(?:could not|couldn't|unable to|failed to|cannot|can't) (?:parse|process|decode|read|load|open) (?:the |this |an |your |one or more )?(?:input |provided |uploaded |attached |base64 )?(images?|audio|media)\b/i},
+    {:content,
+     ~r/\b(?:unsupported|invalid|corrupt(?:ed)?|truncated) (?:base64 |input )?(image|audio)\b(?! (?:output|generation|voice|parameter|model|config))/i},
+    {:content,
+     ~r/\b(image|audio) (?:input )?(?:format|type|data|file|content|codec|encoding|stream) (?:is )?(?:not supported|unsupported|invalid|not valid|corrupt(?:ed)?)\b/i},
+    {:content, ~r/\b(image|audio) (?:parse|decoding|decode|processing) (?:error|failed)\b/i},
+    {:content, ~r/\bnot (?:represent )?a valid (image|audio)\b/i},
+    {:content, ~r/\bbut the (image|audio) appears to be\b/i},
+    {:content, ~r/\b(image|audio) is (?:not valid|invalid|corrupt(?:ed)?)\b/i},
+    {:content,
+     ~r/\b(?:media|mime) type ['"]?(image|audio)\/[a-z0-9.+-]+['"]? (?:is )?not supported\b/i},
+    {:content, ~r/\b(?:invalid|unsupported) (?:media|mime) type:?\s*['"]?(image|audio)\//i},
+    {:content, ~r/\b(?:media|mime) type:\s*input should be ['"]?(image|audio)\//i},
+    {:content, ~r/\b(?:invalid|corrupt|unsupported) (media) (?:data|file|content|format)\b/i},
+    {:content, ~r/\bdoes not match the provided (media) type\b/i}
   ]
 
+  # Do not accept "input" or just a message index as a pointer to a single
+  # block. Both messages.0.content.1 and input[0].result[1] occur on the wire.
+  @block_path ~r/(?<![\w.])(?:messages|input)(?:\.\d{1,9}|\[\d{1,9}\])\.(?:content|result)(?:\.\d{1,9}|\[\d{1,9}\])(?:\.[a-z_][a-z_0-9]{0,39}|\.\d{1,9}|\[\d{1,9}\]){0,12}(?![\w\[]|\.\w)/
+
+  @type rejection :: %{
+          modality: :audio | :image | :media,
+          reason: :content | :limit | :unsupported,
+          path: [String.t() | non_neg_integer()] | nil
+        }
   @type sent_image :: %{required(:sha256) => String.t(), required(:accepted?) => boolean()}
 
-  @doc """
-  Whether provider error metadata (`:status_code`, `:error_kind`, `:error_text`,
-  `:raw_response`) reports that the provider refused a request image.
-  """
-  @spec image_rejection?(map()) :: boolean()
-  def image_rejection?(meta) when is_map(meta) do
-    invalid_request?(meta) and image_problem?(error_texts(meta))
+  @doc "Identifies a media-specific invalid request, including provider errors in streams."
+  @spec classify(term()) :: rejection() | nil
+  def classify(meta) when is_map(meta) do
+    fields = error_fields(meta)
+
+    with true <- invalid_request?(meta, fields),
+         false <- unrelated?(fields),
+         {reason, modality} <- problem(fields),
+         true <- Map.get(meta, :status_code) != 413 or reason == :limit,
+         true <- Map.get(meta, :status_code) != 404 or reason == :unsupported do
+      %{modality: modality, reason: reason, path: block_path(meta, fields)}
+    else
+      _ -> nil
+    end
   end
 
-  def image_rejection?(_meta), do: false
+  def classify(_meta), do: nil
+
+  @doc "Whether a request image was rejected, excluding model-wide lack of image support."
+  @spec image_rejection?(map()) :: boolean()
+  def image_rejection?(meta) do
+    match?(%{modality: :image, reason: reason} when reason != :unsupported, classify(meta))
+  end
 
   @doc """
   The SHA-256 hashes to mark as rejected among the images an attempt sent:
@@ -88,8 +120,8 @@ defmodule IntellectualClub.Generation.RequestImages.ProviderRejection do
   @doc "A short diagnostic for the rejection fact: the provider and its error message."
   @spec details(term(), map()) :: String.t()
   def details(provider_type, meta) when is_map(meta) do
-    texts = error_texts(meta)
-    text = Enum.find(texts, &image_problem?([&1])) || List.first(texts) || "provider error"
+    texts = for {key, text} <- error_fields(meta), key in @messages, do: text
+    text = Enum.find(texts, &match_problem/1) || List.first(texts) || "provider error"
 
     summary =
       text
@@ -100,73 +132,142 @@ defmodule IntellectualClub.Generation.RequestImages.ProviderRejection do
     "#{provider_type}: #{summary}"
   end
 
-  defp invalid_request?(meta) do
-    case Map.get(meta, :status_code) do
-      400 ->
-        true
+  defp invalid_request?(%{error_kind: kind}, _fields) when kind not in [nil, "http", "provider"],
+    do: false
 
-      nil ->
-        error_kind(meta) == "provider" and invalid_request_body?(Map.get(meta, :raw_response))
+  defp invalid_request?(%{status_code: code}, _fields) when code in [400, 404, 413, 422], do: true
 
-      _other ->
-        false
-    end
+  defp invalid_request?(%{error_kind: "provider"} = meta, fields) do
+    is_nil(Map.get(meta, :status_code)) and
+      Enum.any?(fields, fn
+        {key, value} when key in @codes ->
+          String.downcase(value) in [
+            "invalid_request",
+            "invalid_request_error",
+            "invalid_argument"
+          ] or
+            not is_nil(match_problem(value))
+
+        {"raw", value} ->
+          String.contains?(value, "invalid_request")
+
+        _other ->
+          false
+      end)
   end
 
-  defp error_kind(meta) do
-    case Map.get(meta, :error_kind) do
-      kind when is_binary(kind) -> kind |> String.trim() |> String.downcase()
-      _other -> ""
-    end
-  end
+  defp invalid_request?(_meta, _fields), do: false
 
-  defp invalid_request_body?(body, depth \\ @max_depth)
-
-  defp invalid_request_body?(body, depth) when is_map(body) and depth > 0 do
-    Enum.any?(body, fn
-      {key, value} when key in ["type", "code", "status"] and is_binary(value) ->
-        String.downcase(value) in ["invalid_request", "invalid_request_error"]
-
-      {_key, value} ->
-        invalid_request_body?(value, depth - 1)
+  defp unrelated?(fields) do
+    Enum.any?(fields, fn {_key, value} ->
+      text = String.replace(value, "_", " ")
+      Enum.any?(@unrelated_patterns, &Regex.match?(&1, text))
     end)
   end
 
-  defp invalid_request_body?(body, depth) when is_list(body) and depth > 0,
-    do: body |> Enum.take(@max_list_items) |> Enum.any?(&invalid_request_body?(&1, depth - 1))
+  defp problem(fields) do
+    matches =
+      for {key, text} <- fields,
+          key in @messages or key in @codes,
+          match = match_problem(text),
+          do: match
 
-  # Bodies that are not JSON, or JSON embedded as a string (OpenRouter `metadata.raw`).
-  defp invalid_request_body?(body, _depth) when is_binary(body),
-    do: body |> String.slice(0, @max_text_length) |> String.contains?("invalid_request")
+    # A count/size limit or a model capability error must not poison the
+    # per-file rejection cache even if a second message mentions bad content.
+    with {reason, modality} <- Enum.min_by(matches, &priority/1, fn -> nil end) do
+      if Enum.any?(matches, fn {_, other} -> other != modality end),
+        do: {reason, :media},
+        else: {reason, modality}
+    end
+  end
 
-  defp invalid_request_body?(_body, _depth), do: false
+  defp priority({:unsupported, _}), do: 0
+  defp priority({:limit, _}), do: 1
+  defp priority({:content, _}), do: 2
 
-  defp error_texts(meta) do
-    [Map.get(meta, :error_text) | response_texts(Map.get(meta, :raw_response))]
-    |> Enum.filter(&(is_binary(&1) and String.trim(&1) != ""))
-    |> Enum.map(&String.slice(&1, 0, @max_text_length))
+  defp match_problem(value) do
+    text = String.replace(value, "_", " ")
+
+    Enum.find_value(@patterns, fn {reason, pattern} ->
+      case Regex.run(pattern, text, capture: :all_but_first) do
+        [kind] -> {reason, modality(String.downcase(kind))}
+        nil -> nil
+      end
+    end)
+  end
+
+  defp modality("audio"), do: :audio
+  defp modality(kind) when kind in ["media", "multimodal"], do: :media
+  defp modality(_image_or_vision), do: :image
+
+  # An upstream provider can see different message indices after OpenRouter
+  # translates the request. Adapters can also copy metadata.raw to error_text.
+  defp block_path(meta, fields) do
+    unless Map.get(meta, :provider) in [
+             :openrouter,
+             "openrouter",
+             :openrouter_chat_completion,
+             "openrouter_chat_completion"
+           ] or
+             List.keymember?(fields, "raw", 0) do
+      paths =
+        for {_key, text} <- fields, [path] <- Regex.scan(@block_path, text), do: parse_path(path)
+
+      case Enum.uniq(paths) do
+        [path] -> path
+        _other -> nil
+      end
+    end
+  end
+
+  defp parse_path(path) do
+    for part <- String.split(path, [".", "[", "]"], trim: true) do
+      case Integer.parse(part) do
+        {index, ""} -> index
+        _other -> part
+      end
+    end
+  end
+
+  # Walk only error envelope fields. Never scan a model's response contents,
+  # echoed request, tool arguments, or an arbitrarily large inline data URL.
+  defp error_fields(meta) do
+    [
+      {"message", Map.get(meta, :error_text)}
+      | Enum.take(nested_fields(Map.get(meta, :raw_response), @max_depth), @max_fields)
+    ]
+    |> Enum.flat_map(fn
+      {key, text} when is_binary(text) ->
+        text =
+          text
+          |> binary_part(0, min(byte_size(text), @max_text_bytes))
+          |> String.replace_invalid()
+          |> String.replace(~r/data:[^\s,]+;base64,[a-z0-9+\/=]+/i, "[media]")
+
+        if String.trim(text) == "", do: [], else: [{key, text}]
+
+      _other ->
+        []
+    end)
     |> Enum.uniq()
   end
 
-  defp response_texts(body) when is_binary(body), do: [body]
-  defp response_texts(body), do: nested_texts(body, @max_depth)
+  defp nested_fields(_value, 0), do: []
+  defp nested_fields(value, _depth) when is_binary(value), do: [{"raw", value}]
 
-  defp nested_texts(body, depth) when is_map(body) and depth > 0 do
-    Enum.flat_map(body, fn
-      {key, text} when key in ["message", "raw", "detail", "error"] and is_binary(text) -> [text]
-      {_key, value} -> nested_texts(value, depth - 1)
+  defp nested_fields(map, depth) when is_map(map) do
+    Stream.flat_map(@fields, fn key ->
+      case Map.get(map, key) do
+        nil -> []
+        value when is_binary(value) -> [{key, value}]
+        value -> nested_fields(value, depth - 1)
+      end
     end)
   end
 
-  defp nested_texts(body, depth) when is_list(body) and depth > 0,
-    do: body |> Enum.take(@max_list_items) |> Enum.flat_map(&nested_texts(&1, depth - 1))
-
-  defp nested_texts(_body, _depth), do: []
-
-  defp image_problem?(texts) do
-    text = Enum.join(texts, "\n")
-
-    not Enum.any?(@unrelated_patterns, &Regex.match?(&1, text)) and
-      Enum.any?(@image_patterns, &Regex.match?(&1, text))
+  defp nested_fields(list, depth) when is_list(list) do
+    list |> Stream.take(@max_fields) |> Stream.flat_map(&nested_fields(&1, depth - 1))
   end
+
+  defp nested_fields(_other, _depth), do: []
 end

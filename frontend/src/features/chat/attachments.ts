@@ -351,14 +351,16 @@ export const resolveChatUploadPolicy = (
       ? bot.max_file_size_bytes
       : DEFAULT_MAX_FILE_SIZE_BYTES;
 
-  const allowsAnyFiles = Boolean(artifactToolsAvailable);
-  const allowsImages = allowsAnyFiles || Boolean(configuration?.supports_image_input);
+  const nativeTypes = [];
+  if (configuration?.supports_image_input) nativeTypes.push('image/*');
+  if (configuration?.supports_audio_input) nativeTypes.push('audio/*');
+  const accept = artifactToolsAvailable ? '' : nativeTypes.join(',');
 
   return {
-    allowsFiles: allowsAnyFiles || allowsImages,
-    imagesOnly: !allowsAnyFiles && allowsImages,
+    allowsFiles: artifactToolsAvailable || nativeTypes.length > 0,
+    imagesOnly: accept === 'image/*',
     maxFileSizeBytes,
-    accept: allowsAnyFiles ? '' : allowsImages ? 'image/*' : '',
+    accept,
   };
 };
 
@@ -367,11 +369,13 @@ export const describeChatUploadPolicy = (policy: ChatUploadPolicy) => {
     return 'File uploads are disabled for the current bot and configuration.';
   }
 
-  if (policy.imagesOnly) {
-    return `Only image files up to ${formatFileBytes(policy.maxFileSizeBytes)} are allowed.`;
+  const size = formatFileBytes(policy.maxFileSizeBytes);
+  if (policy.imagesOnly) return translate('Only image files up to {size} are allowed.', { size });
+  if (policy.accept === 'audio/*') return translate('Only audio files up to {size} are allowed.', { size });
+  if (policy.accept === 'image/*,audio/*') {
+    return translate('Only image and audio files up to {size} are allowed.', { size });
   }
-
-  return `Files up to ${formatFileBytes(policy.maxFileSizeBytes)} are allowed.`;
+  return translate('Files up to {size} are allowed.', { size });
 };
 
 const fileSizeLimitError = (name: string, maxFileSizeBytes: number) =>
@@ -380,8 +384,15 @@ const fileSizeLimitError = (name: string, maxFileSizeBytes: number) =>
 // Policy checks other than the size limit.
 const fileKindPolicyError = (file: AttachmentFile, policy: ChatUploadPolicy) => {
   if (!policy.allowsFiles) return 'File uploads are disabled for the current bot and configuration.';
-  if (policy.imagesOnly && !file.type.toLowerCase().startsWith('image/')) {
+  const type = file.type.trim().toLowerCase();
+  if (policy.imagesOnly && !type.startsWith('image/')) {
     return `Only image files are allowed. ${JSON.stringify(file.name)} was rejected.`;
+  }
+  if (policy.accept === 'audio/*' && !type.startsWith('audio/')) {
+    return `Only audio files are allowed. ${JSON.stringify(file.name)} was rejected.`;
+  }
+  if (policy.accept === 'image/*,audio/*' && !type.startsWith('image/') && !type.startsWith('audio/')) {
+    return `Only image and audio files are allowed. ${JSON.stringify(file.name)} was rejected.`;
   }
   return '';
 };

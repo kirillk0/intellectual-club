@@ -21,6 +21,37 @@ defmodule IntellectualClub.Files.ImageProviderVerdictsTest do
     }
   end
 
+  test "route changes invalidate both confirmed and occurrence facts but edits to notes do not",
+       ctx do
+    config =
+      Ash.get!(IntellectualClub.Llm.LlmConfiguration, ctx.first,
+        actor: ctx.actor,
+        load: [:provider]
+      )
+
+    source = Ash.UUID.generate()
+    audio = %{sha256: sha("b"), source_file_external_id: source}
+    :ok = ImageProviderVerdicts.mark_rejected([sha("a")], ctx.first, "test")
+    :ok = ImageProviderVerdicts.mark_suspected([audio], ctx.first, "test")
+    config = Ash.update!(config, %{note: "Edit"}, action: :update, actor: ctx.actor)
+    assert {:ok, facts} = ImageProviderVerdicts.load([sha("a"), sha("b")], ctx.first, [source])
+    assert facts[sha("a")] == :rejected
+    assert facts[{sha("b"), source}] == :suspected
+    Ash.update!(config, %{model_name: "different-model"}, action: :update, actor: ctx.actor)
+    assert {:ok, facts} = ImageProviderVerdicts.load([sha("a"), sha("b")], ctx.first, [source])
+    assert facts == %{}
+    :ok = ImageProviderVerdicts.record_accepted([sha("a")], ctx.first)
+    provider = Ash.get!(IntellectualClub.Llm.LlmProvider, config.provider_id, actor: ctx.actor)
+
+    Ash.update!(provider, %{base_url: "https://example.com/v1"},
+      action: :update,
+      actor: ctx.actor
+    )
+
+    assert {:ok, facts} = ImageProviderVerdicts.load([sha("a")], ctx.first)
+    assert facts == %{}
+  end
+
   describe "load/2" do
     test "returns the facts of one configuration for many hashes with one query", ctx do
       :ok = ImageProviderVerdicts.record_accepted([sha("a")], ctx.first)

@@ -210,6 +210,22 @@
                 </span>
               </label>
 
+              <label class="settings-check" :class="{ 'settings-check--unavailable': audioInputUnavailable }">
+                <input
+                  id="llm-configuration-audio-input"
+                  v-model="form.supports_audio_input"
+                  type="checkbox"
+                  :disabled="sharedReadonly || !audioInputSupported"
+                />
+                <span class="settings-check__body">
+                  <span class="settings-check__title">Supports audio input</span>
+                  <span v-if="audioInputUnavailable" class="settings-field__hint">
+                    Audio input is not available for this provider type.
+                  </span>
+                  <span v-else class="settings-field__hint">Audio from messages and tools is passed to the model.</span>
+                </span>
+              </label>
+
               <label class="settings-check">
                 <input v-model="form.fix_role_alteration" type="checkbox" :disabled="sharedReadonly" />
                 <span class="settings-check__body">
@@ -530,6 +546,7 @@ type ConfigurationForm = {
   output_price_per_million_tokens: number | null;
   supports_cache_control: boolean;
   supports_image_input: boolean;
+  supports_audio_input: boolean;
   fix_role_alteration: boolean;
   can_edit: boolean;
   shared_incoming: boolean;
@@ -540,13 +557,14 @@ type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' 
 type TemperatureMode = 'default' | 'custom';
 
 type ProviderOption = { id: number; name: string; type: string };
-type ProviderTypeMetadata = { type: string; supports_hosted_web_search: boolean };
+type ProviderTypeMetadata = { type: string; supports_hosted_web_search: boolean; supports_audio_input: boolean };
 type ProviderTypesResponse = { types?: ProviderTypeMetadata[] };
 type ProviderModelOption = {
   id: string;
   label: string;
   context_length?: number | null;
   supports_image_input?: boolean | null;
+  supports_audio_input?: boolean | null;
 };
 type ConfigurationTagRow = { id: number; name: string };
 type ConfigurationTagBindingRow = { id: number; llm_configuration_tag_id: number; tag_name: string };
@@ -621,6 +639,7 @@ function fromApi(resource: JsonApiResource): Partial<ConfigurationForm> {
     output_price_per_million_tokens: normalizeTemperature(attrs.output_price_per_million_tokens),
     supports_cache_control: Boolean(attrs.supports_cache_control),
     supports_image_input: Boolean(attrs.supports_image_input),
+    supports_audio_input: Boolean(attrs.supports_audio_input),
     fix_role_alteration: Boolean(attrs.fix_role_alteration),
     can_edit: attrs.can_edit !== false,
     shared_incoming: Boolean(attrs.shared_incoming),
@@ -733,6 +752,7 @@ const editor = useCrudEditor<ConfigurationForm>({
     output_price_per_million_tokens: null,
     supports_cache_control: false,
     supports_image_input: false,
+    supports_audio_input: false,
     fix_role_alteration: false,
     can_edit: true,
     shared_incoming: false,
@@ -755,6 +775,7 @@ const editor = useCrudEditor<ConfigurationForm>({
     output_price_per_million_tokens: form.output_price_per_million_tokens,
     supports_cache_control: form.supports_cache_control,
     supports_image_input: form.supports_image_input,
+    supports_audio_input: form.supports_audio_input,
     fix_role_alteration: form.fix_role_alteration,
     ...(tagBindingsPayload.value === undefined ? {} : { tag_bindings: tagBindingsPayload.value }),
     ...(bindings.payload.value === undefined ? {} : { knowledge_block_bindings: bindings.payload.value }),
@@ -775,6 +796,7 @@ const editor = useCrudEditor<ConfigurationForm>({
     output_price_per_million_tokens: form.output_price_per_million_tokens,
     supports_cache_control: form.supports_cache_control,
     supports_image_input: form.supports_image_input,
+    supports_audio_input: form.supports_audio_input,
     fix_role_alteration: form.fix_role_alteration,
     can_edit: form.can_edit,
     shared_incoming: form.shared_incoming,
@@ -992,12 +1014,12 @@ const selectedProviderType = computed(() => {
   return providerOptions.value.find((provider) => provider.id === form.provider_id)?.type || '';
 });
 
-const hostedWebSearchSupported = computed(() => {
-  if (!selectedProviderType.value) return false;
-  const metadata = providerTypesQuery.data.value?.find((item) => item.type === selectedProviderType.value);
-  return metadata?.supports_hosted_web_search === true;
-});
-
+const providerMetadata = computed(() =>
+  providerTypesQuery.data.value?.find((item) => item.type === selectedProviderType.value)
+);
+const audioInputSupported = computed(() => providerMetadata.value?.supports_audio_input === true);
+const audioInputUnavailable = computed(() => Boolean(selectedProviderType.value) && !audioInputSupported.value);
+const hostedWebSearchSupported = computed(() => providerMetadata.value?.supports_hosted_web_search === true);
 const hostedWebSearchUnavailable = computed(() => Boolean(selectedProviderType.value) && !hostedWebSearchSupported.value);
 const webSearchDisabled = computed(() => sharedReadonly.value || !hostedWebSearchSupported.value);
 
@@ -1013,7 +1035,9 @@ function mergeProviderOptions(options: ProviderOption[]) {
 const providerModel = computed({
   get: () => (form.provider_id ? String(form.provider_id) : ''),
   set: (value: string) => {
-    form.provider_id = value ? Number(value) : null;
+    const providerId = value ? Number(value) : null;
+    if (form.provider_id !== providerId) form.supports_audio_input = false;
+    form.provider_id = providerId;
   },
 });
 
@@ -1071,6 +1095,8 @@ function normalizeModelOptions(models: ProviderModelOption[]) {
           : null,
       supports_image_input:
         typeof model.supports_image_input === 'boolean' ? model.supports_image_input : null,
+      supports_audio_input:
+        typeof model.supports_audio_input === 'boolean' ? model.supports_audio_input : null,
     });
   }
 
@@ -1078,7 +1104,8 @@ function normalizeModelOptions(models: ProviderModelOption[]) {
 }
 
 function applySelectedModelMetadata(modelName: string) {
-  const option = modelOptionsById.value.get(String(modelName || '').trim());
+  const option = modelOptionsById.value.get(modelName.trim());
+  form.supports_audio_input = audioInputSupported.value && option?.supports_audio_input === true;
   if (!option) return;
 
   if (typeof option.context_length === 'number' && Number.isFinite(option.context_length)) {

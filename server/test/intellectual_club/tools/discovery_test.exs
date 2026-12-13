@@ -196,6 +196,18 @@ defmodule IntellectualClub.Tools.DiscoveryTest do
     assert rediscovered.target_function_name == "run_command"
   end
 
+  test "temporarily missing outlet media readers keep their disabled override" do
+    %{user: actor} = user_fixture()
+    tool = create_tool_instance!(actor, type: "outlet")
+    spec = %{"name" => "read_audio", "schema" => %{"type" => "object"}}
+    {_, [reader]} = Discovery.sync_discovered_functions!(tool, [spec], actor)
+    reader |> Ash.Changeset.for_update(:update, %{enabled: false}, actor: actor) |> Ash.update!()
+    {_, []} = Discovery.sync_discovered_functions!(tool, [], actor)
+    {_, [restored]} = Discovery.sync_discovered_functions!(tool, [spec], actor)
+    refute restored.enabled
+    assert restored.discovery_available
+  end
+
   test "semantic reuse of a real function name resets generated wrapper enablement" do
     %{user: actor} = user_fixture()
 

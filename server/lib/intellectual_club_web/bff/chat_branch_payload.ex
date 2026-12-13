@@ -265,6 +265,7 @@ defmodule IntellectualClubWeb.Bff.ChatBranchPayload do
             item_id: item.id,
             item_sequence: item.sequence,
             text: text,
+            retry_reason: Map.get(metadata, "retry_reason"),
             created_at: item.created_at || step.created_at
           }
         ]

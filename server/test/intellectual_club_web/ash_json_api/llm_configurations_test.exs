@@ -33,6 +33,7 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmConfigurationsTest do
 
       created = %{
         fix_role_alteration: true,
+        supports_audio_input: true,
         temperature: 0.7,
         reasoning_effort: :minimal,
         web_search_enabled: true,
@@ -63,6 +64,7 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmConfigurationsTest do
 
       updated = %{
         fix_role_alteration: false,
+        supports_audio_input: false,
         temperature: 0.0,
         reasoning_effort: :max,
         web_search_enabled: false,
@@ -95,6 +97,29 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmConfigurationsTest do
   end
 
   describe "PATCH /api/ash/llm-configurations/:id" do
+    test "changing a model resets audio unless the caller opts in explicitly" do
+      %{user: actor} = owner = user_fixture()
+      configuration = create_configuration!(actor, supports_audio_input: true)
+      path = "/api/ash/llm-configurations/#{configuration.id}"
+
+      for {name, options, expected} <- [
+            {"other", %{"supports_audio_input" => true}, true},
+            {"unknown", %{}, false}
+          ] do
+        response =
+          owner
+          |> api_patch(
+            path,
+            "llm-configurations",
+            configuration.id,
+            Map.put(options, "model_name", name)
+          )
+          |> json_response(200)
+
+        assert_settings(response, %{supports_audio_input: expected})
+      end
+    end
+
     test "manages tag and knowledge block bindings and keeps the provider" do
       %{user: actor} = owner = user_fixture()
       provider = create_provider!(actor)
@@ -151,6 +176,7 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmConfigurationsTest do
 
       settings = %{
         fix_role_alteration: true,
+        supports_audio_input: true,
         temperature: 0.7,
         reasoning_effort: :minimal,
         web_search_enabled: true,

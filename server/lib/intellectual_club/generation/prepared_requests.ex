@@ -70,6 +70,7 @@ defmodule IntellectualClub.Generation.PreparedRequests do
       source_image_state: Keyword.get(opts, :source_image_state),
       cache: Keyword.get(opts, :image_cache, %{}),
       llm_configuration_id: Map.get(context, :llm_configuration_id),
+      media_omissions: Keyword.get(opts, :media_omissions, %{}),
       mapper: RequestImages.mapper(adapter),
       source_mapper: Keyword.get(opts, :source_mapper, RequestImages.mapper(adapter))
     ]

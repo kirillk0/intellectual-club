@@ -4,6 +4,7 @@ defmodule IntellectualClub.Chat.Media do
   """
 
   alias IntellectualClub.Generation.NativeModalities
+  alias IntellectualClub.Llm.Providers.Common.AudioInput
 
   @type media_descriptor :: %{
           required(:external_id) => String.t(),
@@ -80,8 +81,6 @@ defmodule IntellectualClub.Chat.Media do
   def chat_message_content(contents, opts \\ [])
 
   def chat_message_content(contents, opts) when is_list(contents) and is_list(opts) do
-    supports_image_input = Keyword.get(opts, :supports_image_input, false)
-
     blocks =
       contents
       |> Enum.filter(&is_map/1)
@@ -93,7 +92,7 @@ defmodule IntellectualClub.Chat.Media do
             if text == "", do: [], else: [%{"type" => "text", "text" => text}]
 
           :media ->
-            build_chat_media_blocks(content, supports_image_input, opts)
+            build_chat_media_blocks(content, opts)
 
           _other ->
             []
@@ -104,7 +103,7 @@ defmodule IntellectualClub.Chat.Media do
       blocks == [] ->
         ""
 
-      Enum.any?(blocks, &(&1["type"] == "image_url")) ->
+      Enum.any?(blocks, &(&1["type"] != "text")) ->
         blocks
 
       true ->
@@ -120,7 +119,6 @@ defmodule IntellectualClub.Chat.Media do
   def responses_message_content(contents, opts \\ [])
 
   def responses_message_content(contents, opts) when is_list(contents) and is_list(opts) do
-    supports_image_input = Keyword.get(opts, :supports_image_input, false)
     text_type = Keyword.get(opts, :text_type, "input_text")
 
     contents
@@ -133,7 +131,7 @@ defmodule IntellectualClub.Chat.Media do
           if text == "", do: [], else: [%{"type" => text_type, "text" => text}]
 
         :media ->
-          build_responses_media_blocks(content, supports_image_input, text_type, opts)
+          build_responses_media_blocks(content, text_type, opts)
 
         _other ->
           []
@@ -148,7 +146,7 @@ defmodule IntellectualClub.Chat.Media do
     content =
       contents
       |> ordered_media_contents()
-      |> chat_message_content(Keyword.put(opts, :preserve_order, true))
+      |> chat_message_content(Keyword.merge(opts, preserve_order: true, tool_followup: true))
 
     if content in ["", []] do
       []
@@ -162,7 +160,7 @@ defmodule IntellectualClub.Chat.Media do
     content =
       contents
       |> ordered_media_contents()
-      |> responses_message_content(Keyword.put(opts, :preserve_order, true))
+      |> responses_message_content(Keyword.merge(opts, preserve_order: true, tool_followup: true))
 
     if content == [] do
       []
@@ -197,20 +195,31 @@ defmodule IntellectualClub.Chat.Media do
 
   def media_content?(_other), do: false
 
-  defp build_chat_media_blocks(content, supports_image_input, opts)
-       when is_list(opts) do
-    placeholder = %{"type" => "text", "text" => placeholder_text(content)}
+  # Other than Google, these APIs require a synthetic user message after
+  # plain-text tool results. Avoid implying a fresh request to read the file.
+  defp media_label(content, opts) do
+    text = placeholder_text(content)
 
-    case maybe_native_image_block(content, supports_image_input, opts) do
-      :skip -> [placeholder]
-      {:fallback, text} -> [placeholder, %{"type" => "text", "text" => "\n" <> text}]
-      {:ok, image_block} -> [placeholder, image_block]
+    if opts[:tool_followup] &&
+         String.starts_with?(to_string(Map.get(file_for_content(content), :mime_type)), "audio/") do
+      "[Audio from the completed tool call, not a new user request.] " <> text
+    else
+      text
     end
   end
 
-  defp build_responses_media_blocks(content, supports_image_input, text_type, opts)
-       when is_list(opts) do
-    text = placeholder_text(content)
+  defp build_chat_media_blocks(content, opts) do
+    placeholder = %{"type" => "text", "text" => media_label(content, opts)}
+
+    case native_chat_block(content, opts) do
+      :skip -> [placeholder]
+      {:fallback, text} -> [placeholder, %{"type" => "text", "text" => "\n" <> text}]
+      {:ok, block} -> [placeholder, block]
+    end
+  end
+
+  defp build_responses_media_blocks(content, text_type, opts) do
+    text = media_label(content, opts)
 
     text =
       if opts[:assistant_artifact] do
@@ -222,43 +231,62 @@ defmodule IntellectualClub.Chat.Media do
 
     placeholder = %{"type" => text_type, "text" => text}
 
-    case maybe_native_responses_image_block(content, supports_image_input, text_type, opts) do
+    case native_responses_block(content, text_type, opts) do
       :skip -> [placeholder]
       {:fallback, text} -> [placeholder, %{"type" => text_type, "text" => text}]
-      {:ok, image_block} -> [placeholder, image_block]
+      {:ok, block} -> [placeholder, block]
     end
   end
 
-  defp maybe_native_image_block(content, true, opts) when is_list(opts) do
-    case NativeModalities.project_media_content(content, Keyword.put(opts, :encoding, :data_url)) do
+  @unsupported_audio "[Audio omitted: this audio format is not supported by the API.]"
+
+  defp native_chat_block(content, opts) do
+    case NativeModalities.project_media_content(
+           content,
+           Keyword.put(opts, :audio_encoding, :base64)
+         ) do
       {:ok, %{modality: :image, data_url: marker}} ->
         {:ok, %{"type" => "image_url", "image_url" => %{"url" => marker}}}
 
-      {:error, text} when is_binary(text) ->
+      {:ok, %{modality: :audio, mime_type: mime, data_url: marker}} ->
+        format = AudioInput.chat_format(mime)
+
+        if AudioInput.supported?(opts[:provider_type] || "openrouter_chat_completion", mime) do
+          {:ok,
+           %{"type" => "input_audio", "input_audio" => %{"data" => marker, "format" => format}}}
+        else
+          {:fallback, @unsupported_audio}
+        end
+
+      {:error, text} ->
         {:fallback, text}
 
-      _other ->
+      :skip ->
         :skip
     end
   end
 
-  defp maybe_native_image_block(_content, _supports_image_input, _opts), do: :skip
-
-  defp maybe_native_responses_image_block(content, true, "input_text", opts) when is_list(opts) do
+  defp native_responses_block(content, "input_text", opts) do
     case NativeModalities.project_media_content(content, Keyword.put(opts, :encoding, :data_url)) do
       {:ok, %{modality: :image, data_url: marker}} ->
         {:ok, %{"type" => "input_image", "image_url" => marker}}
 
-      {:error, text} when is_binary(text) ->
+      {:ok, %{modality: :audio, mime_type: mime, data_url: marker}} ->
+        if AudioInput.supported?("responses", mime) do
+          {:ok, %{"type" => "input_audio", "audio_url" => marker}}
+        else
+          {:fallback, @unsupported_audio}
+        end
+
+      {:error, text} ->
         {:fallback, text}
 
-      _other ->
+      :skip ->
         :skip
     end
   end
 
-  defp maybe_native_responses_image_block(_content, _supports_image_input, _text_type, _opts),
-    do: :skip
+  defp native_responses_block(_content, _text_type, _opts), do: :skip
 
   defp file_for_content(content) do
     case Map.get(content, :file) do

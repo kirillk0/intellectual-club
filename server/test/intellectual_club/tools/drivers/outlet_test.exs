@@ -3,7 +3,9 @@ defmodule IntellectualClub.Tools.Drivers.OutletTest do
 
   import IntellectualClub.OutletRunnerHelpers
 
+  alias IntellectualClub.Files
   alias IntellectualClub.Outlets.Runtime
+  alias IntellectualClub.Tools.BindingResolver
   alias IntellectualClub.Tools.Drivers.Outlet
   alias IntellectualClub.Tools.ExecutionContext
   alias IntellectualClub.Tools.ExecutionResult
@@ -269,6 +271,73 @@ defmodule IntellectualClub.Tools.Drivers.OutletTest do
            ]
 
     assert result.artifacts == [%{file_id: 42, filename: "result.txt"}]
+  end
+
+  test "only built-in shell and task-container readers are hidden by model capabilities" do
+    %{user: actor} = user_fixture()
+    tool = create_tool_instance!(actor, type: "outlet", alias: "remote")
+    chat = create_generation_chat!(actor)
+    create_chat_tool_binding!(actor, chat, tool)
+    create_tool_function!(actor, tool, name: "read_audio")
+    create_tool_function!(actor, tool, name: "read_image")
+    create_tool_function!(actor, tool, name: "run_command")
+    runner = connect_outlet_runner!(tool, "audio-runner", "audio-session")
+
+    for kind <- ["shell-outlet", "task-container", "other"] do
+      Runtime.poll(tool, Map.put(runner, "metadata", %{"runner_kind" => kind}))
+      resolution = BindingResolver.resolve_for_chat(chat, actor)
+      assert resolution.tool_context =~ "remote__run_command"
+
+      for name <- ["remote__read_audio", "remote__read_image"] do
+        assert String.contains?(resolution.tool_context, name) == (kind == "other")
+      end
+    end
+  end
+
+  test "model media must belong to its call and audio bytes must match the declared modality" do
+    %{user: actor} = user_fixture()
+    tool = create_tool_instance!(actor, type: "outlet", alias: "remote")
+    context = %ExecutionContext{owner_id: actor.id, supports_audio_input: true}
+    runner = connect_outlet_runner!(tool, "audio-runner", "audio-session")
+
+    for scenario <- [:unrelated, :invalid, :valid] do
+      task = Task.async(fn -> Outlet.execute(tool, "inspect", %{}, context) end)
+      call = wait_for_task(tool, runner, &(&1.function == "inspect"))
+
+      bytes =
+        if scenario == :valid, do: <<0xFF, 0xFB, 0x90, 0, 0::size(413 * 8)>>, else: "not audio"
+
+      {:ok, file} = Files.create_from_binary("sample.mp3", "audio/mpeg", bytes)
+
+      if scenario != :unrelated,
+        do: assert(:ok == Runtime.register_uploaded_file(tool, call.call_id, file))
+
+      descriptor = %{
+        "file_id" => file.id,
+        "file_external_id" => file.external_id,
+        "filename" => file.filename,
+        "mime_type" => file.mime_type,
+        "size_bytes" => file.size_bytes,
+        "sha256" => file.sha256
+      }
+
+      complete_outlet_call!(tool, runner, call, %{"result_media" => [descriptor]})
+
+      case scenario do
+        :unrelated ->
+          assert {:error, "Media file was not uploaded by this tool call."} = Task.await(task)
+          assert {:ok, _} = Files.load_payload(file.id)
+
+        :invalid ->
+          assert {:error, message} = Task.await(task)
+          assert message =~ "audio"
+          assert {:error, _} = Files.load_payload(file.id)
+
+        :valid ->
+          assert {:ok, %ExecutionResult{media: [%{mime_type: "audio/mpeg"}], artifacts: []}} =
+                   Task.await(task)
+      end
+    end
   end
 
   test "discovery rejects provider functions colliding with a background wrapper" do

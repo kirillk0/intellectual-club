@@ -1,8 +1,13 @@
 defmodule IntellectualClub.Generation.RequestImages do
   @moduledoc """
-  Compacts provider-native request images into stable file markers.
+  Compacts provider-native images and audio into stable file markers.
 
-  Preparation validates and pins images before the immutable request is inserted.
+  The historical module and transport option names are retained for existing
+  adapters. Both modalities share scope checks, immutable pins, cache, transport
+  and provider verdicts. Only image pins use the image-specific limits and
+  structural verdict table. Audio is inspected on cold load, never decoded.
+
+  Preparation validates and pins media before the immutable request is inserted.
   Staged logical files are attached in the same transaction as the new step.
   Hydration reads only step-local bindings and never changes the saved snapshot.
 
@@ -19,18 +24,21 @@ defmodule IntellectualClub.Generation.RequestImages do
 
   alias IntellectualClub.Chat.{ContentFiles, ChatMessageStep, ChatMessageStepRequestFile}
 
+  alias IntellectualClub.AudioProcessor
   alias IntellectualClub.Files
   alias IntellectualClub.Files.File, as: StoredFile
   alias IntellectualClub.Files.{ImageProviderVerdicts, ImageVerdicts}
   alias IntellectualClub.Generation.RequestImages.{Cache, Omissions, SourceScope, StagedBindings}
   alias IntellectualClub.Generation.StepRequests
   alias IntellectualClub.ImageProcessor
+  alias IntellectualClub.Llm.Providers.Common.AudioInput
   alias IntellectualClub.Tools.ExecutionContext
 
   @marker_key "$intellectual_club_file"
   @version 1
   @max_edge_px 2_000
   @identity_variant "identity:v1"
+  @audio_rendition %{"kind" => "identity", "format" => "preserve"}
   # Pins created by earlier releases. They are still read, but no longer created:
   # downscaled renditions, and exact bytes captured by the raw request backfill
   # (which may exceed the request limits and then become text).
@@ -43,14 +51,16 @@ defmodule IntellectualClub.Generation.RequestImages do
   @type encoding :: :data_url | :base64 | String.t()
 
   @typedoc """
-  An image a hydrated request sends natively: its pin, and whether the current
+  A native media occurrence: wire path, pin and whether the current
   LLM configuration has accepted that content before.
   """
   @type sent_image :: %{
           sha256: String.t(),
           file_id: integer(),
           source_file_external_id: String.t(),
-          accepted?: boolean()
+          accepted?: boolean(),
+          modality: :image | :audio,
+          path: list() | nil
         }
 
   @doc """
@@ -70,6 +80,13 @@ defmodule IntellectualClub.Generation.RequestImages do
         "mime_type" => normalize_mime_type(mime_type)
       }
     }
+  end
+
+  @doc "A compact audio reference. Unlike images, audio has no fit/thumbnail rendition."
+  @spec audio_marker(String.t(), String.t(), encoding()) :: map()
+  def audio_marker(source_file_external_id, mime_type, encoding) do
+    marker(source_file_external_id, mime_type, encoding)
+    |> put_in([@marker_key, "rendition"], @audio_rendition)
   end
 
   @doc """
@@ -128,7 +145,8 @@ defmodule IntellectualClub.Generation.RequestImages do
         bindings: bindings,
         verdicts: verdicts,
         llm_configuration_id: Keyword.get(opts, :llm_configuration_id),
-        # Checked once for all staged images, after traversal.
+        omissions: Keyword.get(opts, :media_omissions, %{}),
+        # Checked once for all staged media, after traversal.
         provider_facts: %{},
         results: %{},
         descriptors: %{},
@@ -180,13 +198,19 @@ defmodule IntellectualClub.Generation.RequestImages do
        when is_integer(id) and map_size(images) > 0 do
     sha256s = images |> Map.values() |> Enum.map(& &1.sha256)
 
-    case ImageProviderVerdicts.load(sha256s, id) do
+    sources =
+      Enum.map(state.descriptors, fn {_, descriptor} -> descriptor.source_file_external_id end)
+
+    case ImageProviderVerdicts.load(sha256s, id, sources) do
       {:ok, facts} ->
         texts =
           for {reference_key, %{sha256: sha256}} <- images,
-              Map.get(facts, sha256) == :rejected,
+              source = state.descriptors[reference_key].source_file_external_id,
+              reason =
+                Map.get(state.omissions, source) ||
+                  ImageProviderVerdicts.omission(facts, sha256, source),
               into: %{},
-              do: {reference_key, rejected_text(reference_key, state)}
+              do: {reference_key, rejected_text(reference_key, reason, state)}
 
         if texts == %{},
           do: {:ok, request, state},
@@ -199,10 +223,10 @@ defmodule IntellectualClub.Generation.RequestImages do
 
   defp omit_provider_rejected(request, state, _mapper), do: {:ok, request, state}
 
-  defp rejected_text(reference_key, state) do
+  defp rejected_text(reference_key, reason, state) do
     case {Map.get(state.results, reference_key), Map.get(state.descriptors, reference_key)} do
       {%{image: image}, %{source_file_external_id: source}} ->
-        Omissions.text(:provider_rejected, image.file, source, image)
+        Omissions.text(reason, image.file, source, image)
 
       # A later occurrence already became text after staging; keep it generic.
       _other ->
@@ -223,12 +247,15 @@ defmodule IntellectualClub.Generation.RequestImages do
       end)
 
     keys = Map.keys(texts)
-    rejected = state.images |> Map.take(keys) |> Map.values() |> MapSet.new(& &1.sha256)
+    # Two distinct source files may share bytes. An occurrence-level omission
+    # must not evict the other source's verified wire data.
+    kept = Map.drop(state.images, keys)
+    kept_hashes = kept |> Map.values() |> MapSet.new(& &1.sha256)
     {discarded, staged} = Enum.split_with(state.staged, &is_map_key(texts, &1.reference_key))
 
     used_cache_keys =
-      Enum.reject(state.used_cache_keys, fn {sha256, _mime, _format} ->
-        MapSet.member?(rejected, sha256)
+      Enum.filter(state.used_cache_keys, fn {sha256, _mime, _format} ->
+        MapSet.member?(kept_hashes, sha256)
       end)
 
     case cleanup_staged_files(discarded) do
@@ -238,7 +265,7 @@ defmodule IntellectualClub.Generation.RequestImages do
            state
            | staged: staged,
              descriptors: Map.drop(state.descriptors, keys),
-             images: Map.drop(state.images, keys),
+             images: kept,
              used_cache_keys: used_cache_keys
          }}
 
@@ -283,7 +310,7 @@ defmodule IntellectualClub.Generation.RequestImages do
   rejected, become text; a warm cache does not bypass either check.
 
   After a successful hydration `:on_cache` receives the cache entries the wire
-  request uses and `:on_sent` the `t:sent_image/0` list of images it sends
+  request uses and `:on_sent` the `t:sent_image/0` list of media it sends
   natively (possibly empty), before the request is transmitted.
   """
   def hydrate(raw_request, step_id, opts \\ []) do
@@ -320,7 +347,7 @@ defmodule IntellectualClub.Generation.RequestImages do
             verdicts: verdicts,
             provider_facts: facts,
             hydrated: %{},
-            sent: %{},
+            sent: [],
             cache: Keyword.get(opts, :cache, %{}),
             used_cache_keys: [],
             error: nil
@@ -331,7 +358,7 @@ defmodule IntellectualClub.Generation.RequestImages do
           case state.error do
             nil ->
               {:ok, wire_request, Map.take(state.cache, state.used_cache_keys),
-               state.sent |> Map.values() |> Enum.sort_by(& &1.sha256)}
+               Enum.sort_by(state.sent, &{&1.sha256, &1.path})}
 
             error ->
               {:error, error}
@@ -627,10 +654,25 @@ defmodule IntellectualClub.Generation.RequestImages do
         prepare_canonical_payload(file, payload, descriptor, state)
 
       {:error, reason} when reason in [:not_found, :file_not_found, :payload_not_found] ->
-        {:ok, fallback(Omissions.unavailable()), state}
+        {:ok, fallback(Omissions.unavailable(descriptor.modality)), state}
 
       {:error, reason} ->
         {:error, {:load_canonical_request_image_failed, reason}}
+    end
+  end
+
+  defp prepare_canonical_payload(file, payload, %{modality: :audio} = descriptor, state) do
+    with :ok <- validate_payload_integrity(file, payload),
+         {:ok, media, state} <- verified_media(file, payload, descriptor, state) do
+      if AudioInput.supported?(state.scope.provider_type, media.mime_type) do
+        duplicate_and_stage(media, @identity_variant, descriptor, state, :new)
+      else
+        text = Omissions.text(:unsupported, file, descriptor.source_file_external_id, nil)
+        {:ok, fallback(text), state}
+      end
+    else
+      {:omit, text, state} -> {:ok, fallback(text), state}
+      {:error, _reason} = error -> error
     end
   end
 
@@ -641,7 +683,7 @@ defmodule IntellectualClub.Generation.RequestImages do
 
     with :ok <- validate_payload_integrity(file, payload),
          :ok <- check_header_limits(file, payload) do
-      case verified_image(file, payload, descriptor, state) do
+      case verified_media(file, payload, descriptor, state) do
         {:ok, image, state} ->
           case ImageProcessor.check_limits(image, file.size_bytes) do
             :ok ->
@@ -830,10 +872,12 @@ defmodule IntellectualClub.Generation.RequestImages do
       sha256: file.sha256,
       file_id: file.id,
       source_file_external_id: descriptor.source_file_external_id,
+      modality: descriptor.modality,
+      path: Map.get(descriptor, :path),
       accepted?: Map.get(state.provider_facts, file.sha256) == :accepted
     }
 
-    %{state | sent: Map.put_new(state.sent, file.sha256, sent)}
+    %{state | sent: [sent | state.sent]}
   end
 
   defp cache_image(image, descriptor, state) do
@@ -899,10 +943,11 @@ defmodule IntellectualClub.Generation.RequestImages do
          :ok <- validate_binding_descriptor(binding, descriptor) do
       sha256 = binding.file.sha256
 
-      if Map.get(state.provider_facts, sha256) == :rejected do
-        source = descriptor.source_file_external_id
+      source = descriptor.source_file_external_id
+
+      if reason = ImageProviderVerdicts.omission(state.provider_facts, sha256, source) do
         verdict = Map.get(state.verdicts, sha256)
-        {:omit, Omissions.text(:provider_rejected, binding.file, source, verdict), state}
+        {:omit, Omissions.text(reason, binding.file, source, verdict), state}
       else
         bound_image(binding, descriptor, state)
       end
@@ -921,7 +966,7 @@ defmodule IntellectualClub.Generation.RequestImages do
           image.mime_type != descriptor.mime_type ->
             {:error, {:request_image_binding_mime_mismatch, reference_key}}
 
-          max(image.width, image.height) > @max_edge_px ->
+          descriptor.modality == :image and max(image.width, image.height) > @max_edge_px ->
             source = descriptor.source_file_external_id
             {:omit, Omissions.text(:over_limit, binding.file, source, image), state}
 
@@ -938,6 +983,9 @@ defmodule IntellectualClub.Generation.RequestImages do
   # verdict recorded since then overrides it.
   defp binding_image(binding, descriptor, state) do
     case Cache.fetch(state.cache, binding.file, descriptor) do
+      {:ok, image} when descriptor.modality == :audio ->
+        {:ok, image, state}
+
       {:ok, image} ->
         with {:ok, verdict, verdicts} <-
                ImageVerdicts.fetch(binding.file.sha256, state.verdicts) do
@@ -978,12 +1026,14 @@ defmodule IntellectualClub.Generation.RequestImages do
   end
 
   defp validate_reference(reference) do
-    with {:ok, descriptor} <- validate_marker(reference.marker, reference.encoding) do
-      {:ok, Map.merge(descriptor, Map.take(reference, [:format_key, :format]))}
+    modality = Map.get(reference, :modality, :image)
+
+    with {:ok, descriptor} <- validate_marker(reference.marker, reference.encoding, modality) do
+      {:ok, Map.merge(descriptor, Map.take(reference, [:format_key, :format, :path]))}
     end
   end
 
-  defp validate_marker(marker, expected_encoding) when is_map(marker) do
+  defp validate_marker(marker, expected_encoding, modality) when is_map(marker) do
     reference_key = Map.get(marker, "reference_key")
     source_file_external_id = Map.get(marker, "source_file_external_id")
     rendition = Map.get(marker, "rendition")
@@ -1000,13 +1050,19 @@ defmodule IntellectualClub.Generation.RequestImages do
       not uuid?(source_file_external_id) ->
         {:error, :invalid_request_image_source_file_external_id}
 
-      rendition not in [@fit_rendition, @legacy_exact_rendition] ->
+      modality == :audio and rendition != @audio_rendition ->
+        {:error, :unsupported_request_audio_rendition}
+
+      modality != :audio and rendition not in [@fit_rendition, @legacy_exact_rendition] ->
         {:error, :unsupported_request_image_rendition}
 
       encoding != expected_encoding ->
         {:error, {:invalid_request_image_encoding, expected_encoding, encoding}}
 
-      not image_mime_type?(mime_type) ->
+      modality == :audio and not String.starts_with?(mime_type, "audio/") ->
+        {:error, :invalid_request_audio_mime_type}
+
+      modality != :audio and not image_mime_type?(mime_type) ->
         {:error, :invalid_request_image_mime_type}
 
       true ->
@@ -1014,6 +1070,7 @@ defmodule IntellectualClub.Generation.RequestImages do
          %{
            reference_key: reference_key,
            source_file_external_id: source_file_external_id,
+           modality: modality,
            mime_type: mime_type
          }}
     end
@@ -1024,8 +1081,9 @@ defmodule IntellectualClub.Generation.RequestImages do
       nil ->
         :ok
 
-      %{source_file_external_id: source_file_external_id}
-      when source_file_external_id != descriptor.source_file_external_id ->
+      %{source_file_external_id: source_file_external_id, modality: modality}
+      when source_file_external_id != descriptor.source_file_external_id or
+             modality != descriptor.modality ->
         {:error, {:conflicting_request_image_marker, descriptor.reference_key}}
 
       _result ->
@@ -1037,6 +1095,9 @@ defmodule IntellectualClub.Generation.RequestImages do
     cond do
       to_string(binding.source_file_external_id) != descriptor.source_file_external_id ->
         {:error, {:request_image_binding_source_mismatch, descriptor.reference_key}}
+
+      descriptor.modality == :audio and binding.variant_key != @identity_variant ->
+        {:error, {:unsupported_request_audio_binding_variant, binding.variant_key}}
 
       binding.variant_key not in [@identity_variant, @thumbnail_variant, @legacy_exact_variant] ->
         {:error, {:unsupported_request_image_binding_variant, binding.variant_key}}
@@ -1055,12 +1116,23 @@ defmodule IntellectualClub.Generation.RequestImages do
       )
 
       with :ok <- validate_payload_integrity(file, payload),
-           do: verified_image(file, payload, descriptor, state)
+           do: verified_media(file, payload, descriptor, state)
     end
   end
 
   # Only for payloads already checked against the file's size and SHA-256.
-  defp verified_image(file, payload, descriptor, state) do
+  defp verified_media(file, payload, %{modality: :audio} = descriptor, state) do
+    case AudioProcessor.validate(payload) do
+      {:ok, %{mime_type: mime_type}} ->
+        {:ok, %{file: file, payload: payload, mime_type: mime_type}, state}
+
+      {:error, _reason} ->
+        {:omit, Omissions.text(:invalid_audio, file, descriptor.source_file_external_id, nil),
+         state}
+    end
+  end
+
+  defp verified_media(file, payload, descriptor, state) do
     with {:ok, verdict, verdicts} <- ImageVerdicts.ensure(file, payload, state.verdicts) do
       state = %{state | verdicts: verdicts}
 
@@ -1083,10 +1155,17 @@ defmodule IntellectualClub.Generation.RequestImages do
     end
   end
 
-  defp preload_verdicts(bindings), do: bindings |> binding_sha256s() |> ImageVerdicts.load()
+  defp preload_verdicts(bindings) do
+    bindings
+    |> Enum.filter(&image_mime_type?(&1.file.mime_type))
+    |> binding_sha256s()
+    |> ImageVerdicts.load()
+  end
 
   defp preload_provider_facts(bindings, configuration_id) do
-    case bindings |> binding_sha256s() |> ImageProviderVerdicts.load(configuration_id) do
+    sources = Enum.map(bindings, &to_string(&1.source_file_external_id))
+
+    case bindings |> binding_sha256s() |> ImageProviderVerdicts.load(configuration_id, sources) do
       {:ok, facts} -> {:ok, facts}
       {:error, reason} -> {:error, {:load_image_provider_verdicts_failed, reason}}
     end
@@ -1157,9 +1236,15 @@ defmodule IntellectualClub.Generation.RequestImages do
         # Unusable candidates fall back to the canonical file, which decides.
         with :ok <- validate_binding_descriptor(binding, descriptor),
              {:ok, image, state} <- binding_image(binding, descriptor, state),
-             :ok <- ImageProcessor.check_limits(image, binding.file.size_bytes) do
+             true <-
+               descriptor.modality != :audio or
+                 AudioInput.supported?(state.scope.provider_type, image.mime_type),
+             :ok <- check_reuse_limits(descriptor.modality, image, binding.file.size_bytes) do
           {:ok, binding, image, state}
         else
+          false ->
+            {:not_found, state}
+
           {:omit, _text, state} ->
             {:not_found, state}
 
@@ -1183,6 +1268,9 @@ defmodule IntellectualClub.Generation.RequestImages do
         {:error, reason}
     end
   end
+
+  defp check_reuse_limits(:audio, _audio, _size), do: :ok
+  defp check_reuse_limits(:image, image, size), do: ImageProcessor.check_limits(image, size)
 
   defp create_binding(attrs) do
     ChatMessageStepRequestFile

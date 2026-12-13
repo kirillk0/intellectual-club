@@ -99,6 +99,7 @@ defmodule IntellectualClub.Llm.Providers.Common.Steering do
   def media_options(context, provider_type) do
     [
       supports_image_input: Map.get(context, :supports_image_input, false),
+      supports_audio_input: Map.get(context, :supports_audio_input, false),
       provider_type: provider_type
     ]
   end

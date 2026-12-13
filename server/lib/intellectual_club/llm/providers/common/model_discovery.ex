@@ -63,7 +63,8 @@ defmodule IntellectualClub.Llm.Providers.Common.ModelDiscovery do
           id: id,
           label: label_or_id(Map.get(option, :label), id),
           context_length: Map.get(option, :context_length),
-          supports_image_input: Map.get(option, :supports_image_input)
+          supports_image_input: Map.get(option, :supports_image_input),
+          supports_audio_input: Map.get(option, :supports_audio_input)
         }
       end)
       |> Enum.reject(&(&1.id == ""))
@@ -99,11 +100,24 @@ defmodule IntellectualClub.Llm.Providers.Common.ModelDiscovery do
   def parse_positive_integer(_value), do: nil
 
   @spec input_modalities_include_image?(term()) :: boolean() | nil
-  def input_modalities_include_image?(modalities) when is_list(modalities) do
-    Enum.any?(modalities, &(to_string(&1) == "image"))
+  def input_modalities_include_image?(modalities), do: includes_modality?(modalities, "image")
+
+  @spec supports_audio_input?(map()) :: boolean() | nil
+  def supports_audio_input?(model) do
+    modalities =
+      get_in(model, ["architecture", "input_modalities"]) || model["input_modalities"] ||
+        model["supportedInputModalities"]
+
+    includes_modality?(modalities, "audio")
   end
 
-  def input_modalities_include_image?(_modalities), do: nil
+  defp includes_modality?(modalities, type) when is_list(modalities) do
+    Enum.any?(modalities, fn value ->
+      is_binary(value) and String.downcase(String.trim(value)) == type
+    end)
+  end
+
+  defp includes_modality?(_modalities, _type), do: nil
 
   defp decode_body(%{} = body), do: {:ok, body}
 

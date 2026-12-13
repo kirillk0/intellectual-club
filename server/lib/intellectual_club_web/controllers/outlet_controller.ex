@@ -186,7 +186,9 @@ defmodule IntellectualClubWeb.OutletController do
       |> json(%{error: "Unauthorized."})
     else
       with {:ok, :foreground, _execution_context} <- outlet_call_context(tool_instance, call_id),
-           {:ok, conn, file} <- persist_outlet_upload(conn, payload) do
+           {:ok, conn, file} <- persist_outlet_upload(conn, payload),
+           {:ok, :ok} <-
+             with_runtime(fn -> Runtime.register_uploaded_file(tool_instance, call_id, file) end) do
         json(conn, %{
           file: %{
             file_id: file.id,
@@ -204,7 +206,7 @@ defmodule IntellectualClubWeb.OutletController do
           |> put_status(:forbidden)
           |> json(%{error: "File uploads are not supported for background outlet tasks."})
 
-        {:error, :not_found} ->
+        result when result in [{:error, :not_found}, {:ok, {:error, :not_found}}] ->
           conn
           |> put_status(:not_found)
           |> json(%{error: "Call not found."})

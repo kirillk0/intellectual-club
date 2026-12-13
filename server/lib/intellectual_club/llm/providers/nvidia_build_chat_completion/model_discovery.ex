@@ -45,13 +45,14 @@ defmodule IntellectualClub.Llm.Providers.NvidiaBuildChatCompletion.ModelDiscover
     })
   end
 
-  defp model_option(%{"id" => id}) when is_binary(id) do
+  defp model_option(%{"id" => id} = model) when is_binary(id) do
     id = String.trim(id)
 
     %{
       id: id,
       label: id,
       context_length: nil,
+      supports_audio_input: CommonModelDiscovery.supports_audio_input?(model),
       supports_image_input: nil
     }
   end

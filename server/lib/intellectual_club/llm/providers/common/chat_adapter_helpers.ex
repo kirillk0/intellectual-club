@@ -3,6 +3,7 @@ defmodule IntellectualClub.Llm.Providers.Common.ChatAdapterHelpers do
 
   alias IntellectualClub.Chat.Media
   alias IntellectualClub.Llm.Providers.Common.ChatHistory
+  alias IntellectualClub.Llm.Providers.Common.Steering
   alias IntellectualClub.Llm.Providers.Common.TraceHelpers
   alias IntellectualClub.Generation.CacheControl
   alias IntellectualClub.Generation.RequestPayload
@@ -12,17 +13,16 @@ defmodule IntellectualClub.Llm.Providers.Common.ChatAdapterHelpers do
 
   def build_initial_messages(opts) when is_map(opts) do
     history = Map.get(opts, :history, [])
-    supports_image_input = Map.get(opts, :supports_image_input, false)
     provider_type = Map.get(opts, :provider_type)
     system_prompt = Map.get(opts, :system_prompt, "")
     cache_control_enabled = Map.get(opts, :cache_control_enabled, false)
 
-    history_messages =
-      ChatHistory.build_messages(history,
-        supports_image_input: supports_image_input,
-        provider_type: provider_type,
-        assistant_message_builder: Map.get(opts, :assistant_message_builder)
-      )
+    history_opts =
+      opts
+      |> Steering.media_options(provider_type)
+      |> Keyword.put(:assistant_message_builder, Map.get(opts, :assistant_message_builder))
+
+    history_messages = ChatHistory.build_messages(history, history_opts)
 
     messages = prepend_system_prompt(history_messages, system_prompt)
 
@@ -209,10 +209,7 @@ defmodule IntellectualClub.Llm.Providers.Common.ChatAdapterHelpers do
   end
 
   defp tool_result_messages(results, opts) when is_list(results) and is_map(opts) do
-    media_opts = [
-      supports_image_input: Map.get(opts, :supports_image_input, false),
-      provider_type: Map.get(opts, :provider_type)
-    ]
+    media_opts = Steering.media_options(opts, Map.get(opts, :provider_type))
 
     tool_messages =
       Enum.map(results, fn result ->

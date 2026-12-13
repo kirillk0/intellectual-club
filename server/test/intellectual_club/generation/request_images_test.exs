@@ -776,6 +776,8 @@ defmodule IntellectualClub.Generation.RequestImagesTest do
           sha256: sha256,
           file_id: pins[sha256].file_id,
           source_file_external_id: to_string(pins[sha256].source_file_external_id),
+          modality: :image,
+          path: nil,
           accepted?: accepted?
         }
       end

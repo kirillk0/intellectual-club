@@ -998,6 +998,7 @@ defmodule IntellectualClubWeb.Bff.ChatStateTest do
         create_configuration!(actor,
           provider: provider,
           model_name: "model-x",
+          supports_audio_input: true,
           context_length: 8192,
           timeout_seconds: 300
         )
@@ -1052,6 +1053,7 @@ defmodule IntellectualClubWeb.Bff.ChatStateTest do
                )
 
       assert cfg_payload["context_length"] == 8192
+      assert cfg_payload["supports_audio_input"] == true
       refute Map.has_key?(cfg_payload, "supports_steering")
     end
 

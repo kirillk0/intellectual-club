@@ -11,11 +11,20 @@ defmodule IntellectualClub.Generation.RequestImages.Omissions do
   @unavailable "[Image omitted: attached file could not be validated as an image.]"
   @max_filename_length 200
 
-  @type kind :: :invalid | :provider_rejected | :over_limit
+  @type kind ::
+          :invalid
+          | :invalid_audio
+          | :provider_rejected
+          | :suspected
+          | :over_limit
+          | :unsupported
+          | :limit
 
   @doc "Text for a file that cannot be loaded in the current scope."
   @spec unavailable() :: String.t()
   def unavailable, do: @unavailable
+  def unavailable(:image), do: @unavailable
+  def unavailable(:audio), do: "[Audio omitted: attached file could not be validated as audio.]"
 
   @doc """
   Text for an image omitted for `kind`. `dimensions` is any map with `:width`
@@ -34,11 +43,24 @@ defmodule IntellectualClub.Generation.RequestImages.Omissions do
       |> Enum.reject(&is_nil/1)
       |> Enum.join(", ")
 
-    "[Image omitted: #{filename(file.filename)} (#{details}) #{reason(kind)}. " <>
+    label =
+      if kind == :invalid_audio or String.starts_with?(Map.get(file, :mime_type) || "", "audio/"),
+        do: "Audio",
+        else: "Image"
+
+    "[#{label} omitted: #{filename(file.filename)} (#{details}) #{reason(kind)}. " <>
       "The file remains available to file tools.]"
   end
 
   defp reason(:invalid), do: "could not be validated as an image"
+  defp reason(:invalid_audio), do: "could not be validated as audio"
+
+  defp reason(:suspected),
+    do:
+      "was one of several attachments the provider could not process together; try reading it separately"
+
+  defp reason(:unsupported), do: "cannot be processed by this model"
+  defp reason(:limit), do: "was omitted because the request exceeded the provider's media limits"
   defp reason(:provider_rejected), do: "was rejected by the model provider"
 
   defp reason(:over_limit) do

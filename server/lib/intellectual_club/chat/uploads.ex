@@ -101,6 +101,7 @@ defmodule IntellectualClub.Chat.Uploads do
          %{
            allow_any_files: true,
            allow_images: true,
+           allow_audio: true,
            max_file_size_bytes: UploadPolicy.default_max_file_size_bytes()
          }}
 
@@ -209,11 +210,12 @@ defmodule IntellectualClub.Chat.Uploads do
 
   defp validate_sessions(sessions, policy) when is_map(policy) do
     Enum.reduce_while(sessions, :ok, fn upload, :ok ->
-      case UploadPolicy.validate_file_spec(
+      case UploadPolicy.validate_staged_file(
              upload.filename,
              upload.mime_type,
              upload.size_bytes,
-             policy
+             policy,
+             upload_path(upload.external_id)
            ) do
         :ok -> {:cont, :ok}
         {:error, _reason} = error -> {:halt, error}

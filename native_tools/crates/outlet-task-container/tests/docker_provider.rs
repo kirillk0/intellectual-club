@@ -662,6 +662,8 @@ async fn binary_files_images_and_streaming_safety_limits() {
     run_case(|fixture| async move {
         let document_id = uuid::Uuid::new_v4().to_string();
         let image_id = uuid::Uuid::new_v4().to_string();
+        let audio_id = uuid::Uuid::new_v4().to_string();
+        let wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0".to_vec();
         let oversized_id = uuid::Uuid::new_v4().to_string();
         let bitmap_id = uuid::Uuid::new_v4().to_string();
         let binary = (0u8..=255).cycle().take(16 * 1024).collect::<Vec<_>>();
@@ -675,6 +677,7 @@ async fn binary_files_images_and_streaming_safety_limits() {
             (bitmap_id.clone(), DownloadBody { bytes: bitmap.into_inner(), chunked: false }),
             (document_id.clone(), DownloadBody { bytes: binary.clone(), chunked: false }),
             (image_id.clone(), DownloadBody { bytes: png.clone(), chunked: false }),
+            (audio_id.clone(), DownloadBody { bytes: wav.clone(), chunked: false }),
             (oversized_id.clone(), DownloadBody { bytes: binary.clone(), chunked: true }),
         ])).await?;
         let outlet = provider(fixture.manager.clone())?;
@@ -712,6 +715,12 @@ async fn binary_files_images_and_streaming_safety_limits() {
         ensure!(image::load_from_memory(&uploads[2].body)?.to_rgb8() == pixels, "BMP conversion changed pixels");
         ensure!(converted.text.contains("Image was converted from 3x2") && converted.text.contains("The original file is unchanged at /workspace/scan.bmp."), "conversion notice missing: {}", converted.text);
         ensure!(converted.raw["conversion"]["converted"]["format"] == "PNG", "conversion metadata missing");
+        outlet.call("download_file", json!({"file_id":audio_id, "local_path":"voice.wav"}), ctx()).await?;
+        let audio = outlet.call("read_audio", json!({"local_path":"voice.wav"}), ctx()).await?;
+        ensure!(audio.media.len() == 1 && audio.artifacts.is_empty() && !audio.text.contains("file://"), "audio must return only model media");
+        let uploads = server.uploads();
+        ensure!(uploads.len() == 4 && uploads[3].body == wav && uploads[3].path.contains("mime_type=audio%2Fwav"), "audio bytes or MIME changed");
+        ensure!(outlet.call("read_audio", json!({"local_path":"page.png"}), ctx()).await.is_err(), "image accepted as audio");
         ensure!(outlet.call("read_image", json!({"local_path":"/workspace/reports/document.bin"}), ctx()).await.is_err(), "binary file accepted as image");
         ensure!(outlet.call("upload_file", json!({"local_path":"/workspace/reports"}), ctx()).await.is_err(), "directory accepted as a single file");
         let symlink = run(&outlet, 501, 501, json!({"command":"ln -s /workspace/reports/document.bin /workspace/link.bin"})).await?;
@@ -725,7 +734,7 @@ async fn binary_files_images_and_streaming_safety_limits() {
         }
         let error = limited.call("upload_file", json!({"local_path":"/workspace/reports/document.bin"}), ctx()).await.expect_err("oversized upload must fail");
         ensure!(error.to_string().contains("transfer safety limit"), "unexpected upload size rejection: {error:#}");
-        ensure!(server.uploads().len() == 3, "rejected files were still uploaded");
+        ensure!(server.uploads().len() == 4, "rejected files were still uploaded");
         Ok(())
     }).await;
 }

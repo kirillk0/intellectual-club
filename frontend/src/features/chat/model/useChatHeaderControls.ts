@@ -199,9 +199,11 @@ export function useChatHeaderControls(params: Params) {
   const canAttachFiles = computed(() => params.canEdit.value && fileUploadPolicy.value.allowsFiles);
   const fileInputAccept = computed(() => fileUploadPolicy.value.accept);
   const fileAttachTitle = computed(() => describeChatUploadPolicy(fileUploadPolicy.value));
-  const fileDropHint = computed(() =>
-    fileUploadPolicy.value.imagesOnly ? 'Drop images here to attach them' : 'Drop files here to attach them'
-  );
+  const fileDropHint = computed(() => {
+    if (fileUploadPolicy.value.imagesOnly) return 'Drop images here to attach them';
+    if (fileUploadPolicy.value.accept === 'audio/*') return 'Drop audio files here to attach them';
+    return 'Drop files here to attach them';
+  });
 
   const beginConfigSync = () => {
     configSyncPromise = new Promise<void>((resolve) => {

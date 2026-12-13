@@ -1,14 +1,52 @@
-# Provider-owned request images
+# Provider-owned request media: images and audio
 
-Provider packages implement `map_request_images(request, acc, mapper)` from
+`ChatMessageContent` continues to use `:media` with a file ID. A file can be
+published as an artifact or remain accessible to file tools without being an
+input to a model. `supports_audio_input` is independent of image support and
+is off by default for existing configurations. Discovery populates this option
+only from declared input modalities, never model-name heuristics. A user can
+opt in manually when the adapter supports audio. A model change must not
+silently carry the old audio selection to an unknown model.
+
+`read_audio` is available on the native artifact reader and SSH, and on Shell
+and Task Container outlets that advertise it. Built-in readers are filtered
+from both tool declarations and prompt context. Execution checks the actual
+capabilities again, including for pinned tool lists. An audio reader that
+cannot validate a recording returns a tool error, not a successful media item.
+
+## Audio inputs
+
+* Chat Completions uses `input_audio.data` (base64) and `input_audio.format`.
+* Responses and Responses WSS use `input_audio.audio_url` (data URL).
+* Google Interactions uses `audio.data` (base64) and `mime_type`, including in
+  `function_result.result`. The two other protocols follow text tool results
+  with a synthetic user message, as for images.
+* Anthropic Messages and Demo do not accept native audio. Non-native files
+  keep a text descriptor; no audio samples are sent.
+
+`AudioProcessor` checks audio headers and container structure on cold reads,
+including track types for MP4 and WebM. It supports PCM WAV, MP3, AAC (ADTS),
+FLAC, Ogg audio, AIFF, M4A and WebM audio, subject to the API's wire formats.
+There is no server-side decoder, transcoding, FFmpeg dependency or special
+size/duration limit for audio. Existing file upload limits apply. Small
+non-artifact audio uploads can be rejected early. Final request preparation
+checks every native file. Original bytes are pinned with `identity:v1`; audio
+uses an identity rendition and never goes through image limits or ImageCheck.
+
+## Media mapper
+
+The original `RequestImages` module and transport option names are retained
+for compatibility. Provider packages implement `map_request_images(request, acc, mapper)` from
 `Common.ProviderType`. The common image service receives this function, never a
 provider name used to infer a payload shape. Provider labels are diagnostic only.
 
-The provider calls the arity-two mapper for each supported compact image block:
+The provider calls the arity-two mapper for each supported compact media block:
 
 ```elixir
 %{
   marker: inner_file_marker,
+  modality: :image, # or :audio
+  path: ["input", 0, "content", 1], # optional wire block path
   encoding: "data_url", # or "base64"
   mime_type: native_mime,
   format_key: :data_url, # or :base64, or a module-owned stable format key
@@ -37,7 +75,7 @@ The mapper returns `{change, next_acc}`. Providers implement every change:
 Each package owns its root and container rules. Responses/WSS use `input`,
 Anthropic and Chat Completions use `messages`, and Google uses `input`, including
 list-valued `function_result.result`. Tool result content lists are supported.
-Only native image blocks whose image value contains a map-valued file marker are
+Only native media blocks whose payload field contains a map-valued file marker are
 mapped. Legacy inline strings/URLs are unchanged. Metadata, tool schemas,
 arguments, map-valued tool results, and unrelated JSON are opaque.
 
@@ -60,8 +98,8 @@ provider/transport wrapper forwards them. Generic Chat Completions also requires
 their own mapper defaults.
 
 After a successful hydration, before the request is transmitted, `on_sent`
-receives the images the wire request sends natively (possibly none):
-`%{sha256:, file_id:, source_file_external_id:, accepted?:}` per payload, where
+receives the media the wire request sends natively (possibly none):
+`%{sha256:, file_id:, source_file_external_id:, accepted?:, modality:, path:}` per occurrence, where
 `accepted?` says whether the current configuration accepted that content
 before. Images replaced by text are not in the list. Responses WSS and its HTTP
 fallback each report what they hydrated.
@@ -132,32 +170,15 @@ Preparation and hydration load the verdicts of all step bindings with one query
 and memoize further lookups; a hit in the Worker's wire cache skips the payload
 load but not the verdict lookup.
 
-**Provider facts.** Whether a provider accepted or rejected an image is not a
-property of the bytes: providers have different decoders and size limits, and
-one OpenRouter configuration may route models to different upstreams. Such facts
-are kept per payload SHA-256 **and LLM configuration** in the
-`image_provider_verdicts` table (`Files.ImageProviderVerdict`, accessed through
-`Files.ImageProviderVerdicts`): `status` (`accepted`/`rejected`) and short
-`details` (for a rejection `"<provider_type>: <short error>"`). The foreign key
-to `llm_configurations` deletes the facts together with their configuration.
-`mark_rejected(sha256s, configuration_id, details)` upserts rejections and
-overwrites earlier facts; `record_accepted(sha256s, configuration_id)` only
-inserts missing facts and never undoes a rejection. Both write one statement.
-
-Preparation and hydration receive the generation's `llm_configuration_id` and
-replace only images **rejected by that configuration** with text — including
-inherited pins and warm cache entries; another configuration still receives the
-same image. Each loads the facts with at most one query: hydration for all step
-bindings before traversal, checking them before the cache and the payload;
-preparation for all staged images after traversal (new images are only
-identified while traversing), then replaces rejected ones in a second in-memory
-pass and discards their staged files. The Worker records the facts; see *Reaction to
-provider image rejections*.
-
-To undo a wrong blame, remove facts from the console with
-`ImageProviderVerdicts.forget(sha256s, llm_configuration_id: id)` (the option is
-optional; `sha256s` may be `:all`, e.g. with the option after the model of a
-configuration was changed). It returns the number of removed facts.
+**Provider facts.** `Files.ImageProviderVerdicts` records `accepted` and
+`rejected` for a payload SHA-256 and LLM configuration (scope `payload`).
+`suspected` uses the source file UUID as scope: the same occurrence is omitted
+when history is projected again, but a new read of identical bytes has a new
+UUID. All facts are loaded in one query and checked even on a warm wire cache.
+A change of model, provider, endpoint or routing parameters invalidates stale
+facts. Another configuration can still process the same canonical file.
+`ImageProviderVerdicts.forget(sha256s, llm_configuration_id: id)` removes both
+kinds of scope. Deleting a configuration deletes its provider facts.
 
 **Limits.** New images (canonical files and pins reused from other steps) must
 have a longest edge of at most 2000 px (Anthropic rejects larger images in
@@ -205,81 +226,41 @@ canonical files were added by this step (the first step of a new generation has
 no source step, so images of the chat history are `:reused`). This records
 provenance only: what an attempt actually sent comes from hydration.
 
-## Reaction to provider image rejections
+## Recovery from provider media rejections
 
-A provider may still refuse an image the structural check accepted. The Worker
-reacts in `handle_provider_error`, after the transient auto-retry
-(429/5xx/network) and before finalizing the error, for errors from
-`:response_error` events and from errors inside a completed `raw_response`.
+Before acting on generic retry hints, `RequestImages.ProviderRejection.classify/1`
+recognizes specific input media errors (400, 422, unsupported-route 404, explicit media-size 413, or
+provider-stream errors). Generic bad requests, context exhaustion, policy,
+authentication and transport failures are not classified as corrupt files.
 
-**Predicate.** `RequestImages.ProviderRejection.image_rejection?/1` is one
-provider-independent rule over the error metadata. It requires an
-invalid-request status — HTTP 400, or no status on an `error_kind: "provider"`
-error whose body has an `invalid_request`/`invalid_request_error` type or code
-(the ChatGPT backend reports in-stream without a status) — **and** an error text
-(`error_text`, `message`/`raw` values of `raw_response`) about processing, the
-format or the size of an image. Recognized texts include:
+`RequestImages.Recovery` considers only the matching modality actually sent in
+the failing attempt. A WSS continuation reports its own delta and an HTTP
+fallback supersedes that report. When the provider supplies an unambiguous
+path to a matching wire block it is preferred. Remapped upstream paths in
+OpenRouter errors are not trusted. Without a path, prefer previously unaccepted
+files; if all were accepted, fall back to all candidates. Only one possible
+payload or a precise content error justifies a `rejected` fact. Multiple
+possible payloads give occurrence-scoped `suspected` facts. Request-wide
+limits and unsupported modalities cause retry-only omissions, not negative
+file facts. Successful attempts record missing acceptances without overwriting
+confirmed rejections.
 
-- ChatGPT backend: `input_image image_url could not parse image: …`,
-  `input_image image_url unsupported image format: unknown`;
-- OpenAI API: `The image data you provided does not represent a valid image.`;
-- Google: `Unable to process input image. Please retry …`;
-- Anthropic (direct or via OpenRouter `metadata.raw`): `Could not process image`,
-  `…image.source.base64.media_type: Input should be 'image/jpeg', …`,
-  `…media type, but the image appears to be a image/png image`,
-  `…image exceeds 10 MB maximum: …`.
+The failed immutable step records the provider error with `retry_reason` =
+`media_rejected` and the source UUIDs and reasons in `media_omissions`.
+The next step is prepared from the original request with native text in place
+of the affected blocks. No tools are rerun. Previously delivered steering stays
+in the canonical trace; its text remains in the retry request. Subsequent
+follow-ups inherit that compact request. The UI can show a warning even after
+a successful retry. Local read failures, by contrast, are tool errors.
 
-The patterns name a problem with one image, so that unrelated 400s do not blame
-images. Texts saying that the model does not accept images at all
-(`does not support image input`, `image input is not supported`,
-`No endpoints found that support image input`) and context-length errors never
-match, nor does any other status (401/403/404/429/5xx).
-
-**Suspects.** Only images the failed attempt actually sent. The Worker keeps the
-`on_sent` reports of the running attempt, bound to its stream reference and
-step; reports and errors of other attempts never mix. Let `S` be these images
-and `S'` those the current configuration has not accepted before. The Worker
-blames `S'`: images that already passed this configuration are trusted, so a
-new broken image does not take the chat history down with it. If `S'` is empty
-while `S` is not, the evidence contradicts the error; the Worker blames all of
-`S` so that the generation can still succeed, and logs a warning with
-`fallback=true`. An empty `S` (nothing sent natively, for example after
-hydration replaced the only image with text) and a generation without an LLM
-configuration are not retried. The Worker always hydrates its own requests
-before sending, also after recovery, so it never reconstructs `S` from pins.
-Images in one new message that are sent together for the first time are all in
-`S'`, so a valid image next to a broken one is blamed as well — for this
-configuration only.
-
-**One retry.** The Worker records the suspects as rejected by the current
-configuration and retries through the regular
-`persist_retry_error_and_start_next_step` path: the error stays on the failed
-step (`retry_reason: "image_rejected"` in its retry metadata, text "The provider
-rejected an image on attempt N. …"), the next step is prepared from the failed
-one and therefore carries text instead of the rejected images, and it starts
-without backoff (`{:backoff, 0}`, so steering, cancellation and lease loss behave
-as for other retries). The retry counts as an attempt. It happens at most once
-per run of the generation (`image_rejection_retried?`). A manual retry by the
-user (`Supervisor.retry_last_step/2`, `retry_from_step/3`) is a new run of the
-message and gets a fresh retry: the supervisor marks its context
-(`manual_retry?`), so an image rejected after an earlier image-rejection retry
-does not fail every manual retry of the message. Any other Worker start on a
-later step continues an interrupted run (recovery, including the restart of the
-unfinished step, subagent and fork resumption) and restores the flag from all
-earlier steps of the message, whatever transient retries followed: any retry
-error with `retry_reason: "image_rejected"` sets it
-(`Persistence.image_rejection_retried_before_step?/2`, one query). In both cases
-the attempt counter continues from the predecessor. A repeated rejection, an
-attempt without sent images, or a failure to record (database error) ends the
-generation with the original provider error.
-
-**Acceptance.** When an attempt that sent images completes — the provider
-returned a full response without an error and the step was persisted as done or
-waiting for tools — the Worker records the images of `S` that were not yet
-accepted as accepted by the configuration, in the same persistence operation
-right after the step commit (one insert of the missing facts). In steady state
-hydration already reports them as accepted and nothing is written. Failures to
-record are logged and do not affect the generation.
+Only one media retry is allowed **per logical provider step**, including
+intervening transient retries and recovery. A new tool round, continuation or
+steering delivery gets a fresh budget. New retry metadata records `media_retry_used` even on intervening transient
+failures. Only legacy steps require scanning the current chain for historical
+`image_rejected` errors. Cache write failures do not prevent a retry, since
+its explicit omission set is part of request preparation.
+If no matching native media was sent, or the corrected request is rejected
+again, ordinary error handling applies.
 
 ## Worker cache and publication
 

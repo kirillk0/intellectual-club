@@ -3,7 +3,7 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReader do
   Native artifact reader driver.
 
   This fixed-function tool reads files that are already available in the current
-  chat context, projects image files into native image modality, and saves text
+  chat context, projects images and audio into native model inputs, and saves text
   as user-visible artifacts.
   """
 
@@ -18,6 +18,7 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReader do
   alias IntellectualClub.Tools.DocumentReader
   alias IntellectualClub.Tools.ExecutionContext
   alias IntellectualClub.Tools.ExecutionResult
+  alias IntellectualClub.Tools.MediaInput
   alias IntellectualClub.Tools.ToolInstance
 
   @impl true
@@ -28,7 +29,7 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReader do
 
   @impl true
   def description do
-    "Read chat artifacts by file_id, search extracted text, inspect images, and save text files."
+    "Read chat artifacts by file_id, search extracted text, inspect media, and save text files."
   end
 
   @impl true
@@ -159,23 +160,8 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReader do
         },
         "enabled" => true
       },
-      %{
-        "name" => "read_image",
-        "description" =>
-          "Read an image artifact by file_id for model visual inspection only; not attached to the user-visible message.",
-        "schema" => %{
-          "type" => "object",
-          "properties" => %{
-            "file_id" => %{
-              "type" => "string",
-              "description" => "File external UUID from attachment or artifact metadata."
-            }
-          },
-          "required" => ["file_id"],
-          "additionalProperties" => false
-        },
-        "enabled" => true
-      },
+      media_reader("read_image", "an image", "visual inspection"),
+      media_reader("read_audio", "an audio recording", "audio analysis"),
       %{
         "name" => "upload_file",
         "description" =>
@@ -198,6 +184,26 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReader do
     ]
   end
 
+  defp media_reader(name, file_kind, purpose) do
+    %{
+      "name" => name,
+      "description" =>
+        "Read #{file_kind} by file_id for model #{purpose} only; not attached to the user-visible message.",
+      "schema" => %{
+        "type" => "object",
+        "properties" => %{
+          "file_id" => %{
+            "type" => "string",
+            "description" => "File external UUID from attachment or artifact metadata."
+          }
+        },
+        "required" => ["file_id"],
+        "additionalProperties" => false
+      },
+      "enabled" => true
+    }
+  end
+
   @impl true
   def discover(%ToolInstance{} = _tool_instance) do
     {:error, "Discovery is not supported for this tool type."}
@@ -209,7 +215,8 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReader do
     case function_name do
       "read_file" -> read_file(tool_instance, args, execution_context)
       "search_file" -> search_file(tool_instance, args, execution_context)
-      "read_image" -> read_image(args, execution_context)
+      "read_image" -> read_media(:image, args, execution_context)
+      "read_audio" -> read_media(:audio, args, execution_context)
       "upload_file" -> upload_file(args)
       _other -> {:error, "Unknown function: #{function_name}"}
     end
@@ -409,16 +416,17 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReader do
     {:error, "Execution context is required for search_file."}
   end
 
-  defp read_image(args, %ExecutionContext{} = execution_context) when is_map(args) do
-    with {:ok, file_external_id} <- required_file_id(args),
+  defp read_media(kind, args, %ExecutionContext{} = execution_context) when is_map(args) do
+    with :ok <- MediaInput.ensure_supported(kind, execution_context),
+         {:ok, file_external_id} <- required_file_id(args),
          {:ok, {_content, file, payload}} <-
            ContentFiles.load_payload_for_execution(file_external_id, execution_context)
            |> normalize_payload_error(),
-         {:ok, mime_type} <- detect_image_mime(payload),
+         {:ok, mime_type} <- MediaInput.detect_mime(kind, payload, execution_context),
          {:ok, media_file} <- Files.duplicate_file(file.id, mime_type: mime_type) do
       {:ok,
        %ExecutionResult{
-         text: "Image #{file.external_id} read from #{file.filename}",
+         text: "#{MediaInput.label(kind)} #{file.external_id} read from #{file.filename}",
          raw: %{
            "file_id" => file.external_id,
            "filename" => file.filename,
@@ -431,8 +439,8 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReader do
     end
   end
 
-  defp read_image(_args, _execution_context) do
-    {:error, "Execution context is required for read_image."}
+  defp read_media(kind, _args, _execution_context) do
+    {:error, "Execution context is required for read_#{kind}."}
   end
 
   defp upload_file(args) when is_map(args) do
@@ -457,14 +465,7 @@ defmodule IntellectualClub.Tools.Drivers.NativeArtifactReader do
 
   @doc false
   @spec detect_image_mime(binary()) :: {:ok, String.t()} | {:error, String.t()}
-  def detect_image_mime(payload) when is_binary(payload) do
-    case ExImageInfo.info(payload) do
-      {mime_type, _width, _height, _variant} -> {:ok, mime_type}
-      nil -> {:error, "File content is not a valid image."}
-    end
-  end
-
-  def detect_image_mime(_payload), do: {:error, "File content is not a valid image."}
+  def detect_image_mime(payload), do: MediaInput.detect_mime(:image, payload)
 
   defp ensure_cache_ready(%ToolInstance{} = tool_instance, file, path, cfg)
        when is_binary(path) and is_map(cfg) do

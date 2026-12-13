@@ -100,6 +100,7 @@ export type LlmConfiguration = {
   tag_names?: string[];
   context_length?: number | null;
   supports_image_input?: boolean | null;
+  supports_audio_input?: boolean | null;
   can_edit?: boolean;
   shared_incoming?: boolean;
   shared_outgoing?: boolean;
@@ -393,6 +394,7 @@ export type ChatMessageWorkingSummary = {
   latest_retry_error_text?: string | null;
   latest_retry_error_at?: string | null;
   latest_retry_error_step_sequence?: number | null;
+  latest_media_retry_step_sequence?: number | null;
 };
 
 export type ChatMessageContentSnapshot = {

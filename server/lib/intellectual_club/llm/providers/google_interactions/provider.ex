@@ -38,6 +38,7 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions do
       ],
       base_url_options: [@google_v1_base_url, @google_v1beta_base_url],
       default_base_url: @google_v1_base_url,
+      supports_audio_input: true,
       supports_model_discovery: true,
       supports_hosted_web_search: true
     }
@@ -81,9 +82,9 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions do
   @impl true
   def build_initial_request(opts) when is_map(opts) do
     input_steps =
-      Payload.build_input_steps(Map.get(opts, :history, []),
-        supports_image_input: Map.get(opts, :supports_image_input, false),
-        provider_type: type()
+      Payload.build_input_steps(
+        Map.get(opts, :history, []),
+        Steering.media_options(opts, type())
       )
 
     raw_request =
@@ -282,10 +283,7 @@ defmodule IntellectualClub.Llm.Providers.GoogleInteractions do
 
   defp apply_tool_results_to_trace(%RuntimeTrace.Step{} = runtime_step, results, context)
        when is_list(results) and is_map(context) do
-    opts = [
-      supports_image_input: Map.get(context, :supports_image_input, false),
-      provider_type: type()
-    ]
+    opts = Steering.media_options(context, type())
 
     function_result_steps = Enum.map(results, &Payload.function_result_step(&1, opts))
 

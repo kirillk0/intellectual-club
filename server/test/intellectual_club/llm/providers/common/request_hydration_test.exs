@@ -6,6 +6,7 @@ defmodule IntellectualClub.Llm.Providers.Common.RequestHydrationTest do
   alias IntellectualClub.Chat.{Chat, ChatMessage, ChatMessageStep, ChatMessageStepRequestFile}
   alias IntellectualClub.Files
   alias IntellectualClub.Generation.RequestImages
+  alias IntellectualClub.Generation.RuntimeTrace
   alias IntellectualClub.Llm.Providers.AnthropicMessages
   alias IntellectualClub.Llm.Providers.Common.PreparedRequest
   alias IntellectualClub.Llm.Providers.Common.RequestHydration
@@ -196,6 +197,13 @@ defmodule IntellectualClub.Llm.Providers.Common.RequestHydrationTest do
           sha256: file.sha256,
           file_id: file.id,
           source_file_external_id: to_string(file.external_id),
+          modality: :image,
+          path: [
+            if(Map.has_key?(prepared, "input"), do: "input", else: "messages"),
+            0,
+            "content",
+            0
+          ],
           accepted?: true
         }
       ]
@@ -221,6 +229,135 @@ defmodule IntellectualClub.Llm.Providers.Common.RequestHydrationTest do
 
       persisted = Ash.get!(ChatMessageStep, step.id, actor: actor, load: [:raw_request])
       assert persisted.raw_request == prepared
+    end
+  end
+
+  test "tool audio hydrates in user follow-ups or Google function results and reports its wire path" do
+    %{user: actor} = user_fixture()
+    message = create_message!(actor, create_chat!(actor))
+
+    audio =
+      <<"RIFF", 38::little-32, "WAVEfmt ", 16::little-32, 1::little-16, 1::little-16,
+        16_000::little-32, 32_000::little-32, 2::little-16, 16::little-16, "data", 2::little-32,
+        0::16>>
+
+    encoded = Base.encode64(audio)
+    data_url = "data:audio/wav;base64," <> encoded
+
+    adapters = [
+      Responses,
+      ResponsesWss,
+      OpenRouterChatCompletion,
+      NvidiaBuildChatCompletion,
+      GoogleInteractions
+    ]
+
+    for {adapter, sequence} <- Enum.with_index(adapters, 1) do
+      file = create_file!(filename: "clip.wav", mime_type: "audio/wav", payload: audio)
+
+      media = %{
+        kind: :media,
+        sequence: 2,
+        external_id: Ash.UUID.generate(),
+        file_id: file.id,
+        file: Map.take(file, [:id, :external_id, :filename, :mime_type, :size_bytes, :sha256])
+      }
+
+      result = %{
+        call_id: "call_1",
+        name: "read_audio",
+        args: %{},
+        text: "Retrieved",
+        result_raw: %{},
+        raw: %{
+          "id" => "call_1",
+          "type" => "function",
+          "function" => %{"name" => "read_audio", "arguments" => "{}"}
+        },
+        media_contents: [media],
+        artifact_contents: []
+      }
+
+      context = %{supports_audio_input: true, model_name: "test", tools: [], parameters: %{}}
+
+      initial =
+        adapter.build_initial_request(
+          Map.put(context, :history, [%{role: :user, content: "Listen"}])
+        )
+
+      runtime = RuntimeTrace.new_step(raw_request: initial.raw_request, raw_response: %{})
+
+      followup =
+        adapter.build_followup_request(%{
+          runtime_step: runtime,
+          context: context,
+          results: [result],
+          tools: []
+        })
+
+      prepared = PreparedRequest.prepare(adapter, followup.raw_request, context)
+      step = create_step!(actor, message, sequence: sequence, raw_request: prepared)
+
+      ChatMessageStepRequestFile
+      |> Ash.Changeset.for_create(
+        :create,
+        %{
+          chat_message_step_id: step.id,
+          file_id: file.id,
+          reference_key: file.external_id,
+          source_file_external_id: file.external_id,
+          variant_key: "identity:v1"
+        },
+        authorize?: false
+      )
+      |> Ash.create!(authorize?: false)
+
+      assert {:ok, wire, _, [%{modality: :audio, path: path}]} =
+               RequestImages.hydrate_with_cache(prepared, step.id,
+                 mapper: &adapter.map_request_images/3
+               )
+
+      refute Jason.encode!(prepared) =~ encoded
+      refute Jason.encode!(wire) =~ "$intellectual_club_file"
+
+      case adapter do
+        GoogleInteractions ->
+          assert %{
+                   "type" => "function_result",
+                   "call_id" => "call_1",
+                   "result" => [
+                     %{"text" => "Retrieved"},
+                     _,
+                     %{"type" => "audio", "mime_type" => "audio/wav", "data" => ^encoded}
+                   ]
+                 } = List.last(wire["input"])
+
+          assert path == ["input", length(wire["input"]) - 1, "result", 2]
+
+        adapter when adapter in [Responses, ResponsesWss] ->
+          assert %{
+                   "role" => "user",
+                   "content" => [_, %{"type" => "input_audio", "audio_url" => ^data_url}]
+                 } = List.last(wire["input"])
+
+          assert Enum.at(wire["input"], -2)["call_id"] == "call_1"
+          assert path == ["input", length(wire["input"]) - 1, "content", 1]
+
+        _ ->
+          assert %{
+                   "role" => "user",
+                   "content" => [
+                     _,
+                     %{
+                       "type" => "input_audio",
+                       "input_audio" => %{"format" => "wav", "data" => ^encoded}
+                     }
+                   ]
+                 } = List.last(wire["messages"])
+
+          assert Enum.at(wire["messages"], -2)["tool_call_id"] == "call_1"
+          assert path == ["messages", length(wire["messages"]) - 1, "content", 1]
+      end
     end
   end
 

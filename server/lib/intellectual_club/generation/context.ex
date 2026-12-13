@@ -69,6 +69,7 @@ defmodule IntellectualClub.Generation.Context do
     :cached_input_price_per_million_tokens,
     :output_price_per_million_tokens,
     :supports_image_input,
+    :supports_audio_input,
     :fix_role_alteration,
     :messages,
     :request_payload,
@@ -173,6 +174,7 @@ defmodule IntellectualClub.Generation.Context do
       context
       |> Map.take([
         :supports_image_input,
+        :supports_audio_input,
         :provider_type,
         :chat_id,
         :owner_id,
@@ -304,6 +306,7 @@ defmodule IntellectualClub.Generation.Context do
         output_price_per_million_tokens:
           configuration_price(llm_configuration, :output_price_per_million_tokens),
         supports_image_input: ash_boolean_true?(llm_configuration.supports_image_input),
+        supports_audio_input: LlmConfiguration.audio_input_enabled?(llm_configuration),
         fix_role_alteration: ash_boolean_true?(llm_configuration.fix_role_alteration),
         messages: request_snapshot.model_input,
         request_payload: request_payload,
@@ -450,6 +453,7 @@ defmodule IntellectualClub.Generation.Context do
       output_price_per_million_tokens:
         configuration_price(llm_configuration, :output_price_per_million_tokens),
       supports_image_input: ash_boolean_true?(llm_configuration.supports_image_input),
+      supports_audio_input: LlmConfiguration.audio_input_enabled?(llm_configuration),
       fix_role_alteration: ash_boolean_true?(llm_configuration.fix_role_alteration),
       messages: Map.get(request_snapshot, :model_input, []),
       request_payload: request_payload,
@@ -828,6 +832,7 @@ defmodule IntellectualClub.Generation.Context do
       prompt_snapshot.available_secret_binding_external_ids
 
     supports_image_input = ash_boolean_true?(configuration.supports_image_input)
+    supports_audio_input = LlmConfiguration.audio_input_enabled?(configuration)
 
     provider = configuration.provider
     provider_type = provider_type_for_configuration(configuration)
@@ -852,6 +857,7 @@ defmodule IntellectualClub.Generation.Context do
         parameters: parameters,
         tools: tools_payload,
         supports_image_input: supports_image_input,
+        supports_audio_input: supports_audio_input,
         provider_type: provider_type,
         chat_id: chat_id,
         owner_id: owner_id,
@@ -903,6 +909,7 @@ defmodule IntellectualClub.Generation.Context do
       output_price_per_million_tokens:
         configuration_price(configuration, :output_price_per_million_tokens),
       supports_image_input: supports_image_input,
+      supports_audio_input: supports_audio_input,
       fix_role_alteration: fix_role_alteration,
       messages: messages,
       request_payload: initial_request.raw_request,
@@ -1444,7 +1451,11 @@ defmodule IntellectualClub.Generation.Context do
     step
     |> Map.get(:items, [])
     |> Enum.flat_map(fn item ->
-      if History.item_type(item) in allowed_types and History.item_text(item) != "" do
+      type = History.item_type(item)
+
+      if type in allowed_types and
+           (History.item_text(item) != "" or
+              (type == :steering and History.media_contents_for_item(item) != [])) do
         [sanitize_incomplete_history_item(item)]
       else
         []

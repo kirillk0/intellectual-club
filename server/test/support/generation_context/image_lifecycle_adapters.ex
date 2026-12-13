@@ -141,6 +141,9 @@ defmodule IntellectualClub.GenerationContext.ImageLifecycleAdapters do
 
     defdelegate request_snapshot(raw_request), to: Adapters
 
+    defdelegate inject_steering(request, items, context),
+      to: IntellectualClub.Llm.Providers.Responses
+
     def stream_generate(opts, emit) do
       {attempt, logical_request} = Adapters.hydrate_and_report(opts)
 
