@@ -538,7 +538,7 @@ describe('chat list refresh after returning from the background', () => {
     await flushPromises();
     expect(searchRequests()).toHaveLength(1);
     expect(wrapper.get('[data-section="notes"]').findAll('.chat-row').map((row) => row.text()))
-      .toEqual(['Active note - No bot', 'Archived note - No bot']);
+      .toEqual(['Active note - (No bot)', 'Archived note - (No bot)']);
     expect(hitLinks()).toEqual(['/chats/2?focusMessage=10']);
 
     await wrapper.get('.chat-search-more button').trigger('click');
@@ -551,7 +551,7 @@ describe('chat list refresh after returning from the background', () => {
     expect(searchParams(listRequests().at(-1)!).get('view')).toBe('archive');
     expect(new URLSearchParams(window.location.search).get('q')).toBeNull();
     expect(new URLSearchParams(window.location.search).get('view')).toBe('archive');
-    expect(wrapper.findAll('.chat-row').map((row) => row.text())).toEqual(['Archived note - No bot']);
+    expect(wrapper.findAll('.chat-row').map((row) => row.text())).toEqual(['Archived note - (No bot)']);
   });
 
   it('groups adjacent hits under one chat header, highlights terms and links to the focused message', async () => {

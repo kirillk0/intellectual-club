@@ -721,7 +721,7 @@ defmodule IntellectualClubWeb.Bff.Serializer do
   defp chat_bot_name(%Chat{} = chat) do
     case Map.get(chat, :bot) do
       %{name: name} when is_binary(name) and name != "" -> name
-      _ -> "No bot"
+      _ -> "(No bot)"
     end
   end
 

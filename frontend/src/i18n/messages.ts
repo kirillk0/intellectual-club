@@ -698,7 +698,7 @@ export const ruMessages: Record<string, string> = {
   'No blocks linked yet.': 'Блоки еще не привязаны.',
   'No blocks linked.': 'Блоки не привязаны.',
   'No bookmarks yet.': 'Закладок пока нет.',
-  'No bot': 'Без бота',
+  '(No bot)': '(Без бота)',
   'No bots found.': 'Боты не найдены.',
   'No bots yet.': 'Ботов пока нет.',
   'No chats match the current filters.': 'Нет чатов, соответствующих текущим фильтрам.',

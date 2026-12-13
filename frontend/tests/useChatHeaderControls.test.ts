@@ -11,6 +11,7 @@ vi.mock('@/features/chat/chatAshApi', () => ({
   updateChatRecord: ashMocks.updateChatRecord,
 }));
 
+import { getPreferredLocale, setPreferredLocale, translate } from '@/i18n';
 import { useChatHeaderControls } from '@/features/chat/model/useChatHeaderControls';
 import type { Chat, ChatBranchMessage, LlmConfiguration } from '@/types/api';
 
@@ -35,6 +36,7 @@ const flush = async () => {
 
 const createControls = () => {
   const chatId = ref(1);
+  const chatNote = ref('');
   const chat = ref<Chat | null>({ id: 1, llm_configuration_id: 7 } as Chat);
   const activeGenerationId = ref<number | null>(null);
   const branch = ref<ChatBranchMessage[]>([]);
@@ -44,10 +46,9 @@ const createControls = () => {
     chatId: computed(() => chatId.value),
     routeFullPath: () => '/chats/1',
     chat,
-    chatNote: ref(''),
+    chatNote,
     canEdit: computed(() => true),
     bots: ref([]),
-    noBotSortActivityAt: ref(null),
     chatBlockCount: ref(0),
     chatToolCount: ref(0),
     llmConfigurations: ref(configs),
@@ -65,11 +66,41 @@ const createControls = () => {
   });
   controls.hydrate({ selectedConfig: 7 });
 
-  return { controls, chat, chatId, activeGenerationId, branch };
+  return { controls, chat, chatId, chatNote, activeGenerationId, branch };
 };
 
 const generatingMessage = (configId: number): ChatBranchMessage =>
   ({ id: 42, role: 'assistant', status: 'generating', llm_configuration_id: configId }) as ChatBranchMessage;
+
+describe('chat bot selection', () => {
+  it('localizes the parenthesized label in titles and in the copy option', () => {
+    const previousLocale = getPreferredLocale();
+    try {
+      setPreferredLocale('ru');
+      const { controls, chatNote } = createControls();
+      expect(controls.chatBaseTitle.value).toBe('(Без бота)');
+      chatNote.value = 'Meeting';
+      expect(controls.chatFullTitle.value).toBe('Meeting - (Без бота)');
+      expect(translate(controls.sameChatOption.value.name)).toBe('⧉ (Без бота)');
+    } finally {
+      setPreferredLocale(previousLocale);
+    }
+  });
+
+  it('keeps the copy option available but only defaults to it for a chat with a bot', () => {
+    const { controls, chat } = createControls();
+    controls.openNewChatModal();
+    expect(controls.sameChatOption.value.id).toBe('same_chat');
+    expect(controls.newChatBotValue.value).toBe('');
+    controls.closeNewChatModal();
+
+    chat.value!.bot_id = 42;
+    controls.openNewChatModal();
+    expect(controls.newChatBotValue.value).toBe('same_chat');
+    controls.openBotModal();
+    expect(controls.botModalValue.value).toBe(42);
+  });
+});
 
 describe('useChatHeaderControls configuration selection', () => {
   beforeEach(() => {

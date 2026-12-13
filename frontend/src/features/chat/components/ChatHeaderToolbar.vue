@@ -155,8 +155,8 @@
                 <span>{{ t('Bot') }}</span>
               </div>
               <div class="chat-menu-section__row">
-                <span class="chat-menu-value" :title="currentBotName || t('No bot')">
-                  {{ currentBotName || t('No bot') }}
+                <span class="chat-menu-value" :title="currentBotName || t('(No bot)')">
+                  {{ currentBotName || t('(No bot)') }}
                 </span>
                 <button
                   v-if="currentBotId"

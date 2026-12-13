@@ -211,7 +211,6 @@ export function useChatViewModel() {
   const compiledPromptText = ref('');
 
   const bots = ref<Bot[]>([]);
-  const noBotSortActivityAt = ref<string | null>(null);
   const chatBlockCount = ref(0);
   const chatToolCount = ref(0);
   const llmConfigurations = ref<LlmConfiguration[]>([]);
@@ -309,7 +308,6 @@ export function useChatViewModel() {
     chatNote,
     canEdit,
     bots,
-    noBotSortActivityAt,
     chatBlockCount,
     chatToolCount,
     llmConfigurations,
@@ -521,7 +519,6 @@ export function useChatViewModel() {
     compiledPromptText.value = payload.compiled_prompt_text || '';
 
     bots.value = payload.options?.bots || [];
-    noBotSortActivityAt.value = payload.options?.no_bot_last_activity_at ?? null;
     llmConfigurations.value = payload.options?.llm_configurations || [];
     knowledgeBlocks.value = payload.options?.knowledge_blocks || [];
     toolLibrary.value = payload.options?.tool_instances || [];
@@ -559,7 +556,6 @@ export function useChatViewModel() {
     promptBlocks.value = [];
     compiledPromptText.value = '';
     bots.value = [];
-    noBotSortActivityAt.value = null;
     llmConfigurations.value = [];
     knowledgeBlocks.value = [];
     toolLibrary.value = [];
@@ -1471,8 +1467,7 @@ export function useChatViewModel() {
     creatingChat: headerControls.creatingChat,
     newChatModalOpen: headerControls.newChatModalOpen,
     newChatBotValue: headerControls.newChatBotValue,
-    botSelectionOptions: headerControls.botSelectionOptions,
-    createChatBotOptions: headerControls.createChatBotOptions,
+    sameChatOption: headerControls.sameChatOption,
     openNewChatModal: headerControls.openNewChatModal,
     closeNewChatModal: headerControls.closeNewChatModal,
     createChat: headerControls.createChat,

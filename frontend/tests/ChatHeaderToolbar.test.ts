@@ -79,7 +79,7 @@ it('shows only the actions available for the chat and bot', () => {
   expect(menu().find('[aria-label="Switch bot"]').exists()).toBe(false);
   expect(menu().find('[aria-label="Edit note"]').exists()).toBe(false);
   expect(menu().find('.menu-divider').exists()).toBe(false);
-  expect(menu().text()).toContain('No bot');
+  expect(menu().text()).toContain('(No bot)');
 });
 
 it('keeps the configuration selector available while a response is generating', async () => {

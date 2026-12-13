@@ -128,7 +128,7 @@ describe('chat list actions menu', () => {
     });
     const details = () => apiMocks.get.mock.calls.filter(([path]) => path.includes('/summary?'));
     await mountList('/chats?q=found');
-    expect(rowTitles()).toEqual(['Found chat - No bot']);
+    expect(rowTitles()).toEqual(['Found chat - (No bot)']);
     expect(details()).toHaveLength(0);
     await rows()[0].get('.chat-list-row__actions-button').trigger('click');
     await flushPromises();
@@ -148,7 +148,7 @@ describe('chat list actions menu', () => {
     expect(apiMocks.post).toHaveBeenCalledWith('/api/bff/chat-state/2/read-state', {
       action: 'archive', expected_state_version: 2, observed_revision: 8,
     }, expect.anything());
-    expect(rowTitles()).toEqual(['Own chat - No bot']);
+    expect(rowTitles()).toEqual(['Own chat - (No bot)']);
   });
 
   it('loads archive URLs and offers restoration while hiding the section bulk menu', async () => {

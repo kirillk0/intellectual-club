@@ -226,7 +226,7 @@
       <BotSelectorModal
         v-if="botModalOpen"
         v-model="botModalValue"
-        :options="createChatBotOptionsBase"
+        :bots="bots"
         :saving="creating"
         title="Select bot for new chat"
         confirm-label="Create chat"
@@ -353,17 +353,6 @@ type BotFilterOption = {
   sort_activity_at?: string | null;
   updated_at?: string | null;
   created_at?: string | null;
-};
-
-type BotSelectorOption = {
-  id: number | '';
-  name: string;
-  image?: ImageAsset | null;
-  shared_incoming?: boolean;
-  shared_outgoing?: boolean;
-  created_at?: string | null;
-  updated_at?: string | null;
-  sort_activity_at?: string | null;
 };
 
 type ChatListBotStat = {
@@ -691,16 +680,6 @@ function setBotFilter(value: string) {
   if (isMobile.value) filterOpen.value = false;
 }
 
-function createChatInitialBotSelection(): number | '' {
-  const raw = String(botFilter.value || '').trim();
-  if (raw === 'none') return '';
-
-  const botId = Number(raw);
-  if (Number.isInteger(botId) && botId > 0) return botId;
-
-  return botSortMode.value === 'recent_activity' ? createChatBotOptions.value[0]?.id ?? '' : '';
-}
-
 const noBotChatCount = computed(() => {
   const count = chatListStats.value.no_bot_chat_count;
   return Number.isInteger(count) && count > 0 ? count : 0;
@@ -714,8 +693,8 @@ const noBotFilterOption = computed<BotFilterOption | null>(() => {
   return {
     id: '',
     value: 'none',
-    name: 'No bot',
-    label: 'No bot',
+    name: '(No bot)',
+    label: translate('(No bot)'),
     image: null,
     count: noBotChatCount.value,
     sort_activity_at: noBotSortActivityAt.value,
@@ -766,32 +745,6 @@ const botFilterEmptyState = computed(() => {
   if (visibleBotFilterOptions.value.length) return '';
   if (botSearchTerm.value.trim()) return 'No matches found.';
   return 'No bots yet.';
-});
-
-const createChatBotOptionsBase = computed<BotSelectorOption[]>(() => {
-  return [
-    {
-      id: '',
-      name: 'No bot',
-      sort_activity_at: noBotSortActivityAt.value,
-      updated_at: noBotSortActivityAt.value,
-      created_at: noBotSortActivityAt.value,
-    },
-    ...(bots.value ?? []).map((bot) => ({
-      id: bot.id,
-      name: bot.name,
-      image: bot.image ?? null,
-      shared_incoming: bot.shared_incoming,
-      shared_outgoing: bot.shared_outgoing,
-      created_at: bot.created_at ?? null,
-      updated_at: bot.updated_at ?? null,
-      sort_activity_at: bot.sort_activity_at ?? null,
-    })),
-  ];
-});
-
-const createChatBotOptions = computed<BotSelectorOption[]>(() => {
-  return sortBotsByPreference(createChatBotOptionsBase.value, botSortMode.value);
 });
 
 function matchesBotFilter(chat: Pick<ChatSummary, 'bot_id'>) {
@@ -2164,13 +2117,10 @@ watch(
 async function openCreateChatModal() {
   if (creating.value) return;
   error.value = null;
-  const initialSelection = createChatInitialBotSelection();
-  botModalValue.value = initialSelection;
+  const botId = Number(botFilter.value);
+  botModalValue.value = Number.isInteger(botId) && botId > 0 ? botId : '';
   botModalOpen.value = true;
   await refreshBots({ showError: true });
-
-  if (!botModalOpen.value || botModalValue.value !== initialSelection) return;
-  botModalValue.value = createChatInitialBotSelection();
 }
 
 function closeCreateChatModal() {

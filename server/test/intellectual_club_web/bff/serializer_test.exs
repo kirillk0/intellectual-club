@@ -33,6 +33,14 @@ defmodule IntellectualClubWeb.Bff.SerializerTest do
       end
     end
 
+    test "chats without a bot have a parenthesized label in every summary" do
+      chat = %Chat{id: 10, bot_id: nil}
+
+      assert Serializer.chat_summary(chat).bot_name == "(No bot)"
+      assert Serializer.search_chat_summary(chat, 0).bot_name == "(No bot)"
+      assert Serializer.chat_relation_summary(chat).bot_name == "(No bot)"
+    end
+
     test "independent chats serialize absent relation kinds as null" do
       chat = %Chat{id: 10, parent_relation_kind: nil}
 

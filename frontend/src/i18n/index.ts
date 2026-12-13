@@ -122,7 +122,7 @@ const translatePatternRu = (key: string): string | null => {
   const jsonKeyLabel = (value: string) => resourceLabel(value, ['ключ', 'ключа', 'ключей']);
   const jsonItemLabel = (value: string) => resourceLabel(value, ['элемент', 'элемента', 'элементов']);
   const charLabel = (value: string) => resourceLabel(value, ['символ', 'символа', 'символов']);
-  const sameChatBotLabel = (value: string) => value === 'No bot' ? (ruMessages['No bot'] ?? value) : value;
+  const sameChatBotLabel = (value: string) => value === '(No bot)' ? (ruMessages['(No bot)'] ?? value) : value;
 
   const patterns: Array<[RegExp, (match: RegExpExecArray) => string]> = [
     [/^Add \((\d+)\)$/u, (match) => `${ruMessages.Add ?? 'Add'} (${match[1]})`],

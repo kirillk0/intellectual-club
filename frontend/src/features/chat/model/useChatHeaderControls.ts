@@ -23,7 +23,6 @@ type Params = {
   chatNote: Ref<string>;
   canEdit: ComputedRef<boolean>;
   bots: Ref<Bot[]>;
-  noBotSortActivityAt: Ref<string | null>;
   chatBlockCount: Ref<number>;
   chatToolCount: Ref<number>;
   llmConfigurations: Ref<LlmConfiguration[]>;
@@ -38,18 +37,6 @@ type Params = {
   pushRoute: (path: string, query?: Record<string, string>) => Promise<unknown>;
   reloadChat: () => Promise<void>;
   refreshPromptContext: () => Promise<void>;
-};
-
-type ChatBotOption = {
-  id: ChatBotOptionId;
-  name: string;
-  image?: Bot['image'];
-  shared_incoming?: Bot['shared_incoming'];
-  shared_outgoing?: Bot['shared_outgoing'];
-  created_at?: string | null;
-  updated_at?: string | null;
-  sort_activity_at?: string | null;
-  pinned?: boolean;
 };
 
 const SAME_CHAT_OPTION_ID = 'same_chat' as const;
@@ -345,11 +332,6 @@ export function useChatHeaderControls(params: Params) {
   const creatingChat = ref(false);
   const newChatModalOpen = ref(false);
   const newChatBotValue = ref<ChatBotOptionId>(SAME_CHAT_OPTION_ID);
-  const noBotSortActivityAt = computed(() => {
-    if (params.noBotSortActivityAt.value) return params.noBotSortActivityAt.value;
-    if (params.chat.value?.bot_id != null) return null;
-    return params.chat.value?.updated_at ?? params.chat.value?.created_at ?? null;
-  });
   const countLabel = (count: number, singular: string, plural: string) => `${count} ${count === 1 ? singular : plural}`;
   const sameChatContextLabel = computed(() => {
     const blockCount = Math.max(0, Number(params.chatBlockCount.value) || 0);
@@ -361,36 +343,12 @@ export function useChatHeaderControls(params: Params) {
 
     return parts.length ? ` (${parts.join(', ')})` : '';
   });
-  const sameChatOptionName = computed(() => `⧉ ${currentBotName.value || 'No bot'}${sameChatContextLabel.value}`);
+  const sameChatOptionName = computed(() => `⧉ ${currentBotName.value || '(No bot)'}${sameChatContextLabel.value}`);
 
-  const botSelectionOptions = computed<ChatBotOption[]>(() => [
-    {
-      id: '',
-      name: 'No bot',
-      sort_activity_at: noBotSortActivityAt.value,
-      updated_at: noBotSortActivityAt.value,
-      created_at: noBotSortActivityAt.value,
-    },
-    ...(params.bots.value || []).map((bot) => ({
-      id: bot.id,
-      name: bot.name,
-      image: bot.image ?? null,
-      shared_incoming: bot.shared_incoming,
-      shared_outgoing: bot.shared_outgoing,
-      created_at: bot.created_at ?? null,
-      updated_at: bot.updated_at ?? null,
-      sort_activity_at: bot.sort_activity_at ?? null,
-    })),
-  ]);
-
-  const createChatBotOptions = computed<ChatBotOption[]>(() => [
-    {
-      id: SAME_CHAT_OPTION_ID,
-      name: sameChatOptionName.value,
-      pinned: true,
-    },
-    ...botSelectionOptions.value,
-  ]);
+  const sameChatOption = computed(() => ({
+    id: SAME_CHAT_OPTION_ID,
+    name: sameChatOptionName.value,
+  }));
 
   const openBotModal = () => {
     if (!params.canEdit.value) return;
@@ -421,7 +379,7 @@ export function useChatHeaderControls(params: Params) {
 
   const openNewChatModal = () => {
     if (creatingChat.value) return;
-    newChatBotValue.value = SAME_CHAT_OPTION_ID;
+    newChatBotValue.value = currentBotId.value ? SAME_CHAT_OPTION_ID : '';
     newChatModalOpen.value = true;
   };
 
@@ -567,8 +525,7 @@ export function useChatHeaderControls(params: Params) {
     creatingChat,
     newChatModalOpen,
     newChatBotValue,
-    botSelectionOptions,
-    createChatBotOptions,
+    sameChatOption,
     openNewChatModal,
     closeNewChatModal,
     createChat,

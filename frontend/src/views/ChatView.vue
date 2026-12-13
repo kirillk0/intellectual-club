@@ -678,7 +678,8 @@
       <BotSelectorModal
         v-if="vm.newChatModalOpen"
         v-model="vm.newChatBotValue"
-        :options="vm.createChatBotOptions"
+        :bots="vm.bots"
+        :pinned-option="vm.sameChatOption"
         :saving="vm.creatingChat"
         title="Select bot for new chat"
         confirm-label="Create chat"
@@ -752,7 +753,7 @@
       <BotSelectorModal
         v-if="vm.botModalOpen"
         v-model="vm.botModalValue"
-        :options="vm.botSelectionOptions"
+        :bots="vm.bots"
         :saving="vm.savingBot"
         @cancel="vm.closeBotModal"
         @save="vm.saveBotSelection"

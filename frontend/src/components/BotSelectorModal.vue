@@ -2,7 +2,7 @@
   <ModalWindow
     max-width="520px"
     :cancel-disabled="saving"
-    :submit-disabled="saving"
+    :submit-disabled="submitDisabled"
     :aria-label="title"
     submit-shortcut="auto"
     @keydown="handleModalKeydown"
@@ -53,7 +53,7 @@
     <div class="modal-actions">
       <div class="spacer"></div>
       <button type="button" @click="emit('cancel')" :disabled="saving">Cancel</button>
-      <button class="primary" type="button" @click="emitSave" :disabled="saving">
+      <button class="primary" type="button" @click="emitSave" :disabled="submitDisabled">
         {{ saving ? savingLabel : confirmLabel }}
       </button>
     </div>
@@ -80,12 +80,12 @@ type BotSelectorOption = {
   created_at?: string | null;
   updated_at?: string | null;
   sort_activity_at?: string | null;
-  pinned?: boolean;
 };
 
 interface Props {
   modelValue: number | string | '';
   bots?: Bot[];
+  pinnedOption?: BotSelectorOption;
   options?: BotSelectorOption[];
   saving?: boolean;
   title?: string;
@@ -100,7 +100,7 @@ const emit = defineEmits<{
   (e: 'cancel'): void;
 }>();
 
-const localValue = ref<number | string | ''>(props.modelValue);
+const localValue = ref<number | string | null>(null);
 const listRef = ref<HTMLElement | null>(null);
 const botSortMode = useBotSortPreference();
 const botSortModeValue = computed({
@@ -115,15 +115,33 @@ const botSortToggleLabel = computed(() => {
     : 'Sort: Name. Switch to Recent activity.';
 });
 
+const sortedBots = computed(() =>
+  sortBotsByPreference<BotSelectorOption>(props.options ?? props.bots ?? [], botSortMode.value)
+);
+const choices = computed<BotSelectorOption[]>(() => {
+  const list = [...sortedBots.value];
+  if (props.pinnedOption) list.unshift(props.pinnedOption);
+  if (!props.options) list.push({ id: '', name: '(No bot)' });
+  return list;
+});
+
 watch(
-  () => props.modelValue,
-  (val) => {
-    localValue.value = val;
-  }
+  [() => props.modelValue, choices],
+  ([value, options], [previousValue]) => {
+    if (value === previousValue && options.some((opt) => opt.id === localValue.value)) return;
+    if (props.options || (value !== '' && options.some((opt) => opt.id === value))) {
+      localValue.value = value;
+      return;
+    }
+    localValue.value = sortedBots.value[0]?.id ?? null;
+  },
+  { immediate: true }
 );
 
+const submitDisabled = computed(() => props.saving || localValue.value === null);
+
 const emitSave = () => {
-  if (saving.value) return;
+  if (saving.value || localValue.value === null) return;
   emit('update:modelValue', localValue.value);
   emit('save', localValue.value);
 };
@@ -163,29 +181,6 @@ const handleModalKeydown = (event: KeyboardEvent) => {
 const toggleBotSortMode = () => {
   botSortModeValue.value = botSortModeValue.value === 'recent_activity' ? 'name' : 'recent_activity';
 };
-
-const choices = computed<BotSelectorOption[]>(() => {
-  const base: BotSelectorOption[] = props.options?.length
-    ? props.options
-    : [
-        { id: '', name: 'No bot' },
-        ...(props.bots ?? []).map((b) => ({
-          id: b.id,
-          name: b.name,
-          image: b.image ?? null,
-          shared_incoming: b.shared_incoming,
-          shared_outgoing: b.shared_outgoing,
-          created_at: b.created_at ?? null,
-          updated_at: b.updated_at ?? null,
-          sort_activity_at: b.sort_activity_at ?? null,
-        })),
-      ];
-
-  const pinned = base.filter((opt) => opt.pinned);
-  const regular = base.filter((opt) => !opt.pinned);
-
-  return [...pinned, ...sortBotsByPreference(regular, botSortMode.value)];
-});
 
 const title = computed(() => props.title ?? 'Select bot');
 const confirmLabel = computed(() => props.confirmLabel ?? 'Save');
