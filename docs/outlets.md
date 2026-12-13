@@ -148,6 +148,12 @@ or assigning tasks. This prevents a delayed request from invalidating newer work
 Session replacement and the configured disconnect timeout still apply independently.
 No execution deadline is imposed on a call that remains in the active list.
 
+The Rust runner keeps retrying failed polls until stopped. Consecutive HTTP 4xx
+responses, including 401 (invalid token) and 409 (another runner is active), double
+the delay from 2 seconds up to 60 seconds. HTTP 408, 425 and 429, server errors
+and transport failures use a fixed 2-second delay and reset the backoff. A
+successful poll also resets the backoff and polling continues immediately.
+
 On each successful poll, the server updates runner presence for the outlet tool
 instance and may return tasks. Each returned task contains:
 

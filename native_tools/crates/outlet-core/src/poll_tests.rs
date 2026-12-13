@@ -84,6 +84,77 @@ async fn finished(events: &mut broadcast::Receiver<RunnerEvent>, count: usize) {
 }
 
 #[tokio::test]
+async fn persistent_poll_errors_back_off_until_success_and_remain_cancelable() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mut runner = OutletRunner::new(
+        GatedProvider {
+            gate: Arc::new(Semaphore::new(0)),
+        },
+        RunnerConfig::new(url, "token"),
+    )
+    .unwrap();
+    let (sender, mut events) = broadcast::channel(16);
+    runner.set_event_sender(sender);
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(runner.serve(cancel.clone()));
+
+    for (status, seconds) in [
+        ("401 Unauthorized", 2),
+        ("401 Unauthorized", 4),
+        ("401 Unauthorized", 8),
+        ("401 Unauthorized", 16),
+        ("401 Unauthorized", 32),
+        ("401 Unauthorized", 60),
+        ("401 Unauthorized", 60),
+        ("200 OK", 0),
+        ("409 Conflict", 2),
+        ("403 Forbidden", 4),
+        ("503 Service Unavailable", 2),
+        ("408 Request Timeout", 2),
+        ("425 Too Early", 2),
+        ("429 Too Many Requests", 2),
+        ("401 Unauthorized", 2),
+    ] {
+        let (stream, _, _) = tokio::time::timeout(Duration::from_secs(1), request(&listener))
+            .await
+            .expect("poll did not resume after the retry delay");
+        respond(stream, status, "{}").await;
+        let event = events.recv().await.unwrap();
+        if seconds == 0 {
+            assert!(matches!(event, RunnerEvent::Connected));
+            continue;
+        }
+        assert!(matches!(event, RunnerEvent::Disconnected { .. }));
+
+        // Only pause the clock between requests so real socket I/O cannot time out.
+        tokio::time::pause();
+        let early = Duration::from_secs(seconds - 1);
+        assert!(
+            tokio::time::timeout(early, listener.accept())
+                .await
+                .is_err(),
+            "polled too soon after {status}, expected a {seconds}s delay"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+    }
+
+    let (stream, _, _) = request(&listener).await;
+    respond(stream, "401 Unauthorized", "{}").await;
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        RunnerEvent::Disconnected { .. }
+    ));
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn next_poll_includes_every_accepted_call_before_workers_start() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());

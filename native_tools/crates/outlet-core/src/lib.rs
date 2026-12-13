@@ -8,6 +8,7 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use reqwest::header::CONTENT_TYPE;
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -24,6 +25,8 @@ pub mod inline_audio;
 pub mod inline_image;
 
 pub const DISCOVERY_FUNCTION: &str = "outlet.list_tools";
+const POLL_RETRY_DELAY: Duration = Duration::from_secs(2);
+const MAX_POLL_RETRY_DELAY: Duration = Duration::from_secs(60);
 const BACKGROUND_PROGRESS_MAX_CHARS: usize = 400_000;
 const BACKGROUND_PROGRESS_ENTRY_MAX_CHARS: usize = 12_000;
 const BACKGROUND_SHUTDOWN_GRACE_SECONDS: u64 = 10;
@@ -695,6 +698,31 @@ pub enum RunnerEvent {
         reason: String,
     },
 }
+
+#[derive(Debug)]
+struct PollHttpError(StatusCode);
+
+impl PollHttpError {
+    fn is_persistent(&self) -> bool {
+        self.0.is_client_error()
+            && !matches!(
+                self.0,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS
+            )
+    }
+}
+
+impl std::fmt::Display for PollHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            StatusCode::UNAUTHORIZED => f.write_str("Unauthorized. Check outlet token."),
+            StatusCode::CONFLICT => f.write_str("Runner already active."),
+            status => write!(f, "Poll failed: HTTP {status}"),
+        }
+    }
+}
+
+impl std::error::Error for PollHttpError {}
 
 #[derive(Debug, Deserialize)]
 struct PollResponse {
@@ -1498,24 +1526,42 @@ impl<P: ToolProvider> OutletRunner<P> {
     }
 
     pub async fn serve(self, cancel: CancellationToken) -> Result<()> {
+        let mut backoff = POLL_RETRY_DELAY;
         loop {
+            let result = tokio::select! {
+                _ = cancel.cancelled() => break,
+                result = self.poll_once() => result,
+            };
+            let Err(error) = result else {
+                backoff = POLL_RETRY_DELAY;
+                continue;
+            };
+
+            let delay = if error
+                .downcast_ref::<PollHttpError>()
+                .is_some_and(PollHttpError::is_persistent)
+            {
+                let delay = backoff;
+                backoff = (backoff * 2).min(MAX_POLL_RETRY_DELAY);
+                delay
+            } else {
+                backoff = POLL_RETRY_DELAY;
+                POLL_RETRY_DELAY
+            };
+            let reason = one_line_error(&error);
+            self.emit(RunnerEvent::Disconnected {
+                reason: reason.clone(),
+            });
+            warn!(
+                server_url = %self.config.server_url,
+                runner_id = %self.config.runner_id,
+                reason = %reason,
+                retry_in_seconds = delay.as_secs(),
+                "outlet connection error"
+            );
             tokio::select! {
-                _ = cancel.cancelled() => {
-                    break;
-                }
-                result = self.poll_once() => {
-                    if let Err(error) = result {
-                        let reason = one_line_error(&error);
-                        self.emit(RunnerEvent::Disconnected { reason: reason.clone() });
-                        warn!(server_url = %self.config.server_url, runner_id = %self.config.runner_id, reason = %reason, "outlet connection error");
-                        tokio::select! {
-                            _ = cancel.cancelled() => {
-                                break;
-                            }
-                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                        }
-                    }
-                }
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(delay) => {}
             }
         }
 
@@ -1558,14 +1604,8 @@ impl<P: ToolProvider> OutletRunner<P> {
             .context("poll request failed")?;
 
         let status = response.status();
-        if status.as_u16() == 401 {
-            return Err(anyhow!("Unauthorized. Check outlet token."));
-        }
-        if status.as_u16() == 409 {
-            return Err(anyhow!("Runner already active."));
-        }
         if !status.is_success() {
-            return Err(anyhow!("Poll failed: HTTP {status}"));
+            return Err(PollHttpError(status).into());
         }
 
         let payload: PollResponse = response
