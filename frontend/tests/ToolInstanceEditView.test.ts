@@ -123,7 +123,10 @@ async function mountEditor(id = '27') {
   wrapper = shallowMount(ToolInstanceEditView, {
     global: {
       plugins: [router, [VueQueryPlugin, { queryClient: serverStateQueryClient }]],
-      stubs: { LuaToolSettings: false, ToolTypeSelect: false, ToolTypeBadge: false },
+      stubs: {
+        LuaToolSettings: false, ToolTypeSelect: false, ToolTypeBadge: false,
+        LinkedBotsSection: false, CatalogRecordLink: false,
+      },
     },
   });
   await flushPromises();
@@ -186,6 +189,53 @@ afterEach(() => {
   serverStateQueryClient.clear();
   useNavigationStack().reset();
   setPreferredLocale(null);
+});
+
+describe('tool details', () => {
+  it('shows a shared tool’s bot links including bindings that are off by default', async () => {
+    document = toolDocument({ can_edit: false, shared_incoming: true });
+    const view = await mountEditor();
+    expect(jsonApiMocks.list).not.toHaveBeenCalled();
+    const bot = { type: 'bots', id: '17', attributes: { name: 'Assistant' } };
+    jsonApiMocks.list.mockImplementation(async (path, params) => {
+      if (params.get('filter[tool_instance_id]') !== '27' || params.get('include') !== 'bot') return { data: [] };
+      return {
+        data: [{
+          attributes: { enabled: path === '/api/ash/bot-user-tool-bindings' },
+          relationships: { bot: { data: { type: 'bots', id: '17' } } },
+        }],
+        included: [bot],
+      };
+    });
+    await tab(view, 'Details').trigger('click');
+    await flushPromises();
+    expect(jsonApiMocks.list.mock.calls.map(([path]) => path).sort()).toEqual([
+      '/api/ash/bot-tool-bindings', '/api/ash/bot-user-tool-bindings',
+    ]);
+    expect(view.findAll('a.catalog-row')).toHaveLength(1);
+    const link = view.get('a[href="/catalogs/bots/17"]');
+    expect(link.text()).toContain('Assistant');
+    expect(link.text()).toContain('Off by default');
+    expect(link.text()).toContain('Personal addition');
+    expect(view.getComponent(CrudHeader).props('dirty')).toBe(false);
+  });
+
+  it('does not query bot bindings before the tool has been saved', async () => {
+    const view = await mountEditor('new');
+    await tab(view, 'Details').trigger('click');
+    await flushPromises();
+    expect(view.text()).toContain('No bots linked.');
+    expect(jsonApiMocks.list).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes a failed request from an empty list', async () => {
+    const view = await mountEditor();
+    jsonApiMocks.list.mockRejectedValue(new Error('Unavailable'));
+    await tab(view, 'Details').trigger('click');
+    await flushPromises();
+    expect(view.get('[role="alert"]').text()).toBe('Failed to load bots.');
+    expect(view.text()).not.toContain('No bots linked.');
+  });
 });
 
 describe('tool function settings', () => {

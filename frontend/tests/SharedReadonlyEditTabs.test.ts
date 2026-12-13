@@ -752,6 +752,7 @@ describe('shared read-only editor tabs', () => {
       'Credentials',
       '! Functions (0)',
       'Description',
+      'Details',
     ]);
 
     await tabByText(view, 'Functions').trigger('click');

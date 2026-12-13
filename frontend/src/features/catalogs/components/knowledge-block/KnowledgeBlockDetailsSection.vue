@@ -37,6 +37,8 @@
     <div class="knowledge-block-mono">{{ externalId || generatedOnSaveLabel }}</div>
     <div class="muted knowledge-block-details-label">Token estimate</div>
     <div>{{ tokenCount == null ? calculatedOnSaveLabel : formatEstimatedTokens(tokenCount) }}</div>
+
+    <LinkedBotsSection target="knowledge_block" :target-id="blockId" />
   </div>
 </template>
 
@@ -46,6 +48,7 @@ import { computed, ref } from 'vue';
 import { getApiErrorMessage } from '@/api/client';
 import { deleteKnowledgeBlockImage, uploadKnowledgeBlockImage } from '@/api/images';
 import ImageThumbnail from '@/components/ImageThumbnail.vue';
+import LinkedBotsSection from '@/features/catalogs/components/LinkedBotsSection.vue';
 import { translate } from '@/i18n';
 import type { ImageAsset } from '@/types/api';
 import { formatFileBytes } from '@/utils/fileSize';

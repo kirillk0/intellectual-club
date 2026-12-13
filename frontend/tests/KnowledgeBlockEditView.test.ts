@@ -33,7 +33,7 @@ let wrapper: VueWrapper;
 const records = new Map<number, JsonApiSingleResponse>();
 const secrets = new Map<string, unknown[]>();
 
-async function mountEditor() {
+async function mountEditor(path = '/catalogs/knowledge-blocks/new?defaultTagId=7') {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{
@@ -42,17 +42,17 @@ async function mountEditor() {
       meta: { stackEntityParams: ['id'] },
     }],
   });
-  await router.push('/catalogs/knowledge-blocks/new?defaultTagId=7');
+  await router.push(path);
   await router.isReady();
   wrapper = mount(StackRouterView, {
     global: {
       plugins: [router, [VueQueryPlugin, { queryClient: serverStateQueryClient }]],
       stubs: {
         CrudHeader: true, RemoteUpdateNotice: true, ShareToolbarButton: true,
-        ShareWithGroupsModal: true, KnowledgeBlockDetailsSection: true,
+        ShareWithGroupsModal: true,
         KnowledgeBlockFilesSection: true, ManagedSecretsSection: true,
         KnowledgeBlockMainFields: true, KnowledgeBlockReadonlyBanner: true,
-        KnowledgeBlockTabsNav: true, KnowledgeBlockTagsSection: true,
+        KnowledgeBlockTagsSection: true,
         KnowledgeBlockCodeEditor: true,
       },
     },
@@ -76,7 +76,7 @@ async function save() {
   await flushPromises();
 }
 
-describe('KnowledgeBlockEditView saving related drafts', () => {
+describe('KnowledgeBlockEditView', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     serverStateQueryClient.clear();
@@ -120,6 +120,35 @@ describe('KnowledgeBlockEditView saving related drafts', () => {
     wrapper?.unmount();
     serverStateQueryClient.clear();
     useNavigationStack().reset();
+  });
+
+  it('lists a block’s visible bot links once per bot, including personal and compaction uses', async () => {
+    records.set(42, { data: { type: 'knowledge-blocks', id: '42', attributes: { name: 'Guide' } } });
+    const first = { type: 'bots', id: '7', attributes: { name: 'Alpha' } };
+    const second = { type: 'bots', id: '9', attributes: { name: 'Zulu' } };
+    const binding = (id: string) => ({ relationships: { bot: { data: { type: 'bots', id } } } });
+    apiMocks.list.mockImplementation(async (path, params) => {
+      if (path === '/api/ash/bots' && params.get('filter[handoff_message_block_id]') === '42') {
+        return { data: [second] };
+      }
+      if (params.get('filter[knowledge_block_id]') === '42' && params.get('include') === 'bot') {
+        if (path === '/api/ash/bot-knowledge-blocks') return { data: [binding('9'), binding('99')], included: [second] };
+        if (path === '/api/ash/bot-user-knowledge-blocks') return { data: [binding('7')], included: [first] };
+      }
+      return { data: [] };
+    });
+    await mountEditor('/catalogs/knowledge-blocks/42');
+    expect(apiMocks.list.mock.calls.some(([path]) => path.startsWith('/api/ash/bot'))).toBe(false);
+    await wrapper.findAll('.tab').find((item) => item.text() === 'Details')!.trigger('click');
+    await flushPromises();
+
+    const links = wrapper.findAll('a.catalog-row');
+    expect(links.map((link) => link.attributes('href'))).toEqual(['/catalogs/bots/7', '/catalogs/bots/9']);
+    expect(links[0].text()).toContain('Alpha');
+    expect(links[0].text()).toContain('Personal addition');
+    expect(links[1].text()).toContain('Knowledge Block');
+    expect(links[1].text()).toContain('Context compaction');
+    expect(wrapper.getComponent(CrudHeader).props('dirty')).toBe(false);
   });
 
   it('saves secrets before remounting and keeps the selected tag for consecutive new blocks', async () => {

@@ -124,6 +124,14 @@
             Description
             <span v-if="descriptionHasText" class="tool-tab-indicator" aria-hidden="true"></span>
           </button>
+          <button
+            class="tab"
+            :class="{ active: toolTab === 'details' }"
+            type="button"
+            @click="toolTab = 'details'"
+          >
+            {{ translate('Details') }}
+          </button>
         </div>
 
         <fieldset class="stack" :disabled="sharedReadonly">
@@ -575,6 +583,12 @@
           </template>
         </div>
 
+          <LinkedBotsSection
+            v-else-if="toolTab === 'details'"
+            target="tool_instance"
+            :target-id="editor.numericId.value"
+          />
+
           <ManagedSecretsSection
             v-else-if="toolTab === 'secrets'"
             :secrets="managedSecretAttachments"
@@ -777,6 +791,7 @@ import ToolTypeBadge from '@/components/ToolTypeBadge.vue';
 import ToolTypeSelect from '@/components/ToolTypeSelect.vue';
 import WebSearchProviderSettings from '@/features/tools/components/WebSearchProviderSettings.vue';
 import LuaToolSettings from '@/features/tools/components/LuaToolSettings.vue';
+import LinkedBotsSection from '@/features/catalogs/components/LinkedBotsSection.vue';
 import ManagedSecretsSection from '@/features/catalogs/components/secrets/ManagedSecretsSection.vue';
 import { useManagedSecretsState } from '@/features/catalogs/model/useManagedSecretsState';
 
@@ -1320,7 +1335,9 @@ const createNew = () => {
 };
 const goList = editor.goList;
 
-const toolTab = useEditorTabState<'settings' | 'description' | 'credentials' | 'secrets' | 'functions'>('tool-instance', 'settings');
+const toolTab = useEditorTabState<'settings' | 'description' | 'credentials' | 'secrets' | 'functions' | 'details'>(
+  'tool-instance', 'settings'
+);
 const descriptionHasText = computed(() => String(form.description || '').trim() !== '');
 const functionsTabCount = computed(() => functions.value.length);
 
