@@ -72,6 +72,93 @@ defmodule IntellectualClub.Generation.WorkerResponsesWssTest do
     end
   end
 
+  for transport <- [:http, :websocket] do
+    @tag transport: transport
+    test "#{transport} generated image survives tool follow-up and history replay without native duplication",
+         %{transport: transport} do
+      %{user: actor} = user_fixture()
+
+      image = %{
+        "id" => "ig_test",
+        "type" => "image_generation_call",
+        "status" => "completed",
+        "result" => Base.encode64(png_1x1()),
+        "output_format" => "png"
+      }
+
+      {base_url, agent} =
+        start_wss_server!(fn url ->
+          call = %{
+            "type" => "function_call",
+            "id" => "fc_web",
+            "call_id" => "call_web",
+            "name" => "web__read_url",
+            "arguments" => Jason.encode!(%{"url" => url <> "/page"})
+          }
+
+          scripts =
+            [[image, call], [assistant_message("Generated.")], [assistant_message("Checked.")]]
+            |> Enum.with_index(1)
+            |> Enum.map(fn {output, n} ->
+              [
+                %{
+                  "type" => "response.completed",
+                  "response" => %{
+                    "id" => "resp_#{n}",
+                    "status" => "completed",
+                    "output" => output
+                  }
+                }
+              ]
+            end)
+
+          if transport == :http, do: %{websocket: [], http: scripts}, else: scripts
+        end)
+
+      provider = if transport == :http, do: :responses, else: :responses_wss
+      chat = create_chat_with_web_tool!(actor, base_url, provider, true)
+      Phoenix.PubSub.subscribe(IntellectualClub.PubSub, "chat:#{chat.id}")
+
+      [generated, _] =
+        for question <- ["Generate and check", "What did you draw?"] do
+          {:ok, _} = Threads.add_message_to_end(chat, :user, question, actor: actor)
+          {:ok, %{message_id: id}} = GenerationSupervisor.start_generation(chat.id, actor: actor)
+          assert_receive {:done, ^id}, 10_000
+          wait_for_message!(id, actor, &(&1.status == :done))
+        end
+
+      [step, _] = Enum.sort_by(generated.steps, & &1.sequence)
+      assert [artifact] = Enum.filter(step.items, &(&1.type == :artifact))
+      [media] = Enum.filter(artifact.contents, &(&1.kind == :media))
+      assert {:ok, {_, bytes}} = IntellectualClub.Files.load_payload(media.file_id)
+      assert bytes == png_1x1()
+      assert [^image, _] = Ash.load!(step, :raw_response, actor: actor).raw_response["output"]
+
+      [first, full, replay] =
+        if transport == :http, do: http_requests_for(agent), else: requests_for(agent)
+
+      refute Map.has_key?(full, "previous_response_id")
+      assert is_binary(first["prompt_cache_key"])
+      assert first["prompt_cache_key"] == full["prompt_cache_key"]
+      assert Enum.take(full["input"], length(first["input"])) == first["input"]
+
+      assert [
+               %{"type" => "function_call"},
+               %{"type" => "function_call_output"},
+               %{
+                 "role" => "user",
+                 "content" => [
+                   %{"type" => "input_text"},
+                   %{"type" => "input_image", "image_url" => data}
+                 ]
+               }
+             ] = Enum.drop(full["input"], length(first["input"]))
+
+      assert data == "data:image/png;base64," <> image["result"]
+      assert Enum.take(replay["input"], length(full["input"])) == full["input"]
+    end
+  end
+
   test "successive truncated tool calls never execute and exhaust the continuation quota" do
     put_app_env(:max_continuation_rounds, 1)
     %{user: actor} = user_fixture()
@@ -488,10 +575,16 @@ defmodule IntellectualClub.Generation.WorkerResponsesWssTest do
 
   # A chat with an agent-mode bot bound to a web reader tool, configured for
   # a Responses provider (`provider_type`) at `base_url`.
-  defp create_chat_with_web_tool!(actor, base_url, provider_type \\ :responses_wss) do
+  defp create_chat_with_web_tool!(
+         actor,
+         base_url,
+         provider_type \\ :responses_wss,
+         vision? \\ false
+       ) do
     configuration =
       create_configuration!(actor, %{
         model_name: "test-model",
+        supports_image_input: vision?,
         parameters: %{"reasoning" => %{"summary" => "auto"}},
         temperature: 0,
         reasoning_effort: :low,

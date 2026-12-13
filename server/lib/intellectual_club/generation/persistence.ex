@@ -1010,6 +1010,7 @@ defmodule IntellectualClub.Generation.Persistence do
       runtime_step:
         runtime_step_from_persisted_step(step, &(&1.type not in [:tool_result, :artifact])),
       tool_calls: calls_by_item_id |> Map.values() |> Enum.sort_by(& &1.sequence),
+      artifacts: step |> ordered_items() |> Enum.filter(&(&1.type == :artifact)),
       results:
         step
         |> ordered_items()
@@ -1703,10 +1704,21 @@ defmodule IntellectualClub.Generation.Persistence do
         kind: Map.get(content, :kind, :text),
         content_text: to_string(Map.get(content, :content_text) || ""),
         content_json: normalize_optional_json(Map.get(content, :content_json)),
-        file_id: Map.get(content, :file_id)
+        file_id: content_file_id!(content)
       }
     end)
   end
+
+  # Stage provider uploads in the trace, but create their logical files only
+  # inside the same transaction as the owning message contents.
+  defp content_file_id!(%{kind: :media, pending_upload: %{} = upload}) do
+    case IntellectualClub.Files.create_from_upload(upload) do
+      {:ok, file} -> file.id
+      {:error, reason} -> raise "Failed to store generated media: #{inspect(reason)}"
+    end
+  end
+
+  defp content_file_id!(content), do: Map.get(content, :file_id)
 
   defp create_steering_item!(%ChatMessageStep{} = step, spec, placement, actor)
        when placement in [:before_response, :after_response] do

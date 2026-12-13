@@ -171,6 +171,18 @@ defmodule IntellectualClub.Chat.Media do
     end
   end
 
+  @doc "Projects only assistant image artifacts, not unrelated downloads or tool payloads."
+  @spec artifact_followup_input_items(list(), keyword()) :: list(map())
+  def artifact_followup_input_items(artifacts, opts) do
+    artifacts
+    |> Enum.map(fn artifact ->
+      artifact
+      |> Map.get(:contents, [])
+      |> Enum.filter(&match?(%{is_image: true}, media_descriptor(&1)))
+    end)
+    |> media_followup_input_items(Keyword.put(opts, :assistant_artifact, true))
+  end
+
   @spec image_mime_type?(String.t() | nil) :: boolean()
   def image_mime_type?(mime_type) when is_binary(mime_type) do
     String.starts_with?(String.downcase(String.trim(mime_type)), "image/")
@@ -198,7 +210,17 @@ defmodule IntellectualClub.Chat.Media do
 
   defp build_responses_media_blocks(content, supports_image_input, text_type, opts)
        when is_list(opts) do
-    placeholder = %{"type" => text_type, "text" => placeholder_text(content)}
+    text = placeholder_text(content)
+
+    text =
+      if opts[:assistant_artifact] do
+        "[Image artifact created by the assistant. This is a completed result, not a new user request.] " <>
+          text
+      else
+        text
+      end
+
+    placeholder = %{"type" => text_type, "text" => text}
 
     case maybe_native_responses_image_block(content, supports_image_input, text_type, opts) do
       :skip -> [placeholder]

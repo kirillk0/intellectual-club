@@ -43,15 +43,13 @@ defmodule IntellectualClub.Llm.Providers.Responses.HistoryInput do
           ]
 
         "assistant" ->
-          items =
+          steps =
             message
             |> History.steps()
             |> Enum.sort_by(&History.sort_seq/1)
-            |> Enum.flat_map(fn step ->
-              step
-              |> History.items()
-              |> Enum.sort_by(&History.sort_seq/1)
-            end)
+            |> Enum.map(fn step -> Enum.sort_by(History.items(step), &History.sort_seq/1) end)
+
+          items = Enum.concat(steps)
 
           result_refs =
             ToolCallHistory.result_refs(items, fn item ->
@@ -61,11 +59,17 @@ defmodule IntellectualClub.Llm.Providers.Responses.HistoryInput do
               end
             end)
 
-          indexed_items = Enum.with_index(items)
-          last_answer_index = last_non_empty_answer_item_index(indexed_items)
+          # Answer phases and tool pairing span the entire message, whereas
+          # artifact media belongs to the end of the step that produced it.
+          last_answer_index = last_non_empty_answer_item_index(Enum.with_index(items))
 
-          out =
-            project_indexed_items(indexed_items, opts, result_refs, last_answer_index)
+          {out, _count} =
+            Enum.flat_map_reduce(steps, 0, fn step_items, offset ->
+              indexed = Enum.with_index(step_items, offset)
+
+              {project_step(indexed, opts, result_refs, last_answer_index),
+               offset + length(step_items)}
+            end)
 
           if out == [] do
             fallback_text =
@@ -110,6 +114,23 @@ defmodule IntellectualClub.Llm.Providers.Responses.HistoryInput do
     end
   end
 
+  defp project_step(indexed, opts, result_refs, last_answer_index) do
+    {artifacts, items} =
+      Enum.split_with(indexed, fn {item, _} -> History.item_type(item) == :artifact end)
+
+    # After compaction a carried steer can precede the same-step suffix.
+    # Only a trailing steer belongs after the generated media.
+    {trailing, body} =
+      Enum.split_while(Enum.reverse(items), fn {item, _} ->
+        History.item_type(item) == :steering and
+          Enum.any?(History.opaque_payloads(item), &(&1["placement"] == "after_response"))
+      end)
+
+    project_indexed_items(Enum.reverse(body), opts, result_refs, last_answer_index) ++
+      Media.artifact_followup_input_items(Enum.map(artifacts, &elem(&1, 0)), opts) ++
+      project_indexed_items(Enum.reverse(trailing), opts, result_refs, last_answer_index)
+  end
+
   defp project_indexed_items([], _opts, _result_refs, _last_answer_index), do: []
 
   defp project_indexed_items(
@@ -122,13 +143,10 @@ defmodule IntellectualClub.Llm.Providers.Responses.HistoryInput do
       :tool_result ->
         {batch_tail, remaining} =
           Enum.split_while(rest, fn {candidate, _index} ->
-            History.item_type(candidate) in [:tool_result, :artifact]
+            History.item_type(candidate) == :tool_result
           end)
 
-        result_items =
-          [indexed_item | batch_tail]
-          |> Enum.map(&elem(&1, 0))
-          |> Enum.filter(&(History.item_type(&1) == :tool_result))
+        result_items = Enum.map([indexed_item | batch_tail], &elem(&1, 0))
 
         output_items =
           Enum.flat_map(result_items, fn result_item ->
@@ -146,9 +164,6 @@ defmodule IntellectualClub.Llm.Providers.Responses.HistoryInput do
         output_items ++
           media_items ++
           project_indexed_items(remaining, opts, result_refs, last_answer_index)
-
-      :artifact ->
-        project_indexed_items(rest, opts, result_refs, last_answer_index)
 
       _other ->
         project_indexed_item(indexed_item, opts, result_refs, last_answer_index) ++

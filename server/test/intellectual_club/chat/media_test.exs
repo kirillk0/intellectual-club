@@ -58,6 +58,34 @@ defmodule IntellectualClub.Chat.MediaTest do
     assert_original_image(oversized, "image/png", 3_000, 1_500)
   end
 
+  test "assistant artifacts project completed images only, with a stable text fallback" do
+    png = image_content!(png_1x1(), "image/png", "plot.png")
+    other = image_content!("not an image", "text/plain", "secret.txt")
+
+    artifacts = [
+      %{type: :artifact, contents: [other]},
+      %{type: :artifact, contents: [png, %{kind: :opaque}]}
+    ]
+
+    assert [
+             %{
+               "role" => "user",
+               "content" => [text, %{"type" => "input_image", "image_url" => marker}]
+             }
+           ] =
+             Media.artifact_followup_input_items(artifacts, supports_image_input: true)
+
+    assert_image_marker(marker, png.file, "data_url")
+    assert text["text"] =~ "assistant"
+    assert text["text"] =~ "file_id=#{png.file.external_id}"
+    refute text["text"] =~ "secret.txt"
+
+    assert [%{"content" => [^text]}] =
+             Media.artifact_followup_input_items(artifacts, supports_image_input: false)
+
+    assert [] = Media.artifact_followup_input_items([hd(artifacts)], supports_image_input: true)
+  end
+
   test "non-image media remains a text placeholder" do
     content = image_content!("plain text", "text/plain", "attached.txt")
 

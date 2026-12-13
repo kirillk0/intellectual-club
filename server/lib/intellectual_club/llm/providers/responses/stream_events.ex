@@ -124,6 +124,23 @@ defmodule IntellectualClub.Llm.Providers.Responses.StreamEvents do
     %{state | done?: true}
   end
 
+  # The same generated image can occur in added, done and completed events.
+  # Stage it only from the merged terminal snapshot, never from a partial stream.
+  def handle_event(
+        state,
+        %{
+          "type" => type,
+          "output_index" => idx,
+          "item" => %{"type" => "image_generation_call"} = item
+        },
+        _raw_request,
+        _emit
+      )
+      when type in ["response.output_item.added", "response.output_item.done"] and is_integer(idx) do
+    state = put_output_item(state, idx, item)
+    if type == "response.output_item.done", do: mark_output_item_updated(state, idx), else: state
+  end
+
   def handle_event(
         state,
         %{"type" => "response.output_item.added"} = obj,
@@ -635,21 +652,51 @@ defmodule IntellectualClub.Llm.Providers.Responses.StreamEvents do
 
     outputs
     |> Enum.with_index()
-    |> Enum.each(fn {item_map, idx} ->
-      if is_map(item_map) do
-        item_id = Map.get(item_map, "id")
+    |> Enum.each(fn
+      {%{"type" => "image_generation_call", "id" => id} = item, idx} when is_binary(id) ->
+        emit_generated_image(item, idx + 1, emit)
 
-        if is_binary(item_id) do
-          {item_type, _role} = canonical_item_type(item_map)
-          emit.({:trace, {:ensure_item, item_id, item_type, idx + 1}})
-          emit_item_final_contents(item_id, item_type, item_map, emit)
+      {%{"id" => item_id} = item_map, idx} when is_binary(item_id) ->
+        {item_type, _role} = canonical_item_type(item_map)
+        emit.({:trace, {:ensure_item, item_id, item_type, idx + 1}})
+        emit_item_final_contents(item_id, item_type, item_map, emit)
 
-          if item_type in [:tool_call, :tool_result, :reasoning] do
-            emit.({:trace, {:set_opaque, item_id, item_type, @opaque_sequence, item_map}})
-          end
+        if item_type in [:tool_call, :tool_result, :reasoning] do
+          emit.({:trace, {:set_opaque, item_id, item_type, @opaque_sequence, item_map}})
         end
-      end
+
+      _ ->
+        :ok
     end)
+  end
+
+  defp emit_generated_image(item, sequence, emit) do
+    id = item["id"]
+    metadata = Map.delete(item, "result")
+
+    with true <- non_empty_string?(id) and item["status"] in [nil, "completed"],
+         encoded when is_binary(encoded) <- item["result"],
+         {:ok, payload} <- Base.decode64(encoded, ignore: :whitespace, padding: false),
+         {:ok, %{format: format, mime_type: mime_type}} when format in [:png, :jpeg, :webp] <-
+           IntellectualClub.ImageProcessor.validate(payload) do
+      upload = %{
+        filename: "generated-image-#{sequence}.#{format}",
+        mime_type: mime_type,
+        payload: payload
+      }
+
+      emit.({:trace, {:ensure_item, id, :artifact, sequence}})
+      emit.({:trace, {:set_media, id, :artifact, 1, %{pending_upload: upload}}})
+
+      emit.(
+        {:trace,
+         {:set_opaque, id, :artifact, @opaque_sequence, %{"image_generation_call" => metadata}}}
+      )
+    else
+      _ ->
+        emit.({:trace, {:ensure_item, id, :other, sequence}})
+        emit.({:trace, {:set_opaque, id, :other, @opaque_sequence, metadata}})
+    end
   end
 
   defp emit_item_final_contents(item_id, :answer, %{"type" => "message"} = item_map, emit) do

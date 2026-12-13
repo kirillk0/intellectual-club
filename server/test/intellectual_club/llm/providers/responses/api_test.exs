@@ -1,6 +1,7 @@
 defmodule IntellectualClub.Llm.Providers.Responses.ApiTest do
   use ExUnit.Case, async: true
 
+  import IntellectualClub.ImageFixtures
   import IntellectualClub.ProviderStreamHelpers
   import IntellectualClub.TestHttpServer
 
@@ -462,6 +463,109 @@ defmodule IntellectualClub.Llm.Providers.Responses.ApiTest do
     refute Enum.any?(answer_contents, fn content ->
              content.kind == :opaque and content.content_json["type"] == "message"
            end)
+  end
+
+  describe "hosted image generation" do
+    test "stages one artifact per merged call without publishing bytes to the UI" do
+      payloads = [
+        {"png", png_1x1()},
+        {"jpeg", jpeg_2x1()},
+        {"webp", File.read!("vendor/image_check/test/fixtures/lossless.webp")}
+      ]
+
+      [png, jpeg, webp] =
+        for {format, payload} <- payloads do
+          %{
+            "id" => "ig_#{format}",
+            "type" => "image_generation_call",
+            "status" => "completed",
+            "action" => "edit",
+            "revised_prompt" => "Recolor the ticket",
+            "result" => Base.encode64(payload)
+          }
+        end
+
+      # PNG is repeated, JPEG is only in the terminal response, WebP only in the stream.
+      events =
+        generated_image_events!([
+          %{
+            "type" => "response.output_item.added",
+            "output_index" => 0,
+            "item" => %{png | "status" => "generating", "result" => nil}
+          },
+          %{"type" => "response.output_item.done", "output_index" => 0, "item" => png},
+          %{"type" => "response.output_item.done", "output_index" => 2, "item" => webp},
+          %{"type" => "response.completed", "response" => %{"output" => [png, jpeg]}}
+        ])
+
+      assert response_complete!(events).raw_response["output"] == [png, jpeg, webp]
+      assert 3 == Enum.count(events, &match?({:trace, {:set_media, _, :artifact, 1, _}}, &1))
+      step = trace_step(events)
+      snapshot = RuntimeTrace.snapshot(step) |> Jason.encode!()
+      for item <- [png, jpeg, webp], do: refute(snapshot =~ item["result"])
+
+      stored = RuntimeTrace.persistable(step)
+      assert stored.raw_response["output"] == [png, jpeg, webp]
+      assert length(stored.items) == 3
+
+      Enum.zip([stored.items, [png, jpeg, webp], payloads])
+      |> Enum.with_index(1)
+      |> Enum.each(fn {{item, output, {format, payload}}, seq} ->
+        assert %{type: :artifact, sequence: ^seq, contents: [media, opaque]} = item
+        assert %{kind: :media, sequence: 1, file_id: nil, pending_upload: upload} = media
+        assert upload.payload == payload
+        assert upload.mime_type == "image/" <> format
+        assert String.ends_with?(upload.filename, "." <> format)
+        assert opaque.kind == :opaque
+        assert opaque.content_json == %{"image_generation_call" => Map.delete(output, "result")}
+      end)
+    end
+
+    test "does not create artifacts for incomplete or corrupt results or copy base64 to opaque" do
+      items =
+        for {id, status, result} <- [
+              {"ig_failed", "failed", Base.encode64(png_1x1())},
+              {"ig_invalid", "completed", "bad base64!"},
+              {"ig_truncated", "completed", Base.encode64(truncated_png())},
+              {"ig_empty", "completed", nil}
+            ] do
+          %{"type" => "image_generation_call", "id" => id, "status" => status, "result" => result}
+        end
+
+      events =
+        generated_image_events!([
+          %{"type" => "response.completed", "response" => %{"output" => items}}
+        ])
+
+      assert response_complete!(events).raw_response["output"] == items
+
+      assert Enum.map(trace_step(events) |> RuntimeTrace.persistable() |> Map.fetch!(:items), fn
+               %{type: :other, contents: [%{kind: :opaque, content_json: metadata}]} -> metadata
+             end) == Enum.map(items, &Map.delete(&1, "result"))
+    end
+
+    test "a failed stream does not stage an image even after an item done event" do
+      item = %{
+        "id" => "ig_1",
+        "type" => "image_generation_call",
+        "status" => "completed",
+        "result" => Base.encode64(png_1x1())
+      }
+
+      events =
+        generated_image_events!([
+          %{"type" => "response.output_item.done", "output_index" => 0, "item" => item},
+          %{"type" => "response.failed", "response" => %{"error" => %{"message" => "Failed"}}}
+        ])
+
+      assert Enum.any?(events, &match?({:response_error, _}, &1))
+      assert RuntimeTrace.persistable(trace_step(events)).items == []
+    end
+  end
+
+  defp generated_image_events!(stream) do
+    {base_url, _agent} = start_scripted_server!(%{"/responses" => [{200, sse_chunks(stream)}]})
+    stream_events!(base_url, @hydration_opts)
   end
 
   describe "incomplete responses" do

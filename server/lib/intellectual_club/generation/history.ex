@@ -179,9 +179,14 @@ defmodule IntellectualClub.Generation.History do
             Continuation.filter_steps(steps(message), fn step ->
               Enum.filter(items(step), fn item ->
                 case item_type(item) do
-                  :reasoning -> replay_reasoning? and opaque_payloads(item) != []
-                  type when mode == :chat -> type in [:answer, :handoff_summary, :steering]
-                  _other -> true
+                  :reasoning ->
+                    replay_reasoning? and opaque_payloads(item) != []
+
+                  type when mode == :chat ->
+                    type in [:answer, :handoff_summary, :steering, :artifact]
+
+                  _other ->
+                    true
                 end
               end)
             end)

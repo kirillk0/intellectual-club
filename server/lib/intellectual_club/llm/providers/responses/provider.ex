@@ -11,6 +11,7 @@ defmodule IntellectualClub.Llm.Providers.Responses do
   alias IntellectualClub.Chat.Media
   alias IntellectualClub.Llm.Providers.Common.TraceHelpers
   alias IntellectualClub.Llm.Providers.Common.RequestBuilder
+  alias IntellectualClub.Generation.History
   alias IntellectualClub.Generation.RequestPayload
   alias IntellectualClub.Generation.RuntimeTrace
   alias IntellectualClub.Llm.Auth
@@ -131,8 +132,12 @@ defmodule IntellectualClub.Llm.Providers.Responses do
         _other -> []
       end
 
+    artifacts = Map.get(opts, :artifacts, [])
+    media_opts = Steering.media_options(context, type())
+
     sanitized_output_items =
       sanitize_responses_output_items(output_items,
+        imported_image_ids: imported_image_ids(artifacts),
         provider_base_url: Map.get(context, :provider_base_url)
       )
 
@@ -143,14 +148,13 @@ defmodule IntellectualClub.Llm.Providers.Responses do
       opts
       |> Map.get(:results, [])
       |> Enum.map(&Map.get(&1, :media_contents, []))
-      |> Media.media_followup_input_items(
-        supports_image_input: Map.get(context, :supports_image_input, false),
-        provider_type: type()
-      )
+      |> Media.media_followup_input_items(media_opts)
+
+    artifact_input_items = Media.artifact_followup_input_items(artifacts, media_opts)
 
     next_input_items =
       RequestPayload.input(previous_raw_request) ++
-        sanitized_output_items ++ fco_items ++ media_input_items
+        sanitized_output_items ++ fco_items ++ media_input_items ++ artifact_input_items
 
     raw_request =
       RequestBuilder.build_responses_payload_from_input_items(
@@ -594,6 +598,20 @@ defmodule IntellectualClub.Llm.Providers.Responses do
   defp result_value(_result, :media_contents), do: []
   defp result_value(_result, _key), do: nil
 
+  # Match only persisted image artifacts from this step. A missing import must
+  # not silently discard the provider's only copy of the image.
+  defp imported_image_ids(artifacts) do
+    for artifact <- artifacts,
+        Enum.any?(
+          History.contents(artifact),
+          &match?(%{is_image: true}, Media.media_descriptor(&1))
+        ),
+        %{"image_generation_call" => %{"id" => id}} <- History.opaque_payloads(artifact),
+        is_binary(id) and id != "",
+        into: MapSet.new(),
+        do: id
+  end
+
   defp sanitize_responses_output_items(output_items, opts)
        when is_list(output_items) and is_list(opts) do
     base_url =
@@ -604,13 +622,17 @@ defmodule IntellectualClub.Llm.Providers.Responses do
       |> String.trim()
 
     drop_reasoning_ids? = base_url != "" and String.contains?(base_url, "openrouter.ai")
+    imported_image_ids = Keyword.fetch!(opts, :imported_image_ids)
 
     output_items
     |> Enum.filter(&is_map/1)
-    |> Enum.reject(&match?(%{"type" => "message", "role" => "assistant", "content" => []}, &1))
+    |> Enum.map(&RequestPayload.stringify_keys/1)
+    |> Enum.reject(fn
+      %{"type" => "message", "role" => "assistant", "content" => []} -> true
+      %{"type" => "image_generation_call", "id" => id} -> MapSet.member?(imported_image_ids, id)
+      _other -> false
+    end)
     |> Enum.map(fn item ->
-      item = RequestPayload.stringify_keys(item)
-
       case {drop_reasoning_ids?, Map.get(item, "type"), Map.get(item, "id")} do
         {true, "reasoning", id} when is_binary(id) ->
           if String.starts_with?(id, "rs_") do

@@ -1114,6 +1114,23 @@ defmodule IntellectualClub.Generation.HistoryTest do
       refute Enum.any?(input["input"], &(&1["type"] == "reasoning"))
     end
 
+    test "chat mode retains an image-only assistant turn without its tool trace" do
+      file = create_file!(filename: "plot.png", mime_type: "image/png", payload: png_1x1())
+
+      artifact = %{
+        type: :artifact,
+        sequence: 2,
+        contents: [%{kind: :media, file: file, external_id: Ash.UUID.generate(), sequence: 1}]
+      }
+
+      message = %{
+        role: :assistant,
+        steps: [%{items: [item(:tool_call, 1, "Hidden", nil), artifact]}]
+      }
+
+      assert [%{steps: [%{items: [^artifact]}]}] = History.for_mode([message], :chat, 4)
+    end
+
     test "chat mode removes empty assistant turns before role repair and keeps user media" do
       user = %{
         role: :user,

@@ -1037,6 +1037,31 @@ defmodule IntellectualClub.Generation.PersistenceTest do
       assert Persistence.list_missing_tool_calls!(step_id) == []
     end
 
+    test "recovered tool steps expose artifacts separately from tool media" do
+      %{user: actor} = user_fixture()
+      message = create_generating_assistant_message!(actor)
+      file = create_file!(filename: "plot.png", mime_type: "image/png", payload: png_1x1())
+      req = %{"model" => "demo-model", "messages" => []}
+      step_id = Persistence.ensure_step_started!(message.id, 1, req, [])
+      step = tool_call_runtime_step(step_id, "call_upload", "demo__upload_file", %{})
+      %{tool_calls: [call]} = Persistence.persist_provider_completed!(message.id, step)
+
+      Persistence.persist_tool_result!(message.id, step_id, call, %{
+        text: "Uploaded",
+        media_contents: [],
+        artifact_contents: [%{file_id: file.id}]
+      })
+
+      assert %{
+               artifacts: [%{type: :artifact, contents: [content]}],
+               results: [%{media_contents: []}]
+             } =
+               Persistence.load_step_for_followup!(step_id)
+
+      assert content.file.external_id == file.external_id
+      assert content.file.sha256 == file.sha256
+    end
+
     test "after-response steering survives tool recovery and the next-step transition" do
       %{user: actor} = user_fixture()
       assistant_message = create_generating_assistant_message!(actor)

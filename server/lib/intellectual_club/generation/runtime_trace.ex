@@ -57,6 +57,7 @@ defmodule IntellectualClub.Generation.RuntimeTrace do
       :kind,
       :file_id,
       :file,
+      :pending_upload,
       :content_text,
       :content_json,
       text_generation: 0
@@ -528,6 +529,7 @@ defmodule IntellectualClub.Generation.RuntimeTrace do
       | external_id: Map.get(media, :external_id) || content.external_id || Ash.UUID.generate(),
         file_id: Map.get(media, :file_id) || content.file_id,
         file: if(map_size(file) == 0, do: content.file, else: file),
+        pending_upload: Map.get(media, :pending_upload),
         content_text: "",
         content_json: nil
     }
@@ -576,6 +578,7 @@ defmodule IntellectualClub.Generation.RuntimeTrace do
             external_id: content.external_id || Ash.UUID.generate(),
             sequence: content.sequence,
             kind: content.kind || :text,
+            pending_upload: content.pending_upload,
             file_id: content.file_id,
             file: content.file,
             content_text: to_string(content.content_text || ""),

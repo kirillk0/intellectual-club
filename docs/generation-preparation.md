@@ -38,6 +38,25 @@ publication. These frequently changing lifecycle checks are independent of conte
 freshness and must not be removed. Tool/secret access at execution time is a separate
 concern; this change does not implement mid-cycle revocation of tool bindings.
 
+## Responses image artifacts
+
+Enable the hosted tool in a Responses configuration's JSON parameters, e.g.
+`{"tools":[{"type":"image_generation"}]}`. Enable image input for visual replay.
+HTTP and WebSocket use the merged terminal output, not partial previews. A valid
+PNG, JPEG or WebP `image_generation_call` becomes an assistant `artifact` with
+one file and metadata (no `result` in opaque content). The original provider
+response is retained. Files are created in the step persistence transaction.
+
+For both tool follow-ups and history reconstruction, Responses projects image
+artifacts (including uploads) once per step after tool outputs and tool media,
+before trailing steering. A synthetic user message labels the images as completed
+assistant results; it is not a new chat message. Ordinary image validation,
+limits and text fallback apply. Non-image artifacts are not projected. Only
+successfully imported generated images replace their native calls in new output;
+the previous input remains unchanged. On a WebSocket prefix mismatch the full
+request is sent with the same prompt cache key, not a `previous_response_id`.
+The next matching step can resume delta transmission.
+
 ## Parallel branches
 
 Independent branches of one chat may generate concurrently, including sibling

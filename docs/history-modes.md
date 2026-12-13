@@ -8,6 +8,11 @@ Bots choose the history sent at the start of a generation:
 | `chat` | User messages, steering and visible answers, including handoff summaries |
 | `full` | Agent history plus reusable reasoning from messages with the current configuration ID |
 
+All modes retain assistant artifacts in the selected history. Responses HTTP/WSS
+[projects image artifacts](generation-preparation.md#responses-image-artifacts)
+even in `chat` mode. This does not expand [linked fork](linked-forks.md) access:
+artifacts on the fork boundary step remain excluded from its inherited history.
+
 Configuration compatibility means equality of non-null `llm_configuration_id` values.
 Provider and model names are not compatibility signals. Editing a configuration
 does not change its identity. Switching A → B → A restores eligibility of reasoning

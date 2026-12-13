@@ -1,7 +1,9 @@
 defmodule IntellectualClub.Llm.Providers.Responses.HistoryInputTest do
-  use ExUnit.Case, async: true
+  use IntellectualClub.DataCase, async: true
 
   alias IntellectualClub.Files.File, as: StoredFile
+  alias IntellectualClub.Generation.RuntimeTrace
+  alias IntellectualClub.Llm.Providers.Responses
   alias IntellectualClub.Llm.Providers.Responses.HistoryInput
 
   test "synthesizes commentary and final_answer phases for canonical assistant answers" do
@@ -437,18 +439,161 @@ defmodule IntellectualClub.Llm.Providers.Responses.HistoryInputTest do
     media_message = List.last(items)
     assert media_message["role"] == "user"
 
-    image_file_ids =
-      media_message["content"]
-      |> Enum.filter(&(&1["type"] == "input_image"))
-      |> Enum.map(
-        &get_in(&1, [
-          "image_url",
-          "$intellectual_club_file",
-          "source_file_external_id"
-        ])
+    assert image_file_ids(media_message) == [first_file_id, second_file_id]
+  end
+
+  test "replays the same artifact batch after tool outputs and media as the live follow-up" do
+    context = %{supports_image_input: true}
+    generated = generated_artifact(1, "ig_saved")
+
+    uploaded = %{
+      type: :artifact,
+      sequence: 1_002,
+      contents: [response_media(42, Ash.UUID.generate(), "upload.png")]
+    }
+
+    file = create_file!(filename: "preview.png", mime_type: "image/png", payload: png_1x1())
+    preview = %{response_media(file.id, file.external_id, file.filename) | file: file}
+
+    live_preview = %{
+      preview
+      | file: Map.take(file, [:id, :external_id, :filename, :mime_type, :sha256, :size_bytes])
+    }
+
+    call = responses_call_item(101, 2, "call_1", "read_image")
+    result = responses_result_item(201, 1_001, 101, "call_1", preview)
+    image_call = %{"type" => "image_generation_call", "id" => "ig_saved", "result" => "encoded"}
+    output = [image_call, hd(call.contents).content_json]
+
+    live =
+      Responses.build_followup_request(%{
+        context: context,
+        runtime_step:
+          RuntimeTrace.new_step(
+            raw_request: %{"input" => [], "model" => "gpt-5"},
+            raw_response: %{"output" => output}
+          ),
+        results: [
+          %{
+            responses_item: Enum.at(result.contents, 1).content_json,
+            media_contents: [live_preview],
+            artifact_contents: []
+          }
+        ],
+        artifacts: [generated, uploaded]
+      })
+
+    assert live.runtime_step.raw_response["output"] == output
+
+    assert [
+             %{"type" => "function_call"},
+             %{"type" => "function_call_output"},
+             media,
+             %{"role" => "user"} = artifacts
+           ] = live.raw_request["input"]
+
+    assert image_file_ids(media) == [preview.file.external_id]
+
+    assert image_file_ids(artifacts) == [
+             hd(generated.contents).file.external_id,
+             hd(uploaded.contents).file.external_id
+           ]
+
+    steering = %{
+      type: :steering,
+      sequence: 2_000,
+      contents: [
+        %{sequence: 1, kind: :text, content_text: "Continue"},
+        %{sequence: 2, kind: :opaque, content_json: %{"placement" => "after_response"}}
+      ]
+    }
+
+    step = %{sequence: 1, items: [call, generated, result, uploaded, steering]}
+    history = [%{role: :assistant, steps: [step]}]
+
+    projected =
+      HistoryInput.build_input_items(history,
+        supports_image_input: true,
+        provider_type: "responses"
       )
 
-    assert image_file_ids == [first_file_id, second_file_id]
+    steered = Responses.inject_steering(live.raw_request, [%{text: "Continue"}], context)
+    assert projected == steered.raw_request["input"]
+  end
+
+  test "only removes freshly imported calls and keeps the original request prefix" do
+    imported = %{"type" => "image_generation_call", "id" => "ig_saved", "result" => "encoded"}
+    missing = %{imported | "id" => "ig_missing"}
+    incomplete = %{imported | "id" => "ig_incomplete"}
+    metadata_only = generated_artifact(2, "ig_incomplete")
+    metadata_only = %{metadata_only | contents: tl(metadata_only.contents)}
+
+    followup =
+      Responses.build_followup_request(%{
+        context: %{supports_image_input: true},
+        runtime_step:
+          RuntimeTrace.new_step(
+            raw_request: %{"input" => [imported], "model" => "gpt-5"},
+            raw_response: %{"output" => [imported, missing, incomplete]}
+          ),
+        artifacts: [generated_artifact(1, "ig_saved"), metadata_only]
+      })
+
+    assert [^imported, ^missing, ^incomplete, %{"role" => "user"} = images] =
+             followup.raw_request["input"]
+
+    assert length(image_file_ids(images)) == 1
+  end
+
+  test "keeps standalone image artifacts at step boundaries without changing answer phases" do
+    first = generated_artifact(1, "ig_first")
+    second = generated_artifact(1, "ig_second")
+
+    answer = %{
+      type: :answer,
+      sequence: 2,
+      contents: [%{kind: :text, sequence: 1, content_text: "Done"}]
+    }
+
+    history = [
+      %{
+        role: :assistant,
+        steps: [
+          %{sequence: 3, items: [answer]},
+          %{sequence: 1, items: [first, answer]},
+          %{sequence: 2, items: [second]}
+        ]
+      }
+    ]
+
+    assert [%{"phase" => "commentary"}, img1, img2, %{"phase" => "final_answer"}] =
+             HistoryInput.build_input_items(history,
+               supports_image_input: true,
+               provider_type: "responses"
+             )
+
+    assert image_file_ids(img1) == [hd(first.contents).file.external_id]
+    assert image_file_ids(img2) == [hd(second.contents).file.external_id]
+  end
+
+  defp generated_artifact(sequence, id) do
+    %{
+      type: :artifact,
+      sequence: sequence,
+      contents: [
+        response_media(50 + sequence, Ash.UUID.generate(), "generated.png"),
+        %{
+          sequence: 10_000,
+          kind: :opaque,
+          content_json: %{"image_generation_call" => %{"id" => id}}
+        }
+      ]
+    }
+  end
+
+  defp image_file_ids(message) do
+    for %{"type" => "input_image", "image_url" => url} <- message["content"],
+        do: url["$intellectual_club_file"]["source_file_external_id"]
   end
 
   defp responses_call_item(id, sequence, call_id, name) do

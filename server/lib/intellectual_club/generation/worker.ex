@@ -2648,6 +2648,7 @@ defmodule IntellectualClub.Generation.Worker do
           context: state.context,
           runtime_step: persisted.runtime_step,
           results: persisted.results,
+          artifacts: persisted.artifacts,
           tools: current_tools_payload(state)
         })
 
