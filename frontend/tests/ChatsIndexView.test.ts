@@ -122,12 +122,12 @@ describe('ChatsIndexView stack navigation', () => {
       if (!path.startsWith('/api/bff/chat-list?')) return undefined;
       return {
         chats: [
-          { id: 1, draft_preview: 'Unsent first message', message_count: 0 },
+          { id: 1, has_draft: true, draft_preview: 'Unsent first message', message_count: 0 },
           { id: 2, first_message_preview: 'Sent first message', first_message_role: 'user', has_draft: true, message_count: 1 },
           { id: 3, has_draft: true, draft_preview: null, message_count: 0 },
         ],
         sections: Object.fromEntries(['drafts', 'unread', 'working', 'other'].map((section) => {
-          const ids = section === 'other' ? [1, 2, 3] : [];
+          const ids = section === 'drafts' ? [1, 2, 3] : [];
           return [section, { ids, page: { number: 1, per_page: 20, total: ids.length, has_next: false } }];
         })),
         idle_revision: 'revision-1',

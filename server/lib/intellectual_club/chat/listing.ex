@@ -36,9 +36,9 @@ defmodule IntellectualClub.Chat.Listing do
   @doc """
   Reads independently paginated sections from one lightweight membership snapshot.
 
-  Drafts overlap the inbox and can include subchats. Classification and ordering
-  use the same authorized SQL expressions as `read_page/4`, but related records
-  and read-state details are loaded only for the distinct visible page IDs.
+  Drafts take precedence over other sections and can include subchats.
+  Membership and ordering use the same authorized SQL expressions as `read_page/4`.
+  Only visible rows need related records and read-state details.
   """
   @spec read_sections(map(), term(), map(), list()) :: map()
   def read_sections(actor, bot_filter, paginations, loads, view \\ "inbox") do
@@ -48,11 +48,11 @@ defmodule IntellectualClub.Chat.Listing do
     include_drafts? = "drafts" in section_keys
     membership = Archive.view_membership(actor, view, bot_filter, include_drafts?)
 
-    rows =
+    grouped =
       Chat
       |> Ash.Query.filter(owner_id == ^actor.id and id in ^membership.ids)
       |> section_candidates(include_drafts?)
-      |> Ash.Query.select([:id, :subagent])
+      |> Ash.Query.select([:id])
       |> Ash.Query.load([:last_activity_at, :inbox_unread, :personal_draft_updated_at],
         strict?: true
       )
@@ -62,26 +62,12 @@ defmodule IntellectualClub.Chat.Listing do
         Ash.Expr.expr(exists(last_message, status == :generating))
       )
       |> Ash.read!(actor: actor, page: false)
-      |> Enum.sort_by(&{datetime_sort_value(&1.last_activity_at), &1.id}, :desc)
-
-    grouped =
-      Enum.reduce(rows, %{}, fn chat, acc ->
-        acc =
-          if is_nil(chat.personal_draft_updated_at),
-            do: acc,
-            else: Map.update(acc, "drafts", [chat], &[chat | &1])
-
-        if chat.subagent do
-          acc
-        else
-          section =
-            cond do
-              chat.inbox_unread == true -> "unread"
-              chat.calculations.list_working == true -> "working"
-              true -> "other"
-            end
-
-          Map.update(acc, section, [chat], &[chat | &1])
+      |> Enum.group_by(fn chat ->
+        cond do
+          not is_nil(chat.personal_draft_updated_at) -> "drafts"
+          chat.inbox_unread -> "unread"
+          chat.calculations.list_working -> "working"
+          true -> "other"
         end
       end)
 
@@ -105,7 +91,7 @@ defmodule IntellectualClub.Chat.Listing do
          }}
       end)
 
-    ids = section_keys |> Enum.flat_map(&sections[&1].ids) |> Enum.uniq()
+    ids = Enum.flat_map(section_keys, &sections[&1].ids)
 
     chats =
       if ids == [] do
@@ -139,20 +125,16 @@ defmodule IntellectualClub.Chat.Listing do
     Ash.Query.filter(query, is_archived == ^archived)
   end
 
-  defp section_candidates(query, true) do
-    Ash.Query.filter(
-      query,
-      subagent == false or
-        exists(drafts, user_id == ^Ash.Expr.actor(:id) and (text != "" or attachment_count > 0))
-    )
-  end
+  defp section_candidates(query, true),
+    do: Ash.Query.filter(query, subagent == false or not is_nil(personal_draft_updated_at))
 
   defp section_candidates(query, false), do: Ash.Query.filter(query, subagent == false)
 
   defp section_order(chats, "drafts"),
     do: Enum.sort_by(chats, &{datetime_sort_value(&1.personal_draft_updated_at), &1.id}, :desc)
 
-  defp section_order(chats, _section), do: Enum.reverse(chats)
+  defp section_order(chats, _section),
+    do: Enum.sort_by(chats, &{datetime_sort_value(&1.last_activity_at), &1.id}, :desc)
 
   defp datetime_sort_value(%DateTime{} = value), do: DateTime.to_unix(value, :microsecond)
 
@@ -171,26 +153,25 @@ defmodule IntellectualClub.Chat.Listing do
   def apply_section_sort(query, _section), do: apply_sort(query)
 
   def apply_section(query, "drafts"),
-    do:
-      Ash.Query.filter(
-        query,
-        exists(drafts, user_id == ^Ash.Expr.actor(:id) and (text != "" or attachment_count > 0))
-      )
+    do: Ash.Query.filter(query, not is_nil(personal_draft_updated_at))
 
-  def apply_section(query, "unread"), do: Ash.Query.filter(query, inbox_unread == true)
+  def apply_section(query, "unread"),
+    do: Ash.Query.filter(query, is_nil(personal_draft_updated_at) and inbox_unread == true)
 
   def apply_section(query, "working"),
     do:
       Ash.Query.filter(
         query,
-        inbox_unread == false and exists(last_message, status == :generating)
+        is_nil(personal_draft_updated_at) and inbox_unread == false and
+          exists(last_message, status == :generating)
       )
 
   def apply_section(query, "other"),
     do:
       Ash.Query.filter(
         query,
-        inbox_unread == false and not exists(last_message, status == :generating)
+        is_nil(personal_draft_updated_at) and inbox_unread == false and
+          not exists(last_message, status == :generating)
       )
 
   def apply_section(query, _section), do: query

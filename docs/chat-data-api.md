@@ -161,9 +161,10 @@ have empty IDs and retain the requested page number. Unlike grouped search,
 ordinary list pagination needs no cursors. The client clamps pages after deletions
 and reloads if necessary.
 
-Drafts overlap the inbox and may include nested chats. They sort by personal draft
-update time and descending id. Unread, Working, and Other exclude subagents and
-sort by last activity and descending id; unread takes precedence over working.
+Each chat belongs to at most one section. Drafts take precedence even when the
+request omits that section. They may include nested chats and sort by personal
+draft update time and descending id. Unread, Working, and Other exclude subagents
+and sort by last activity and descending id. Unread takes precedence over Working.
 Bot and ownership filters apply before counting and pagination. Sidebar stats
 in `stats` remain independent of the selected bot and sections.
 `view_counts: {inbox, archive}` counts top-level chats in each folder for the

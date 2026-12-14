@@ -65,7 +65,7 @@ function hit(messageId: number, chatId: number, extra: Partial<SearchHit> = {}):
 
 function groupedListRows(chats: ChatSummary[], extra: Record<string, unknown> = {}) {
   return groupedListPayload(`/api/bff/chat-list?sections=${SECTIONS.join(',')}`, (section) => ({ chats: chats.filter((chat) => {
-    if (section === 'drafts') return chat.has_draft;
+    if (chat.has_draft) return section === 'drafts';
     return section === (chat.read_state?.is_unread ? 'unread' : chat.active_generation_message_id ? 'working' : 'other');
   }) }), extra);
 }
@@ -722,7 +722,7 @@ describe('chat list refresh after returning from the background', () => {
     }
   });
 
-  it('keeps drafts first without mixing independent inbox pages', async () => {
+  it('shows drafts only on their own page even if inbox IDs are stale', async () => {
     const shared = sectionChat(12, 'unread', { has_draft: true, draft_updated_at: '2026-09-07T00:00:00Z' });
     const draftOnly = sectionChat(13, 'other', { has_draft: true, draft_updated_at: '2026-09-08T00:00:00Z' });
     const ordinary = sectionChat(14, 'other');
@@ -732,30 +732,59 @@ describe('chat list refresh after returning from the background', () => {
     };
     apiMocks.get.mockImplementation(async (path: string) => groupedListPayload(path, sectionRows));
     await mountList('/chats');
-    expect(wrapper.findAll('[data-section]').map((section) => section.attributes('data-section'))).toEqual(['drafts', 'unread', 'other']);
+    expect(wrapper.findAll('[data-section]').map((section) => section.attributes('data-section'))).toEqual(['drafts', 'other']);
     const drafts = wrapper.get('[data-section="drafts"]');
     expect(drafts.findAll('.chat-row').map((row) => row.text())).toEqual([expect.stringContaining('other 13'), expect.stringContaining('unread 12')]);
-    expect(wrapper.get('[data-section="unread"]').findAll('.chat-row')).toHaveLength(1);
+    expect(wrapper.findAll('.chat-row')).toHaveLength(3);
     expect(wrapper.get('[data-section="other"]').text()).toContain('other 14');
     expect(wrapper.get('[data-section="other"]').text()).not.toContain('other 13');
   });
 
-  it('preserves section order despite draft overlap and regroups the newest read state', async () => {
+  it('moves a working chat into Drafts and back when its draft changes', async () => {
+    const chat = sectionChat(12, 'working');
+    apiMocks.get.mockResolvedValue(groupedListRows([chat]));
+    await mountList();
+    expect(wrapper.get('[data-section="working"]').text()).toContain('working 12');
+
+    for (const section of ['drafts', 'working']) {
+      apiMocks.get.mockResolvedValue(groupedListRows([{ ...chat, has_draft: section === 'drafts' }]));
+      publishChatChange({ operation: 'touch', id: chat.id, meta: { reason: 'draft-changed' } });
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      expect(wrapper.findAll('.chat-row')).toHaveLength(1);
+      expect(wrapper.get(`[data-section="${section}"]`).text()).toContain('working 12');
+    }
+  });
+
+  it('shows draft subchats only in Drafts and counts only the remaining children', async () => {
+    const draft = sectionChat(12, 'drafts', { subagent: true, parent_chat_id: 10 });
+    const sibling = sectionChat(13, 'other', { subagent: true, parent_chat_id: 10 });
+    const parent = sectionChat(10, 'other', { subchats: [draft, sibling], child_subchat_count: 2 });
+    apiMocks.get.mockResolvedValue(groupedListRows([draft, parent]));
+    await mountList();
+    expect(wrapper.get('.subchat-toggle').text()).toBe('1 subchat');
+    await wrapper.get('.subchat-toggle').trigger('click');
+    expect(wrapper.findAll('.chat-row')).toHaveLength(3);
+    expect(wrapper.get('.subchat-list').text()).toContain('other 13');
+    expect(wrapper.get('[data-section="drafts"]').text()).toContain('drafts 12');
+  });
+
+  it('preserves section order and regroups the newest read state without duplicating drafts', async () => {
     const shared = sectionChat(12, 'unread', { has_draft: true });
     const first = sectionChat(10, 'unread');
     const draftOnly = sectionChat(13, 'other', { has_draft: true });
     const ordinary = sectionChat(14, 'other');
-    const stale = sectionChat(15, 'unread', { has_draft: true });
-    const moved = sectionChat(15, 'other', { has_draft: true });
+    const stale = sectionChat(15, 'unread');
+    const moved = sectionChat(15, 'other');
     moved.read_state.state_version = 3;
     apiMocks.get.mockImplementation(async (path: string) => groupedListPayload(path,
       (section) => ({ chats: {
-        drafts: [shared, moved, draftOnly], unread: [first, shared, stale], other: [ordinary],
+        drafts: [shared, draftOnly], unread: [first, shared, stale], other: [ordinary],
       }[section] || [] }), { chats: [shared, stale, draftOnly, first, ordinary, moved] }));
     await mountList('/chats');
     const notes = (section: string) => wrapper.get(`[data-section="${section}"]`).findAll('.chat-row').map((row) => row.text());
-    expect(notes('drafts')).toEqual(['unread 12', 'other 15', 'other 13'].map((note) => expect.stringContaining(note)));
-    expect(notes('unread')).toEqual(['unread 10', 'unread 12'].map((note) => expect.stringContaining(note)));
+    expect(notes('drafts')).toEqual(['unread 12', 'other 13'].map((note) => expect.stringContaining(note)));
+    expect(notes('unread')).toEqual([expect.stringContaining('unread 10')]);
     expect(notes('other')).toEqual(['other 14', 'other 15'].map((note) => expect.stringContaining(note)));
   });
 

@@ -106,9 +106,10 @@ until a write succeeds) and missing local recovery.
 ## Chat list and events
 
 The list has a first, independently paginated **Drafts** section, filtered before
-pagination and sorted by draft update time. It can include nested chats that
-ordinary sections omit. A chat may also remain
-in Unread, Working or Other; a draft does not replace those classifications.
+pagination and sorted by draft update time. Chats with a draft appear only there,
+including subchats that would otherwise appear under an expanded parent.
+Once the draft is cleared or sent, the list places the chat according to its
+current read state, generation status and position in the hierarchy.
 Search still searches canonical chat metadata/messages, not private draft text.
 
 Attachment-only drafts participate in the same lists and archive protection.

@@ -71,8 +71,9 @@ suppresses automatic reads during the current visit, including new results and
 expiry. A later activation starts a new visit and can consume the reminder.
 
 The list contains independent, paginated Drafts, Unread, Working, and Other sections.
-Drafts is an overlapping personal section; see [chat drafts](chat-drafts.md).
-Unread takes precedence over working; snoozed chats can still appear as working.
+[Personal drafts](chat-drafts.md) take precedence over Unread, Working and Other
+without changing the read state. Unread takes precedence over Working.
+Snoozed chats can still appear in Working.
 The ordinary list and its idle probe each use one grouped request with independent
 `page_<section>` offsets and a shared revision (see
 [chat data API](chat-data-api.md#grouped-chat-list)).

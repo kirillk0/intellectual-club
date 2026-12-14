@@ -227,7 +227,7 @@ defmodule IntellectualClubWeb.Bff.ChatListTest do
              |> json_response(200) == %{"count" => 0}
     end
 
-    test "matches independently paginated sections while sharing overlapping draft rows", %{
+    test "drafts take precedence over other sections before independent pagination", %{
       conn: conn
     } do
       %{user: actor} = fixture = user_fixture()
@@ -240,6 +240,7 @@ defmodule IntellectualClubWeb.Bff.ChatListTest do
       others = for _ <- 1..3, do: create_chat!(actor)
       working = create_chat!(actor)
       create_generating_message!(actor, working)
+      create_chat_draft_attachment!(actor, working.id)
       unread = create_chat!(actor)
       create_generating_message!(actor, unread)
       create_chat!(outsider)
@@ -290,6 +291,14 @@ defmodule IntellectualClubWeb.Bff.ChatListTest do
 
         grouped = conn |> get("/api/bff/chat-list", params) |> json_response(200)
         assert grouped["view_counts"] == %{"inbox" => expected, "archive" => 0}
+
+        if bot_filter == "" do
+          assert grouped["sections"]["drafts"]["page"]["total"] == 7
+          assert grouped["sections"]["unread"]["ids"] == [with_bot.id]
+          assert grouped["sections"]["working"]["page"]["total"] == 0
+          assert grouped["sections"]["other"]["page"]["total"] == 1
+        end
+
         ids = Enum.map(grouped["chats"], & &1["id"])
         assert length(ids) == length(Enum.uniq(ids))
 
@@ -557,7 +566,7 @@ defmodule IntellectualClubWeb.Bff.ChatListTest do
       conn = sign_in_conn(conn, fixture)
       first = create_chat!(actor, note: "draft-match first")
       second = create_chat!(actor, note: "draft-match second")
-      create_chat!(actor, note: "draft-match without draft")
+      plain = create_chat!(actor, note: "draft-match without draft")
       bot = create_bot!(actor, name: "Draft bot")
       with_bot = create_chat!(actor, note: "draft-match bot", bot_id: bot.id)
 
@@ -599,7 +608,8 @@ defmodule IntellectualClubWeb.Bff.ChatListTest do
                %{first.id => true, second.id => true}
 
       ordinary = conn |> get("/api/bff/chat-list", %{section: "other"}) |> json_response(200)
-      assert Enum.any?(ordinary["chats"], &(&1["id"] == first.id and &1["has_draft"]))
+      assert Enum.map(ordinary["chats"], & &1["id"]) == [plain.id]
+      assert ordinary["page"]["total"] == 1
       assert ordinary["stats"]["total_chats"] == 4
     end
 
@@ -621,6 +631,8 @@ defmodule IntellectualClubWeb.Bff.ChatListTest do
 
       list = conn |> get("/api/bff/chat-list", %{section: "drafts"}) |> json_response(200)
       assert list["page"]["total"] == 1
+      ordinary = conn |> get("/api/bff/chat-list", %{sections: "other"}) |> json_response(200)
+      assert ordinary["sections"]["other"]["page"]["total"] == 0
 
       after_save =
         conn
@@ -654,6 +666,8 @@ defmodule IntellectualClubWeb.Bff.ChatListTest do
       empty = conn |> get("/api/bff/chat-list", %{section: "drafts"}) |> json_response(200)
       assert empty["chats"] == []
       assert empty["page"]["total"] == 0
+      restored = conn |> get("/api/bff/chat-list", %{sections: "other"}) |> json_response(200)
+      assert restored["sections"]["other"]["ids"] == [chat.id]
 
       summary =
         conn

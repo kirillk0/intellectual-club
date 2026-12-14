@@ -45,7 +45,7 @@ const chatRow = (id: number, note: string, canEdit: boolean) => ({
 const listPayload = (chats: ChatSummary[] = [chatRow(1, 'Own chat', true), chatRow(2, 'Shared chat', false)]) => ({
   chats,
   sections: Object.fromEntries(['drafts', 'unread', 'working', 'other'].map((section) => {
-    const ids = chats.filter((chat) => section === 'drafts' ? chat.has_draft
+    const ids = chats.filter((chat) => chat.has_draft ? section === 'drafts'
       : section === (chat.read_state?.is_unread ? 'unread' : chat.active_generation_message_id ? 'working' : 'other')).map((chat) => chat.id);
     return [section, { ids, page: { number: 1, per_page: 20, total: ids.length, has_next: false } }];
   })),
@@ -212,7 +212,10 @@ describe('chat list actions menu', () => {
 
   it('does not allow confirming an empty bulk archive and keeps subchats unarchivable', async () => {
     apiMocks.get.mockImplementation(async (path: string) => path.includes('archive-other-preview')
-      ? { count: 0, revision: 'empty' } : listPayload([{ ...chatRow(1, 'Subchat draft', true), subagent: true, has_draft: true }]));
+      ? { count: 0, revision: 'empty' } : listPayload([
+        { ...chatRow(1, 'Subchat draft', true), subagent: true, has_draft: true, parent_chat_id: 2 },
+        chatRow(2, 'Parent with a draft in a subchat', true),
+      ]));
     await mountList();
     await rows()[0].get('.chat-list-row__actions-button').trigger('click');
     expect(menuItem('Archive chat')).toBeUndefined();

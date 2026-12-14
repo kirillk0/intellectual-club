@@ -409,6 +409,7 @@ const emptySectionPages = (): Record<ChatSection, SectionPage> => Object.fromEnt
   SECTION_KEYS.map((key) => [key, { number: 1, per_page: 20, total: 0, has_next: false }])
 ) as Record<ChatSection, SectionPage>;
 function sectionForChat(chat: ChatSummary): ChatSection {
+  if (chat.has_draft) return 'drafts';
   if (chat.read_state?.is_unread) return 'unread';
   return chat.active_generation_message_id ? 'working' : 'other';
 }
@@ -773,6 +774,13 @@ function directSubchats(chat: ChatSummary): ChatSummary[] {
   return Array.isArray(chat.subchats) ? chat.subchats : [];
 }
 
+function withoutDraftSubchats(chat: ChatSummary): ChatSummary {
+  const children = directSubchats(chat);
+  if (!children.some((child) => child.has_draft)) return chat;
+  const subchats = children.filter((child) => !child.has_draft);
+  return { ...chat, subchats, child_subchat_count: subchats.length };
+}
+
 function subchatCount(chat: ChatSummary) {
   const count = Number(chat.child_subchat_count || 0);
   if (Number.isInteger(count) && count > 0) return count;
@@ -962,7 +970,9 @@ function matchesArchiveView(chat: ChatSummary) {
   // Draft subchats inherit their parent view through server-side membership.
   return chat.subagent || Boolean(chat.read_state?.is_archived) === (archiveView.value === 'archive');
 }
-const filteredChats = computed(() => chats.value.filter((chat) => matchesBotFilter(chat) && matchesArchiveView(chat)));
+const filteredChats = computed(() => chats.value
+  .filter((chat) => matchesBotFilter(chat) && matchesArchiveView(chat))
+  .map(withoutDraftSubchats));
 const filteredChatSearchResults = computed(() => chatSearchResults.value.filter(matchesBotFilter));
 const visibleChats = computed(() => (hasChatSearch.value ? filteredChatSearchResults.value : filteredChats.value));
 const visibleGenerationChats = computed(() => flattenChatRows(visibleChats.value));
@@ -973,23 +983,17 @@ const allBotsCount = computed(() => {
   if (chatListStats.value.total_chats > 0) return chatListStats.value.total_chats;
   return totalChats.value;
 });
+const filteredChatsById = computed(() => new Map(filteredChats.value.map((chat) => [chat.id, chat])));
 function sectionChats(key: ChatSection) {
   const ids = sectionIds.value;
-  const byId = new Map(filteredChats.value.map((chat) => [chat.id, chat]));
-  if (key === 'drafts') {
-    return ids.drafts.flatMap((id) => {
-      const chat = byId.get(id);
-      return chat?.has_draft ? [chat] : [];
-    });
-  }
-  // Drafts overlap the inbox, but must not pull rows from another inbox page.
-  const inboxIds = new Set([...ids.unread, ...ids.working, ...ids.other]);
-  // Preserve each section's order, then append rows regrouped by their newest state.
-  const rows = [...new Set([...ids[key], ...inboxIds])].flatMap((id) => {
-    const chat = byId.get(id);
-    return chat ? [chat] : [];
+  // Keep the draft page in server order. Regroup other rows as read and generation states change.
+  const orderedIds = key === 'drafts'
+    ? ids.drafts
+    : [...new Set([...ids[key], ...ids.unread, ...ids.working, ...ids.other])];
+  return orderedIds.flatMap((id) => {
+    const chat = filteredChatsById.value.get(id);
+    return chat && sectionForChat(chat) === key ? [chat] : [];
   });
-  return rows.filter((chat) => inboxIds.has(chat.id) && sectionForChat(chat) === key);
 }
 
 const visibleSections = computed<ChatListSection[]>(() => {
@@ -1458,7 +1462,8 @@ async function loadChats(
     sectionIds.value = Object.fromEntries(SECTION_KEYS.map((key) => [key, payload.sections?.[key]?.ids ?? []])) as Record<ChatSection, number[]>;
     chats.value = uniqueChatRows(payload.chats || []);
     if (!hasChatSearch.value) nextReadStateExpiry.value = payload.next_read_state_expiry ?? null;
-    totalChats.value = SECTION_KEYS.filter((key) => key !== 'drafts').reduce((total, key) => total + sectionPages.value[key].total, 0);
+    totalChats.value = payload.view_counts?.[archiveView.value]
+      ?? SECTION_KEYS.reduce((total, key) => total + sectionPages.value[key].total, 0);
     chatListStats.value = normalizeChatListStats(payload.stats);
     viewCounts.value = payload.view_counts ?? null;
     chatListIdleRevision.value = payload.idle_revision ?? null;
