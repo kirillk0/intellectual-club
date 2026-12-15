@@ -7,8 +7,10 @@
     />
     <button
       type="button" class="search-icon-button chat-search-order" :class="{ active: ordered }"
-      :aria-pressed="ordered" :title="orderedHint" @click="ordered = !ordered"
-    >{{ t('Words in order') }}</button>
+      :aria-label="t('Words in order')" :aria-pressed="ordered" :title="orderedHint" @click="ordered = !ordered"
+    >
+      <SvgIcon name="quote" size="18" />
+    </button>
     <SearchClearButton v-if="term" @click="term = ''" />
     <slot />
   </div>
@@ -16,6 +18,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
+import SvgIcon from '@/components/icons/SvgIcon.vue';
 import SearchClearButton from '@/components/SearchClearButton.vue';
 import { translate as t } from '@/i18n';
 
@@ -32,5 +35,4 @@ function submit(event: KeyboardEvent) {
 <style scoped>
 .chat-search-field { display: flex; align-items: center; gap: 8px; }
 .chat-search-field input { flex: 1; min-width: 0; }
-.chat-search-order { width: auto; padding: 0 8px; white-space: nowrap; font-size: 0.84rem; }
 </style>

@@ -84,7 +84,9 @@ describe('search within a chat', () => {
     expect(wrapper.text()).toContain('Введите слово хотя бы из трёх букв или цифр.');
     expect(wrapper.text()).not.toContain('No matches found.');
     const toggle = wrapper.get('.chat-search-order');
-    expect(toggle.text()).toBe('Слова подряд');
+    expect(toggle.text()).toBe('');
+    expect(toggle.find('svg').exists()).toBe(true);
+    expect(toggle.attributes('aria-label')).toBe('Слова подряд');
     expect(toggle.attributes('aria-pressed')).toBe('false');
     await toggle.trigger('click');
     expect(wrapper.emitted('update:branchSearchOrdered')).toEqual([[true]]);
