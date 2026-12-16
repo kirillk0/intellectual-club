@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 
 const pdfMocks = vi.hoisted(() => ({
   getDocument: vi.fn(),
-  workerOptions: { workerSrc: '' },
+  workerOptions: { workerSrc: '', rendererSrc: '' },
   textLayerInstances: [] as Array<{
     container: HTMLElement;
     viewport: { scale: number };
@@ -14,6 +14,10 @@ const pdfMocks = vi.hoisted(() => ({
 
 vi.mock('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url&no-inline', () => ({
   default: '/js/chunks/pdf.worker-test.js',
+}));
+
+vi.mock('pdfjs-dist/legacy/build/pdf.renderer.min.mjs?url&no-inline', () => ({
+  default: '/js/chunks/pdf.renderer-test.js',
 }));
 
 vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => {
@@ -83,6 +87,17 @@ function createMockPdfDocument(pageDims: Array<{ width: number; height: number }
   return { loadingTask, pageMocks, destroy };
 }
 
+function mockVisibility() {
+  let notify!: (entries: Partial<IntersectionObserverEntry>[]) => void;
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(callback: typeof notify) { notify = callback; }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+  return (entries: Partial<IntersectionObserverEntry>[]) => notify(entries);
+}
+
 function dispatchTouch(element: EventTarget, type: string, points: Array<{ clientX: number; clientY: number }>) {
   const event = new Event(type, { bubbles: true, cancelable: true });
   Object.defineProperty(event, 'touches', { value: points });
@@ -100,10 +115,12 @@ describe('PdfPreview', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
-  it('configures the lazy worker URL, renders pages with a selectable text layer, and destroys on unmount', async () => {
+  it('configures both lazy workers, renders selectable pages, and destroys on unmount', async () => {
     const { loadingTask, pageMocks, destroy } = createMockPdfDocument([
       { width: 600, height: 800 },
       { width: 600, height: 800 },
@@ -117,9 +134,11 @@ describe('PdfPreview', () => {
     await flushPromises();
 
     expect(pdfMocks.workerOptions.workerSrc).toBe('/assets/js/chunks/pdf.worker-test.js');
+    expect(pdfMocks.workerOptions.rendererSrc).toBe('/assets/js/chunks/pdf.renderer-test.js');
     expect(pdfMocks.getDocument).toHaveBeenCalledWith({
       url: '/api/bff/files/1',
       withCredentials: true,
+      enableHWA: true,
       cMapUrl: '/assets/pdfjs/test-version/cmaps/',
       standardFontDataUrl: '/assets/pdfjs/test-version/standard_fonts/',
       wasmUrl: '/assets/pdfjs/test-version/wasm/',
@@ -171,15 +190,139 @@ describe('PdfPreview', () => {
     }
   });
 
+  it('releases offscreen text after a cross-page selection ends and restores it without repainting', async () => {
+    const notifyVisible = mockVisibility();
+    const { loadingTask, pageMocks } = createMockPdfDocument(Array(3).fill({ width: 400, height: 500 }));
+    pdfMocks.getDocument.mockReturnValue(loadingTask);
+    const wrapper = mount(PdfPreview, {
+      attachTo: document.body,
+      props: { url: '/doc.pdf', title: 'doc.pdf' },
+      global: { stubs: { SvgIcon: true } },
+    });
+    const selection = document.getSelection()!;
+    try {
+      await flushPromises();
+      const pages = wrapper.findAll('.pdf-preview__page').map(({ element }) => element);
+      const setVisible = async (...visible: number[]) => {
+        notifyVisible(pages.map((target, i) => ({ target, isIntersecting: visible.includes(i + 1) })));
+        await flushPromises();
+      };
+      await setVisible(1, 2);
+      const [first, second] = wrapper.findAll('.textLayer span').map(({ element }) => element.firstChild!);
+      selection.setBaseAndExtent(first, 4, second, 2);
+      const selectedText = selection.toString();
+      await setVisible(3);
+      expect(selection.toString()).toBe(selectedText);
+      expect(selection.anchorNode).toBe(first);
+      expect(selection.focusNode).toBe(second);
+
+      selection.removeAllRanges();
+      document.dispatchEvent(new Event('selectionchange'));
+      expect(pages.map(page => page.querySelectorAll('.textLayer span').length)).toEqual([0, 0, 1]);
+      await setVisible(1);
+      expect(pages.map(page => page.querySelectorAll('.textLayer span').length)).toEqual([1, 0, 0]);
+      expect(pageMocks[0].render).toHaveBeenCalledTimes(1);
+    } finally {
+      selection.removeAllRanges();
+      wrapper.unmount();
+    }
+  });
+
+  it('paints pages during scrolling and builds selectable text only where the scroll settles', async () => {
+    const notifyVisible = mockVisibility();
+    const { loadingTask, pageMocks } = createMockPdfDocument(Array(3).fill({ width: 400, height: 500 }));
+    pdfMocks.getDocument.mockReturnValue(loadingTask);
+    const wrapper = mount(PdfPreview, {
+      props: { url: '/doc.pdf', title: 'doc.pdf' },
+      global: { stubs: { SvgIcon: true } },
+    });
+    try {
+      await flushPromises();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const viewport = wrapper.get('.pdf-preview__viewport');
+      const pages = wrapper.findAll('.pdf-preview__page');
+      for (const index of [1, 2]) {
+        await viewport.trigger('scroll');
+        notifyVisible(pages.map(({ element }, i) => ({ target: element, isIntersecting: i === index })));
+        await flushPromises();
+        await vi.advanceTimersByTimeAsync(70);
+        expect(pageMocks[index].render).toHaveBeenCalledTimes(1);
+        expect(pageMocks[index].getTextContent).not.toHaveBeenCalled();
+      }
+
+      await vi.runAllTimersAsync();
+      expect(pageMocks[1].getTextContent).not.toHaveBeenCalled();
+      expect(pages[2].get('.textLayer span').text()).toBe('Selectable PDF text');
+      expect(pageMocks[2].render).toHaveBeenCalledTimes(1);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('lets the browser scroll freely and restores wheel zoom on scroll end, Control or idle', async () => {
+    const { loadingTask } = createMockPdfDocument([{ width: 400, height: 500 }]);
+    pdfMocks.getDocument.mockReturnValue(loadingTask);
+    const wrapper = mount(PdfPreview, {
+      props: { url: '/doc.pdf', title: 'doc.pdf' },
+      global: { stubs: { SvgIcon: true } },
+    });
+    try {
+      await flushPromises();
+      vi.useFakeTimers();
+      const viewport = wrapper.get('.pdf-preview__viewport').element as HTMLElement;
+      const wheel = (ctrlKey: boolean) => {
+        const event = new WheelEvent('wheel', { ctrlKey, cancelable: true, deltaY: -1 });
+        viewport.dispatchEvent(event);
+        return event.defaultPrevented;
+      };
+      const remove = vi.spyOn(viewport, 'removeEventListener');
+      expect(wheel(false)).toBe(false);
+      expect(remove).toHaveBeenCalledWith('wheel', expect.any(Function));
+      viewport.dispatchEvent(new Event('scrollend'));
+      expect(wheel(true)).toBe(true);
+      expect(Number(viewport.style.getPropertyValue('--pdf-zoom'))).toBeGreaterThan(1);
+
+      expect(wheel(false)).toBe(false);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true }));
+      expect(wheel(true)).toBe(true);
+
+      expect(wheel(false)).toBe(false);
+      await vi.runAllTimersAsync();
+      expect(wheel(true)).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('discards late text extraction when the page has left the render window', async () => {
+    const notifyVisible = mockVisibility();
+    const { loadingTask, pageMocks } = createMockPdfDocument(Array(2).fill({ width: 400, height: 500 }));
+    let finish!: () => void;
+    pageMocks[0].getTextContent.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    pdfMocks.getDocument.mockReturnValue(loadingTask);
+    const wrapper = mount(PdfPreview, {
+      props: { url: '/doc.pdf', title: 'doc.pdf' },
+      global: { stubs: { SvgIcon: true } },
+    });
+    try {
+      await flushPromises();
+      const [first, second] = wrapper.findAll('.pdf-preview__page');
+      notifyVisible([
+        { target: first.element, isIntersecting: false },
+        { target: second.element, isIntersecting: true },
+      ]);
+      finish();
+      await flushPromises();
+      expect(first.find('.textLayer span').exists()).toBe(false);
+      expect(second.get('.textLayer span').text()).toBe('Selectable PDF text');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it('waits for the first bitmap when visibility changes during the initial render', async () => {
     const { loadingTask, pageMocks } = createMockPdfDocument([{ width: 400, height: 500 }]);
-    let notifyVisible!: (entries: Partial<IntersectionObserverEntry>[]) => void;
-    vi.stubGlobal('IntersectionObserver', class {
-      constructor(callback: typeof notifyVisible) { notifyVisible = callback; }
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    });
+    const notifyVisible = mockVisibility();
     let finish!: () => void;
     const pending = new Promise<void>(resolve => { finish = resolve; });
     const cancel = vi.fn();
@@ -201,7 +344,6 @@ describe('PdfPreview', () => {
       expect(wrapper.emitted('ready')).toHaveLength(1);
     } finally {
       wrapper.unmount();
-      vi.unstubAllGlobals();
     }
   });
 

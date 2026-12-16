@@ -166,6 +166,7 @@ export default defineConfig(({ mode }) => {
             if (assetInfo.name?.endsWith('.css')) return 'css/spa.css';
             if (assetInfo.name === 'temml.min.js') return '[name][extname]';
             if (assetInfo.name === 'pdf.worker.min.mjs') return 'js/chunks/pdf.worker-[hash].js';
+            if (assetInfo.name === 'pdf.renderer.min.mjs') return 'js/chunks/pdf.renderer-[hash].js';
             return 'assets/[name][extname]';
           },
         },

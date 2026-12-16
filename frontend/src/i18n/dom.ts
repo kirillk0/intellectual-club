@@ -110,7 +110,11 @@ const walk = (root: Node) => {
     if (root.closest(ignoredTextSelector)) return;
   }
 
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode: (node) => node instanceof Element && node.hasAttribute('data-i18n-ignore')
+      ? NodeFilter.FILTER_REJECT
+      : NodeFilter.FILTER_ACCEPT,
+  });
   let node: Node | null = walker.nextNode();
 
   while (node) {
@@ -151,7 +155,8 @@ export const installDomTranslations = (root: HTMLElement) => {
 
   observer?.disconnect();
   observer = new MutationObserver((mutations) => {
-    if (mutations.some((mutation) => mutation.type === 'childList' || mutation.type === 'attributes')) {
+    // Text layers and editors populate ignored subtrees without changing the UI around them.
+    if (mutations.some(({ target }) => !(target instanceof Element && target.closest('[data-i18n-ignore]')))) {
       scheduleWalk(translationRoot);
     }
   });

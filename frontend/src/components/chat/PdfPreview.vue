@@ -60,6 +60,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, type CSSProperties } from 'vue';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url&no-inline';
+import pdfRendererUrl from 'pdfjs-dist/legacy/build/pdf.renderer.min.mjs?url&no-inline';
 
 import SvgIcon from '@/components/icons/SvgIcon.vue';
 import { translate } from '@/i18n';
@@ -93,6 +94,7 @@ const MAX_RENDERED_CANVASES = 12;
 const SCALE_RERENDER_THRESHOLD = 0.02;
 const RESIZE_RERENDER_DEBOUNCE_MS = 100;
 const WHEEL_RERENDER_DEBOUNCE_MS = 110;
+const SCROLL_IDLE_MS = 100;
 const IOS_GESTURE_EVENTS = ['gesturestart', 'gesturechange', 'gestureend'] as const;
 const NON_PASSIVE_EVENT_OPTIONS: AddEventListenerOptions = { passive: false };
 
@@ -105,6 +107,9 @@ function resolvePdfWorkerSrc(rawUrl: string): string {
 
 if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
   pdfjsLib.GlobalWorkerOptions.workerSrc = resolvePdfWorkerSrc(pdfWorkerUrl);
+}
+if (!pdfjsLib.GlobalWorkerOptions.rendererSrc) {
+  pdfjsLib.GlobalWorkerOptions.rendererSrc = resolvePdfWorkerSrc(pdfRendererUrl);
 }
 
 const scrollEl = ref<HTMLElement | null>(null);
@@ -124,6 +129,7 @@ let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
 let intersectionObserver: IntersectionObserver | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let rerenderTimer: number | null = null;
+let scrollIdleTimer: number | null = null;
 
 const pageElements = new Map<number, HTMLElement>();
 const canvasElements = new Map<number, HTMLCanvasElement>();
@@ -241,6 +247,19 @@ function touchCanvasCache(pageNumber: number): void {
   }
 }
 
+function releaseOffscreenTextLayers(selection: Selection | null): void {
+  // Loading a new embedded font can force layout of every text span, even far offscreen.
+  const range = selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : null;
+  for (const [pageNumber, layer] of renderedTextLayers) {
+    if (visiblePages.has(pageNumber)) continue;
+    const container = textLayerElements.get(pageNumber);
+    if (container && range?.intersectsNode(container)) continue;
+    layer.cancel();
+    renderedTextLayers.delete(pageNumber);
+    container?.replaceChildren();
+  }
+}
+
 async function ensureTextLayer(
   pageNumber: number,
   pdfPage: pdfjsLib.PDFPageProxy,
@@ -255,13 +274,16 @@ async function ensureTextLayer(
   const inFlight = textLayerPromises.get(pageNumber);
   if (inFlight) return inFlight;
 
+  // Keep selection drags working across pages, but defer new DOM during ordinary scrolling.
+  if (scrollIdleTimer !== null && document.getSelection()?.isCollapsed) return;
+
   const container = textLayerElements.get(pageNumber);
   if (!container) return;
 
   const promise = (async () => {
     try {
       const textContent = await pdfPage.getTextContent();
-      if (disposed) return;
+      if (disposed || !visiblePages.has(pageNumber)) return;
       const currentContainer = textLayerElements.get(pageNumber);
       if (!currentContainer) return;
 
@@ -413,7 +435,8 @@ function setZoom(value: number): void {
 
 function commitZoom(nextZoom: number, clientX?: number, clientY?: number, rerenderDelayMs = 0): void {
   const anchor = captureAnchor(clientX, clientY);
-  setZoom(nextZoom <= MIN_ZOOM + SNAP_TO_ONE_DELTA ? MIN_ZOOM : roundCssNumber(nextZoom));
+  const snapToFit = nextZoom < zoom.value && nextZoom <= MIN_ZOOM + SNAP_TO_ONE_DELTA;
+  setZoom(snapToFit ? MIN_ZOOM : roundCssNumber(nextZoom));
   restoreAnchor(anchor);
   if (rerenderDelayMs > 0) scheduleRerender(rerenderDelayMs);
   else renderVisiblePages();
@@ -506,6 +529,7 @@ function handleTouchCancel(): void {
 function containTextSelection(): void {
   const view = scrollEl.value;
   const selection = document.getSelection();
+  releaseOffscreenTextLayers(selection);
   if (!view || !selection?.rangeCount || selection.isCollapsed) return;
   const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
   if (!anchorNode || !focusNode || view.contains(anchorNode) === view.contains(focusNode)) return;
@@ -527,8 +551,31 @@ function handleGesture(event: Event): void {
   if (event.cancelable) event.preventDefault();
 }
 
+function enableWheelZoom(): void {
+  scrollEl.value?.addEventListener('wheel', handleWheel, NON_PASSIVE_EVENT_OPTIONS);
+}
+
+function handleKeyDown(event: KeyboardEvent): void {
+  if (event.key === 'Control') enableWheelZoom();
+}
+
+function handleScroll(): void {
+  if (scrollIdleTimer !== null) window.clearTimeout(scrollIdleTimer);
+  scrollIdleTimer = window.setTimeout(() => {
+    scrollIdleTimer = null;
+    enableWheelZoom();
+    if (rerenderTimer === null) renderVisiblePages();
+  }, SCROLL_IDLE_MS);
+}
+
 function handleWheel(event: WheelEvent): void {
-  if (!event.ctrlKey) return;
+  if (!event.ctrlKey) {
+    // Let the compositor handle the rest of the gesture without waiting for JavaScript.
+    // Re-arm even at the document edge, where no scroll event will follow.
+    scrollEl.value?.removeEventListener('wheel', handleWheel);
+    handleScroll();
+    return;
+  }
   if (event.cancelable) event.preventDefault();
   const factor = Math.exp(-event.deltaY * 0.01);
   commitZoom(zoom.value * factor, event.clientX, event.clientY, WHEEL_RERENDER_DEBOUNCE_MS);
@@ -563,6 +610,7 @@ function setupObservers(): void {
           if (entry.isIntersecting) visiblePages.add(pageNum);
           else visiblePages.delete(pageNum);
         }
+        releaseOffscreenTextLayers(document.getSelection());
         renderVisiblePages();
       },
       { root: scroller, rootMargin: '400px 0px' }
@@ -590,6 +638,7 @@ async function loadDocument(): Promise<void> {
     loadingTask = pdfjsLib.getDocument({
       url: props.url,
       withCredentials: true,
+      enableHWA: true,
       cMapUrl: resources + 'cmaps/',
       standardFontDataUrl: resources + 'standard_fonts/',
       wasmUrl: resources + 'wasm/',
@@ -654,7 +703,10 @@ onMounted(() => {
     scroller.addEventListener('touchmove', handleTouchMove, NON_PASSIVE_EVENT_OPTIONS);
     scroller.addEventListener('touchend', handleTouchEnd, NON_PASSIVE_EVENT_OPTIONS);
     scroller.addEventListener('touchcancel', handleTouchCancel, NON_PASSIVE_EVENT_OPTIONS);
-    scroller.addEventListener('wheel', handleWheel, NON_PASSIVE_EVENT_OPTIONS);
+    scroller.addEventListener('scroll', handleScroll, { passive: true });
+    scroller.addEventListener('scrollend', enableWheelZoom);
+    window.addEventListener('keydown', handleKeyDown);
+    enableWheelZoom();
     for (const eventName of IOS_GESTURE_EVENTS) {
       scroller.addEventListener(eventName, handleGesture, NON_PASSIVE_EVENT_OPTIONS);
     }
@@ -665,6 +717,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('selectionchange', containTextSelection);
+  window.removeEventListener('keydown', handleKeyDown);
+  if (scrollIdleTimer !== null) window.clearTimeout(scrollIdleTimer);
   disposed = true;
   if (rerenderTimer !== null) {
     window.clearTimeout(rerenderTimer);
@@ -677,7 +731,9 @@ onBeforeUnmount(() => {
     scroller.removeEventListener('touchmove', handleTouchMove, NON_PASSIVE_EVENT_OPTIONS);
     scroller.removeEventListener('touchend', handleTouchEnd, NON_PASSIVE_EVENT_OPTIONS);
     scroller.removeEventListener('touchcancel', handleTouchCancel, NON_PASSIVE_EVENT_OPTIONS);
-    scroller.removeEventListener('wheel', handleWheel, NON_PASSIVE_EVENT_OPTIONS);
+    scroller.removeEventListener('scroll', handleScroll);
+    scroller.removeEventListener('scrollend', enableWheelZoom);
+    scroller.removeEventListener('wheel', handleWheel);
     for (const eventName of IOS_GESTURE_EVENTS) {
       scroller.removeEventListener(eventName, handleGesture, NON_PASSIVE_EVENT_OPTIONS);
     }
