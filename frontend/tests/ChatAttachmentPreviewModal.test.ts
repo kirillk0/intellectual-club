@@ -126,6 +126,22 @@ describe('ChatAttachmentPreviewModal', () => {
     expect(wrapper.text()).not.toContain('This browser cannot preview this file.');
   });
 
+  it('keeps the DOCX viewer in layout while loading and reveals it when ready', async () => {
+    const wrapper = mountPreview('docx', '', '/document', { file: new File(['word'], 'document.docx') });
+    wrappers.push(wrapper);
+    await flushPromises();
+
+    const docx = wrapper.getComponent({ name: 'DocxPreview' });
+    const viewer = docx.element as HTMLElement;
+    expect(viewer.style.display).not.toBe('none');
+    expect(viewer.style.visibility).toBe('hidden');
+
+    docx.vm.$emit('ready');
+    await wrapper.vm.$nextTick();
+    expect(docx.isVisible()).toBe(true);
+    expect(wrapper.find('[role="status"]').exists()).toBe(false);
+  });
+
   it('shows a download fallback on office render errors and resets when switching files', async () => {
     const wrapper = mountPreview('docx');
     wrappers.push(wrapper);

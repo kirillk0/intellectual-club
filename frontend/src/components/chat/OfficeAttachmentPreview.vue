@@ -1,13 +1,16 @@
 <template>
-  <div :aria-busy="state === 'loading'">
-    <p v-if="state === 'loading'" class="muted" role="status">{{ translate('Loading attachment…') }}</p>
+  <div class="office-attachment-preview" :aria-busy="state === 'loading'">
+    <p v-if="state === 'loading'" class="office-attachment-preview__loading muted" role="status">
+      {{ translate('Loading attachment…') }}
+    </p>
     <p v-if="state === 'error'" class="muted" role="status">
       {{ translate('This browser cannot preview this file. Download it to open it in another application.') }}
     </p>
+    <!-- WebKit can apply page zoom twice if the DOCX iframe loads with display: none. -->
     <component
       :is="kind === 'docx' ? DocxPreview : XlsxPreview"
       v-else
-      v-show="state === 'ready'"
+      :style="{ visibility: state === 'loading' ? 'hidden' : undefined }"
       :file="file"
       :title="title"
       @ready="state = 'ready'"
@@ -33,3 +36,13 @@ onErrorCaptured(() => {
   return false;
 });
 </script>
+
+<style scoped>
+.office-attachment-preview {
+  position: relative;
+}
+
+.office-attachment-preview__loading {
+  position: absolute;
+}
+</style>
