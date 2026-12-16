@@ -348,6 +348,38 @@ describe('ChatAttachmentPreviewModal', () => {
     expect(wrapper.emitted('next')).toHaveLength(2);
   });
 
+  it('reuses image bounds during pinch and pan, and updates them on resize mid-gesture', async () => {
+    const wrapper = mountPreview('image');
+    wrappers.push(wrapper);
+    const wrap = wrapper.get('.attachment-preview-image-wrap').element as HTMLElement;
+    const img = wrapper.get('.attachment-preview-image').element as HTMLElement;
+    mockElementBox(wrap, { width: 400, height: 300 });
+    mockElementBox(img, { width: 400, height: 300 });
+
+    const pinch = (radius: number) => [
+      { clientX: 200 - radius, clientY: 150 },
+      { clientX: 200 + radius, clientY: 150 },
+    ];
+    dispatchTouch(wrap, 'touchstart', pinch(50));
+    dispatchTouch(wrap, 'touchmove', pinch(80));
+    dispatchTouch(wrap, 'touchmove', pinch(100));
+    dispatchTouch(wrap, 'touchend', [{ clientX: 100, clientY: 150 }]);
+    dispatchTouch(wrap, 'touchmove', [{ clientX: 200, clientY: 150 }]);
+    dispatchTouch(wrap, 'touchmove', [{ clientX: 350, clientY: 150 }]);
+    await wrapper.vm.$nextTick();
+    expect(img.style.transform).toBe('translate(200px, 0px) scale(2)');
+    expect(wrap.getBoundingClientRect).toHaveBeenCalledTimes(1);
+
+    mockElementBox(wrap, { width: 600, height: 300 });
+    window.dispatchEvent(new Event('resize'));
+    await wrapper.vm.$nextTick();
+    expect(img.style.transform).toBe('translate(100px, 0px) scale(2)');
+    dispatchTouch(wrap, 'touchmove', [{ clientX: 400, clientY: 150 }]);
+    await wrapper.vm.$nextTick();
+    expect(img.style.transform).toBe('translate(100px, 0px) scale(2)');
+    dispatchTouch(wrap, 'touchend', []);
+  });
+
   it('prevents iOS gesture events on image preview and suppresses click right after pinch back to 1x', async () => {
     const wrapper = mountPreview('image', '', '/photo-1.png', { canNavigate: true });
     wrappers.push(wrapper);

@@ -144,7 +144,6 @@
           ref="imageEl"
           class="attachment-preview-image"
           :class="{ 'attachment-preview-image--interactive': canNavigate && !imageZoom.isZoomed.value }"
-          :style="imageZoom.contentStyle.value"
           :src="url"
           :alt="title"
           @click="handleImageClick"

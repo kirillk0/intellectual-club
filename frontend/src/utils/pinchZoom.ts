@@ -1,4 +1,4 @@
-import { computed, onScopeDispose, ref, watch, type CSSProperties, type Ref } from 'vue';
+import { computed, onScopeDispose, ref, watch, watchEffect, type Ref } from 'vue';
 
 const IOS_GESTURE_EVENTS = ['gesturestart', 'gesturechange', 'gestureend'] as const;
 const NON_PASSIVE_EVENT_OPTIONS: AddEventListenerOptions = { passive: false };
@@ -86,23 +86,16 @@ export function usePanPinchZoom(
 
   const isZoomed = computed(() => scale.value > 1 + SCALE_ONE_EPSILON);
 
-  const contentStyle = computed<CSSProperties>(() => {
-    if (!isZoomed.value && translateX.value === 0 && translateY.value === 0) {
-      return {};
-    }
-
-    return {
-      transform: `translate(${roundCssNumber(translateX.value)}px, ${roundCssNumber(translateY.value)}px) scale(${roundCssNumber(scale.value)})`,
-      transformOrigin: 'center center',
-    };
+  // Update just the image without rendering the entire modal on every move.
+  watchEffect(() => {
+    const content = contentRef.value;
+    if (!content) return;
+    content.style.transform = isZoomed.value
+      ? `translate(${roundCssNumber(translateX.value)}px, ${roundCssNumber(translateY.value)}px) scale(${roundCssNumber(scale.value)})`
+      : '';
   });
 
-  function readContainerAndContentSize(): {
-    wrapWidth: number;
-    wrapHeight: number;
-    baseWidth: number;
-    baseHeight: number;
-  } | null {
+  function measureGeometry() {
     const container = containerRef.value;
     const content = contentRef.value;
     if (!container || !content) return null;
@@ -111,20 +104,30 @@ export function usePanPinchZoom(
     const wrapWidth = container.clientWidth || containerRect.width;
     const wrapHeight = container.clientHeight || containerRect.height;
 
-    const currentScale = Math.max(scale.value, 1);
-    const contentRect = content.getBoundingClientRect();
-    const baseWidth = content.offsetWidth || content.clientWidth || contentRect.width / currentScale;
-    const baseHeight = content.offsetHeight || content.clientHeight || contentRect.height / currentScale;
+    const baseWidth = content.offsetWidth || content.clientWidth;
+    const baseHeight = content.offsetHeight || content.clientHeight;
 
     if (wrapWidth <= 0 || wrapHeight <= 0 || baseWidth <= 0 || baseHeight <= 0) {
       return null;
     }
 
-    return { wrapWidth, wrapHeight, baseWidth, baseHeight };
+    return {
+      wrapWidth, wrapHeight, baseWidth, baseHeight,
+      centerX: containerRect.left + containerRect.width / 2,
+      centerY: containerRect.top + containerRect.height / 2,
+    };
+  }
+
+  // Keep the untransformed bounds for the gesture, unless the viewport or image resizes.
+  let geometry: ReturnType<typeof measureGeometry> = null;
+
+  function getGeometry() {
+    geometry ??= measureGeometry();
+    return geometry;
   }
 
   function clampTranslation(nextX: number, nextY: number, nextScale: number): { x: number; y: number } {
-    const sizes = readContainerAndContentSize();
+    const sizes = getGeometry();
     if (!sizes) return { x: 0, y: 0 };
 
     const maxX = Math.max(0, (sizes.baseWidth * nextScale - sizes.wrapWidth) / 2);
@@ -136,6 +139,7 @@ export function usePanPinchZoom(
   }
 
   function clampToBounds(): void {
+    geometry = null;
     if (scale.value <= 1 + SCALE_ONE_EPSILON) {
       scale.value = 1;
       translateX.value = 0;
@@ -149,6 +153,7 @@ export function usePanPinchZoom(
   }
 
   function reset(): void {
+    geometry = null;
     scale.value = 1;
     translateX.value = 0;
     translateY.value = 0;
@@ -163,18 +168,17 @@ export function usePanPinchZoom(
   }
 
   function startPinch(first: Touch, second: Touch): void {
-    const container = containerRef.value;
-    if (!container) return;
+    const bounds = getGeometry();
+    if (!bounds) return;
 
-    const rect = container.getBoundingClientRect();
     const mid = getTouchMidpoint(first, second);
     mode = 'pinch';
     pinchStartDistance = Math.max(getTouchDistance(first, second), 1);
     pinchStartScale = scale.value;
     pinchStartX = translateX.value;
     pinchStartY = translateY.value;
-    pinchStartMidX = mid.x - (rect.left + rect.width / 2);
-    pinchStartMidY = mid.y - (rect.top + rect.height / 2);
+    pinchStartMidX = mid.x - bounds.centerX;
+    pinchStartMidY = mid.y - bounds.centerY;
   }
 
   function startPan(touch: Touch): void {
@@ -186,6 +190,7 @@ export function usePanPinchZoom(
   }
 
   function onTouchStart(event: TouchEvent): void {
+    if (mode === 'idle') geometry = null;
     if (event.touches.length >= 2) {
       preventIfCancelable(event);
       movedDuringGesture = true;
@@ -229,13 +234,12 @@ export function usePanPinchZoom(
         return;
       }
 
-      const container = containerRef.value;
-      if (!container) return;
+      const bounds = getGeometry();
+      if (!bounds) return;
 
-      const rect = container.getBoundingClientRect();
       const mid = getTouchMidpoint(first, second);
-      const midX = mid.x - (rect.left + rect.width / 2);
-      const midY = mid.y - (rect.top + rect.height / 2);
+      const midX = mid.x - bounds.centerX;
+      const midY = mid.y - bounds.centerY;
       const ratio = nextScale / pinchStartScale;
       const rawX = midX - (pinchStartMidX - pinchStartX) * ratio;
       const rawY = midY - (pinchStartMidY - pinchStartY) * ratio;
@@ -312,6 +316,7 @@ export function usePanPinchZoom(
   watch(
     [containerRef, contentRef],
     ([container, content], _previous, onCleanup) => {
+      geometry = null;
       if (!container) return;
 
       container.addEventListener('touchstart', onTouchStart, NON_PASSIVE_EVENT_OPTIONS);
@@ -352,7 +357,6 @@ export function usePanPinchZoom(
     translateX,
     translateY,
     isZoomed,
-    contentStyle,
     clampToBounds,
     reset,
     shouldIgnoreClick,

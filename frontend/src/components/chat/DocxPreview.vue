@@ -19,7 +19,12 @@ const emit = defineEmits<{ ready: []; error: [] }>();
 const frame = ref<HTMLIFrameElement | null>(null);
 const frameDocument = `<!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">
-<style>body { margin: 0; }</style></head><body></body></html>`;
+<style>
+  html { overscroll-behavior: contain; }
+  body { margin: 0; background: gray; }
+  /* Keep the left edge reachable when a page is wider than the viewport. */
+  body .docx-wrapper { padding-inline: 0; align-items: safe center; }
+</style></head><body></body></html>`;
 
 // The default factory creates elements in the application document, even when
 // the target container is in a different frame. Create them under its CSP instead.
@@ -77,16 +82,7 @@ async function render() {
 .docx-preview {
   display: block;
   width: 100%;
-  height: min(70vh, 720px);
-  box-sizing: border-box;
-  border: 1px solid var(--color-border-strong);
-  border-radius: 12px;
-  background: white;
-}
-
-.attachment-preview-content--fullscreen .docx-preview {
-  height: 100dvh;
+  height: 100%;
   border: 0;
-  border-radius: 0;
 }
 </style>
