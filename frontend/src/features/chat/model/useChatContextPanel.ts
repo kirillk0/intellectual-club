@@ -19,6 +19,7 @@ import type { PromptBinding, PromptBlock } from '@/features/chat/model/chatViewM
 type Params = {
   chatId: ComputedRef<number>;
   branch: Ref<ChatBranchMessage[]>;
+  revealMessage: (id: number) => void;
   readOnly: ComputedRef<boolean>;
   promptSources: Ref<{
     bot: PromptBinding[];
@@ -344,11 +345,16 @@ export function useChatContextPanel(params: Params) {
 
   const chatWindowRef = ref<HTMLElement | null>(null);
 
-  const handleBranchItemClick = (id?: number | null) => {
+  const handleBranchItemClick = async (id?: number | null) => {
     if (!id) return;
+    const mounted = messageRefs.has(id);
+    if (!mounted) {
+      params.revealMessage(id);
+      await nextTick();
+    }
     const el = messageRefs.get(id);
     if (!el) return;
-    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    el.scrollIntoView({ behavior: mounted ? 'smooth' : 'auto', block: 'start' });
     if (params.isMobile.value) {
       params.leftOpen.value = false;
     }
@@ -358,7 +364,7 @@ export function useChatContextPanel(params: Params) {
     if (!hit?.id) return;
 
     if (!inactive) {
-      handleBranchItemClick(hit.id);
+      await handleBranchItemClick(hit.id);
       return;
     }
 
@@ -376,7 +382,7 @@ export function useChatContextPanel(params: Params) {
       params.branch.value = payload.branch || [];
 
       await nextTick();
-      handleBranchItemClick(hit.id);
+      await handleBranchItemClick(hit.id);
       rerunBranchSearch();
     } catch (error) {
       console.error(error);
@@ -431,7 +437,7 @@ export function useChatContextPanel(params: Params) {
 
     await nextTick();
     await waitForAnimationFrame();
-    handleBranchItemClick(id);
+    await handleBranchItemClick(id);
     rerunBranchSearch();
     await clearFocusMessageQuery();
   };

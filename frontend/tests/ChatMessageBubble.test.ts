@@ -1,4 +1,5 @@
 import { mount } from '@vue/test-utils';
+import * as markdown from '@/utils/chatMarkdown';
 
 import ChatMessageBubble from '@/components/chat/ChatMessageBubble.vue';
 import { setPreferredLocale } from '@/i18n';
@@ -112,6 +113,7 @@ describe('ChatMessageBubble fork timeline', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     setPreferredLocale(null);
     document.body.innerHTML = '';
   });
@@ -391,13 +393,13 @@ describe('ChatMessageBubble fork timeline', () => {
     expect(summaryToggle.text()).toContain('Context summary prepared');
     expect(requestToggle.attributes('aria-expanded')).toBe('false');
     expect(summaryToggle.attributes('aria-expanded')).toBe('false');
-    expect(request.get('.message-expanded-body').attributes('style')).toContain('display: none');
-    expect(summary.get('.message-expanded-body').attributes('style')).toContain('display: none');
+    expect(request.find('.message-expanded-body').exists()).toBe(false);
+    expect(summary.find('.message-expanded-body').exists()).toBe(false);
 
     await requestToggle.trigger('click');
 
     expect(requestToggle.attributes('aria-expanded')).toBe('true');
-    expect(request.get('.message-expanded-body').attributes('style')).not.toContain('display: none');
+    expect(request.find('.message-expanded-body').exists()).toBe(true);
     expect(request.get('.message-content').text()).toContain('Internal request');
     expect(summaryToggle.attributes('aria-expanded')).toBe('false');
   });
@@ -442,11 +444,13 @@ describe('ChatMessageBubble fork timeline', () => {
     });
 
     expect(wrapper.find('.handoff-system-event__toggle').exists()).toBe(false);
-    expect(wrapper.get('.message-content').text()).toContain('Continue from this context');
+    expect(wrapper.get('.message-content [data-i18n-ignore]').text()).toContain('Continue from this context');
+    expect(wrapper.get('.message-actions').element.closest('[data-i18n-ignore]')).toBeNull();
     expect(wrapper.find('[aria-label="Branch from message 1"]').exists()).toBe(true);
   });
 
-  it('renders structured handoff history and message as localized collapsed sections', async () => {
+  it('defers Markdown and media until each localized handoff section is opened', async () => {
+    const render = vi.spyOn(markdown, 'renderChatMessageHtml');
     setPreferredLocale('ru');
 
     const message: ChatBranchMessage = {
@@ -546,16 +550,24 @@ describe('ChatMessageBubble fork timeline', () => {
     expect(sections[1]?.get('summary').text()).toBe('Сводка контекста');
     expect(sections[0]?.attributes('open')).toBeUndefined();
     expect(sections[1]?.attributes('open')).toBeUndefined();
-    expect(sections[0]?.text()).toContain('Ассистент');
-    expect(sections[0]?.text()).toContain('Archived context note');
-    expect(sections[0]?.text()).toContain('full_conversation.md');
-    expect(sections[1]?.text()).toContain('Transfer summary');
+    expect(render).not.toHaveBeenCalled();
+    expect(wrapper.find('.handoff-context__body').exists()).toBe(false);
     expect(wrapper.find('.message-answer-part').exists()).toBe(false);
 
-    await sections[0]?.get('summary').trigger('click');
+    await sections[0]!.get('summary').trigger('click');
+    await sections[0]!.trigger('toggle');
+    expect(sections[0]!.attributes('open')).toBe('');
+    expect(sections[0]!.text()).toContain('Ассистент');
+    expect(sections[0]!.text()).toContain('Archived context note');
+    expect(sections[0]!.text()).toContain('full_conversation.md');
+    expect(sections[1]!.text()).not.toContain('Transfer summary');
+    expect(render).toHaveBeenCalledTimes(2);
 
-    expect(sections[0]?.attributes('open')).toBe('');
-    expect(sections[1]?.attributes('open')).toBeUndefined();
+    await sections[1]!.get('summary').trigger('click');
+    await sections[1]!.trigger('toggle');
+    expect(sections[1]!.get('[data-i18n-ignore]').text()).toContain('Transfer summary');
+    expect(render).toHaveBeenCalledTimes(3);
+    wrapper.unmount();
   });
 
   it('keeps assistant checkpoints at their timeline positions with lazy text and inline archives', async () => {
@@ -596,23 +608,25 @@ describe('ChatMessageBubble fork timeline', () => {
     expect(checkpoints).toHaveLength(2);
     expect(timeline).toHaveLength(5);
     expect(timeline.map((entry) => entry.text())).toEqual([
-      expect.stringContaining('Before compaction'), expect.stringContaining('First history'),
-      expect.stringContaining('Between compactions'), expect.stringContaining('Second history'),
+      expect.stringContaining('Before compaction'), expect.stringContaining('History'),
+      expect.stringContaining('Between compactions'), expect.stringContaining('History'),
       expect.stringContaining('After compaction'),
     ]);
     expect(checkpoints.map((entry) => entry.attributes('data-step-sequence'))).toEqual(['1', '2']);
     expect(wrapper.findAll('.handoff-context__section')).toHaveLength(4);
     expect(wrapper.findAll('.handoff-context details[open]')).toHaveLength(0);
     expect(checkpoints[0]!.text()).not.toContain('Second history');
-    expect(checkpoints[0]!.text()).toContain('first-history.md');
-    expect(checkpoints[1]!.text()).toContain('second-summary.md');
+    expect(checkpoints[0]!.text()).not.toContain('First history');
+    expect(checkpoints[1]!.text()).not.toContain('second-summary.md');
     expect(wrapper.get('.message-expanded-body > .chat-media-list').text()).toContain('report.md');
     expect(wrapper.get('.message-expanded-body > .chat-media-list').text()).not.toContain('history.md');
     expect(wrapper.get('.message-expanded-body > .chat-media-list').text()).not.toContain('summary.md');
-    expect(wrapper.findAll('.chat-media-item')).toHaveLength(3);
+    expect(wrapper.findAll('.chat-media-item')).toHaveLength(1);
     expect(wrapper.emitted('content-open')).toBeUndefined();
 
     await checkpoints[0]!.get('summary').trigger('click');
+    await checkpoints[0]!.get('details').trigger('toggle');
+    expect(checkpoints[0]!.text()).toContain('first-history.md');
     expect(checkpoints[0]!.get('details').attributes('open')).toBe('');
     expect(checkpoints[1]!.get('details').attributes('open')).toBeUndefined();
     expect(wrapper.emitted('content-open')).toBeUndefined();
@@ -625,7 +639,7 @@ describe('ChatMessageBubble fork timeline', () => {
     wrapper.unmount();
   });
 
-  it('omits empty history sections and blank entries of migrated legacy checkpoints', () => {
+  it('omits empty history sections and blank entries of migrated legacy checkpoints', async () => {
     const item = (item_id: number, item_sequence: number, item_type: string) => ({
       step_id: 1, step_sequence: 1, item_id, item_sequence, item_type,
     });
@@ -648,12 +662,14 @@ describe('ChatMessageBubble fork timeline', () => {
     const wrapper = mount(ChatMessageBubble, { props: { index: 0, message } });
     expect(wrapper.findAll('.handoff-context').length).toBe(1);
     expect(wrapper.find('.handoff-context__history').exists()).toBe(false);
+    await wrapper.get('.handoff-context__message summary').trigger('click');
+    await wrapper.get('.handoff-context__message').trigger('toggle');
     expect(wrapper.get('.handoff-context__message').text()).toContain('Summary only');
     expect(wrapper.findAll('.handoff-context__entry').length).toBe(1);
     wrapper.unmount();
   });
 
-  it('keeps media-only checkpoint items visible without adding bottom attachments', () => {
+  it('keeps media-only checkpoint items visible without adding bottom attachments', async () => {
     const wrapper = mount(ChatMessageBubble, { props: {
       index: 0,
       message: { id: 29, role: 'assistant', status: 'generating', content: {
@@ -664,12 +680,14 @@ describe('ChatMessageBubble fork timeline', () => {
       } },
     } });
     expect(wrapper.get('.handoff-context__history').attributes('open')).toBeUndefined();
+    await wrapper.get('.handoff-context__history summary').trigger('click');
+    await wrapper.get('.handoff-context__history').trigger('toggle');
     expect(wrapper.get('.handoff-context__history').text()).toContain('archive.md');
     expect(wrapper.find('.message-expanded-body > .chat-media-list').exists()).toBe(false);
     wrapper.unmount();
   });
 
-  it('groups handoff items inline inside mixed messages without changing ordinary items', () => {
+  it('groups handoff items inline inside mixed messages without changing ordinary items', async () => {
     const message: ChatBranchMessage = {
       id: 25,
       role: 'user',
@@ -723,6 +741,9 @@ describe('ChatMessageBubble fork timeline', () => {
     expect(wrapper.get('.message-answer-part').text()).toContain('Ordinary content');
     expect(wrapper.get('.handoff-inline-event').attributes('open')).toBeUndefined();
     expect(wrapper.get('.handoff-inline-event > summary').text()).toBe('Compaction request');
+    expect(wrapper.find('.handoff-inline-event__content').exists()).toBe(false);
+    await wrapper.get('.handoff-inline-event > summary').trigger('click');
+    await wrapper.get('.handoff-inline-event').trigger('toggle');
     expect(wrapper.get('.handoff-inline-event__content').text()).toContain('Internal request');
   });
 

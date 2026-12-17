@@ -232,7 +232,7 @@
               >
                 <SvgIcon :name="itemIcon(entry.item.type)" size="14" class="working-item-icon" />
                 <span class="working-item-label working-item-preview-label">{{ itemTitle(entry.item.type) }}</span>
-                <span class="working-item-preview-text">
+                <span class="working-item-preview-text" data-i18n-ignore>
                   {{ compactItemPreview(entry.item) || translate('No data') }}
                 </span>
               </div>
@@ -257,6 +257,7 @@
                 <div
                   v-if="entry.item.type === 'reasoning' && itemText(entry.item).trim()"
                   class="working-item-body"
+                  data-i18n-ignore
                   v-html="renderHtml(itemText(entry.item))"
                 ></div>
 
@@ -294,6 +295,7 @@
                 <div
                   v-else-if="entry.item.type === 'error' && itemText(entry.item).trim()"
                   class="working-item-body"
+                  data-i18n-ignore
                   v-html="renderHtml(itemText(entry.item))"
                 ></div>
 

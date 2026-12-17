@@ -126,12 +126,18 @@ async function mountViewModel(path = '/chats/1', previousPath?: string, renderMe
     setup() {
       viewModel = useChatViewModel();
       return () => h('div', renderMessages
-        ? viewModel.branch.value.map((message, index) => h(ChatMessageBubble, { key: message.id, message, index }))
+        ? [
+            viewModel.messageWindow.start.value ? h('button', { ref: viewModel.messageWindow.setMarker }) : null,
+            ...viewModel.messageWindow.messages.value.map(({ msg, idx }) => h(ChatMessageBubble, {
+              key: msg.id, message: msg, index: idx,
+              registerRef: (el) => viewModel.setMessageRef(msg.id, el),
+            })),
+          ]
         : []);
     },
   });
 
-  activeWrapper = mount(Harness, { global: { plugins: [router] } });
+  activeWrapper = mount(Harness, { attachTo: document.body, global: { plugins: [router] } });
   return { viewModel, router, previousRoute };
 }
 
@@ -160,6 +166,76 @@ describe('useChatViewModel loading', () => {
     vi.unstubAllGlobals();
     HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     vi.useRealTimers();
+  });
+
+  const setupLongBranch = () => {
+    const state = chatState(1);
+    state.branch = Array.from({ length: 20 }, (_, index) => ({
+      id: index + 101, role: 'user', status: 'done',
+    }));
+    apiMocks.get.mockImplementation(async (path: string) => {
+      if (path.endsWith('/settings')) return chatSettings();
+      if (path === '/api/bff/chat-state/1') return state;
+    });
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+  };
+
+  it('mounts only the tail, prepends above a stable anchor and keeps revealed messages when appending', async () => {
+    setupLongBranch();
+    let fire!: () => void;
+    const disconnect = vi.fn();
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(notify: (entries: Partial<IntersectionObserverEntry>[]) => void) {
+        fire = () => notify([{ isIntersecting: true }]);
+      }
+      observe() {}
+      disconnect = disconnect;
+    });
+    const scroll = vi.fn();
+    vi.stubGlobal('scrollBy', scroll);
+    const { viewModel: vm } = await mountViewModel('/chats/1', undefined, true);
+    await flushPromises();
+    expect(vm.branch.value).toHaveLength(20);
+    const numbers = () => activeWrapper!.findAll('.message-number').map((node) => node.text());
+    expect(numbers()).toEqual(['#15', '#16', '#17', '#18', '#19', '#20']);
+    const anchor = activeWrapper!.get('.message').element;
+    vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValueOnce({ top: -100 } as DOMRect)
+      .mockReturnValueOnce({ top: 620 } as DOMRect);
+    fire();
+    await flushPromises();
+    expect(numbers()[0]).toBe('#9');
+    expect(scroll).toHaveBeenCalledWith(0, 720);
+    expect(disconnect).toHaveBeenCalled();
+    expect(activeWrapper!.findAll('.message')[6]!.element).toBe(anchor);
+    vm.branch.value.push({ id: 121, role: 'assistant', status: 'generating' });
+    await flushPromises();
+    expect(numbers()[0]).toBe('#9');
+    expect(numbers().at(-1)).toBe('#21');
+    window.dispatchEvent(new Event('beforeprint'));
+    await flushPromises();
+    expect(numbers()).toHaveLength(21);
+    window.dispatchEvent(new Event('afterprint'));
+    await flushPromises();
+    expect(numbers()).toHaveLength(13);
+    vm.branch.value = vm.branch.value.slice(0, 3);
+    await flushPromises();
+    expect(numbers()).toEqual(['#1', '#2', '#3']);
+  });
+
+  it('reveals a deferred message before scrolling from a deep link or a search hit', async () => {
+    setupLongBranch();
+    const scrolled: string[] = [];
+    HTMLElement.prototype.scrollIntoView = function () {
+      scrolled.push(this.querySelector('.message-number')?.textContent || '');
+    };
+    const { viewModel: vm, router } = await mountViewModel('/chats/1?focusMessage=108', undefined, true);
+    await vi.waitFor(() => expect(scrolled).toEqual(['#8']));
+    expect(router.currentRoute.value.query.focusMessage).toBeUndefined();
+    await vm.handleSearchResultClick({ id: 102, role: 'user', content: 'hit' }, false);
+    expect(scrolled).toEqual(['#8', '#2']);
+    await vm.handleBranchItemClick(101);
+    expect(scrolled).toEqual(['#8', '#2', '#1']);
+    expect(vm.messageWindow.start.value).toBe(0);
   });
 
   it('shows historical configuration labels in message metadata and search hits after deletion', async () => {

@@ -6,6 +6,7 @@ import { api, getApiErrorMessage, isHttpError } from '@/api/client';
 import { isChatReadStateConflict } from '@/features/chat/chatReadState';
 import { continueChatRecord } from '@/features/chat/chatAshApi';
 import { buildChatHtmlExport } from '@/features/chat/chatHtmlExport';
+import { useChatMessageWindow } from '@/features/chat/model/useChatMessageWindow';
 import { useChatContextPanel } from '@/features/chat/model/useChatContextPanel';
 import { useChatComposerRuntime } from '@/features/chat/model/useChatComposerRuntime';
 import { useChatHeaderControls } from '@/features/chat/model/useChatHeaderControls';
@@ -347,7 +348,9 @@ export function useChatViewModel() {
 
   usePageTitleOverride(chatDocumentTitle);
 
+  const messageWindow = useChatMessageWindow(branch, layer.active);
   const contextPanel = useChatContextPanel({
+    revealMessage: messageWindow.reveal,
     chatId,
     branch,
     readOnly: historyReadonly,
@@ -747,6 +750,7 @@ export function useChatViewModel() {
       });
       chatNote.value = payload.chat?.note || '';
       branch.value = payload.branch || [];
+      if (mode === 'initial') messageWindow.reset();
       forkContext.value = payload.fork_context || null;
       relations.value = payload.relations || emptyChatRelations();
       replaceQueuedMessages(payload.queued_messages || []);
@@ -1202,6 +1206,7 @@ export function useChatViewModel() {
     sharedReadonly,
     historyReadonly,
     forkContext,
+    messageWindow,
     branch,
     parentRelation,
     parentRelationBanner,

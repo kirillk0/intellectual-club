@@ -151,7 +151,7 @@
         <section class="card chat-window" :style="getChatWindowGridStyle()" :ref="chatWindowRefEl">
           <div class="message-list">
             <RouterLink
-              v-if="vm.parentRelationBanner"
+              v-if="!vm.messageWindow.start && vm.parentRelationBanner"
               class="chat-relation-banner chat-relation-banner--parent"
               :to="chatRoute(vm.parentRelationBanner.chat_id)"
               @click.capture="handleChatRouteClick($event, vm.parentRelationBanner.chat_id)"
@@ -161,8 +161,17 @@
               <ChatRelationToolLabel :name="vm.parentRelationBanner.parent_tool_name" />
             </RouterLink>
 
-            <ChatForkContext v-if="vm.forkContext" :context="vm.forkContext" />
-            <template v-for="(msg, idx) in vm.branch" :key="msg.id ?? idx">
+            <ChatForkContext v-if="!vm.messageWindow.start && vm.forkContext" :context="vm.forkContext" />
+            <button
+              v-if="vm.messageWindow.start"
+              :ref="vm.messageWindow.setMarker"
+              type="button"
+              class="link earlier-messages"
+              @click="vm.messageWindow.showEarlier"
+            >
+              {{ translate('Show earlier messages') }}
+            </button>
+            <template v-for="{ msg, idx } in vm.messageWindow.messages" :key="msg.id ?? idx">
               <ChatMessageBubble
                 :message="msg"
                 :index="idx"
@@ -1247,6 +1256,11 @@ onBeforeUnmount(() => {
   color: var(--color-text-muted);
   font-size: 0.84rem;
   overflow-wrap: anywhere;
+}
+
+.chat-page .earlier-messages {
+  display: block;
+  margin: 0 auto 12px;
 }
 
 .chat-page .branch-search {

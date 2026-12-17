@@ -91,7 +91,7 @@
           </div>
         </div>
 
-        <p v-if="preview(message)" class="queued-message__preview">{{ preview(message) }}</p>
+        <p v-if="preview(message)" class="queued-message__preview" data-i18n-ignore>{{ preview(message) }}</p>
         <p v-else class="queued-message__preview queued-message__preview--muted">
           {{ translate('Attachment-only message') }}
         </p>

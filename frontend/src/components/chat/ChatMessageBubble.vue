@@ -27,7 +27,7 @@
         />
       </button>
 
-      <div v-show="!handoffEventKind || handoffEventOpen" class="message-expanded-body">
+      <div v-if="!handoffEventKind || handoffEventOpen" class="message-expanded-body">
       <ChatMessageWorkingBlock
         v-if="msg.role === 'assistant'"
         :message-id="messageId"
@@ -58,7 +58,7 @@
             <span v-if="entry.showTimestamp && timelineEntryMeta(entry)" class="message-answer-time">
               {{ timelineEntryMeta(entry) }}
             </span>
-            <div v-html="entry.html"></div>
+            <div data-i18n-ignore v-html="entry.html"></div>
             <ChatMediaList
               v-if="entry.media?.length"
               :message-id="messageId"
@@ -76,12 +76,13 @@
               :key="section.key"
               class="handoff-context__section"
               :class="section.itemType === 'handoff_history' ? 'handoff-context__history' : 'handoff-context__message'"
+              @toggle="onHandoffToggle(section.key, $event)"
             >
               <summary>{{ handoffContextLabel(section.itemType) }}</summary>
-              <div class="handoff-context__body">
-                <div v-for="part in section.entries" :key="part.key" class="handoff-context__entry">
+              <div v-if="openHandoffs.has(section.key)" class="handoff-context__body">
+                <div v-for="part in section.entries.value" :key="part.key" class="handoff-context__entry">
                   <div v-if="part.meta" class="handoff-context__meta">{{ part.meta }}</div>
-                  <div v-if="part.html" v-html="part.html"></div>
+                  <div v-if="part.html" data-i18n-ignore v-html="part.html"></div>
                   <button
                     v-if="messageId && part.fullTextContentId"
                     class="link handoff-context__full-text"
@@ -105,7 +106,7 @@
               <span v-if="entry.showTimestamp && timelineEntryMeta(entry)" class="message-answer-time">
                 {{ timelineEntryMeta(entry) }}
               </span>
-              <div v-if="entry.html" v-html="entry.html"></div>
+              <div v-if="entry.html.value" data-i18n-ignore v-html="entry.html.value"></div>
               <ChatMediaList
                 v-if="entry.media.length"
                 :message-id="messageId"
@@ -113,10 +114,10 @@
                 @preview="(payload) => emit('attachment-open', { ...payload, contents: previewAttachmentContents })"
               />
             </div>
-            <details v-else class="handoff-inline-event">
+            <details v-else class="handoff-inline-event" @toggle="onHandoffToggle(entry.key, $event)">
               <summary>{{ handoffItemLabel(entry.itemType) }}</summary>
-              <div class="handoff-inline-event__content">
-                <div v-if="entry.html" v-html="entry.html"></div>
+              <div v-if="openHandoffs.has(entry.key)" class="handoff-inline-event__content">
+                <div v-if="entry.html.value" data-i18n-ignore v-html="entry.html.value"></div>
                 <ChatMediaList
                   v-if="entry.media.length"
                   :message-id="messageId"
@@ -366,7 +367,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, ref, watch, type ComponentPublicInstance } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, ref, watch, type ComponentPublicInstance, type ComputedRef } from 'vue';
+import DOMPurify from 'dompurify';
 import { RouterLink } from 'vue-router';
 
 import ChatGenerationStateIndicator from '@/components/chat/ChatGenerationStateIndicator.vue';
@@ -481,6 +483,12 @@ const hasHandoffSystemEvent = computed(
   () => chatMessageContainsHandoffSystemEvent(msg.value) || Boolean(props.expectedHandoffEventKind)
 );
 const handoffEventOpen = ref(false);
+const openHandoffs = ref(new Set<string>());
+const onHandoffToggle = (key: string, event: Event) => {
+  const details = event.currentTarget as HTMLDetailsElement;
+  if (details.open) openHandoffs.value.add(key);
+  else openHandoffs.value.delete(key);
+};
 const handoffEventLabel = computed(() => {
   if (handoffEventKind.value === 'handoff_request') return translate('Context compaction requested');
   if (msg.value.status === 'generating') return translate('Preparing context summary…');
@@ -585,7 +593,7 @@ type MessagePart = {
 type HandoffPart = {
   kind: 'handoff';
   key: string;
-  html: string;
+  html: ComputedRef<string>;
   media: ChatMessageContent[];
   timestamp: string;
   showTimestamp: boolean;
@@ -611,7 +619,7 @@ type ForkPart = {
 type HandoffContextSection = {
   key: string;
   itemType: HandoffContextItemKind;
-  entries: StructuredHandoffEntry[];
+  entries: ComputedRef<StructuredHandoffEntry[]>;
   media: ChatMessageContent[];
 };
 
@@ -639,6 +647,15 @@ type StructuredHandoffEntry = {
   html: string;
   meta: string;
   fullTextContentId: number | null;
+};
+
+// Legacy checkpoints can contain only a stripped HTML tag. Check that rare
+// case without parsing Markdown or formatting metadata for the whole history.
+const hasHandoffContent = (part: ChatMessageContentPart) => {
+  if (part.content_text_truncated && part.content_id > 0) return true;
+  const text = part.text?.trim() || '';
+  if (/^<[a-z][\w-]*(?:\s[^<>]*)?>$/iu.test(text)) return Boolean(DOMPurify.sanitize(text));
+  return Boolean(text);
 };
 
 const structuredHandoffEntry = (
@@ -715,10 +732,10 @@ const messageParts = computed<Array<MessagePart | HandoffPart | HandoffCheckpoin
     const identity = displayItemIdentity(item);
     const itemParts = sortedParts.filter((part) => displayItemIdentity(part) === identity);
     const itemMedia = mediaContents.filter((content) => displayItemIdentity(content) === identity);
-    const text = itemParts.map((part) => String(part.text ?? '')).join('\n\n');
     const firstPart = itemParts[0];
 
     if (steering) {
+      const text = itemParts.map((part) => String(part.text ?? '')).join('\n\n');
       parts.push({
         kind: 'content', key: `steering-${identity}`, steering: true, media: itemMedia,
         html: text ? renderMessage(text, { highlightCode: shouldHighlightCode.value, codeCopyButtons: true, attachmentLinks: true }) : '',
@@ -730,21 +747,21 @@ const messageParts = computed<Array<MessagePart | HandoffPart | HandoffCheckpoin
     }
 
     if (isHandoffContextItemType(item.item_type)) {
-      const section: HandoffContextSection = {
-        key: `handoff-section-${identity}`,
-        itemType: item.item_type,
-        entries: itemParts
-          .map(structuredHandoffEntry)
-          .filter((entry) => entry.html || entry.fullTextContentId),
-        media: itemMedia,
-      };
-
-      // Migrated legacy checkpoints may carry an empty history item; an empty
-      // collapsed section conveys nothing and must not pair with a later item.
-      if (!section.entries.length && !section.media.length) {
+      // Empty legacy sections must not pair with a later item.
+      if (!itemMedia.length && !itemParts.some(hasHandoffContent)) {
         checkpoint = null;
         continue;
       }
+
+      const section: HandoffContextSection = {
+        key: `handoff-section-${identity}`,
+        itemType: item.item_type,
+        entries: computed(() => itemParts
+          .filter((part) => part.text?.trim() || part.content_text_truncated)
+          .map(structuredHandoffEntry)
+          .filter((entry) => entry.html || entry.fullTextContentId)),
+        media: itemMedia,
+      };
 
       // Pair only adjacent history/summary items within the same step.
       if (
@@ -775,13 +792,14 @@ const messageParts = computed<Array<MessagePart | HandoffPart | HandoffCheckpoin
     parts.push({
       kind: 'handoff',
       key: `handoff-${identity || index}`,
-      html: text
-        ? renderMessage(text, {
-            highlightCode: shouldHighlightCode.value,
-            codeCopyButtons: true,
-            attachmentLinks: true,
-          })
-        : '',
+      html: computed(() => {
+        const text = itemParts.map((part) => String(part.text ?? '')).join('\n\n');
+        return text ? renderMessage(text, {
+          highlightCode: shouldHighlightCode.value,
+          codeCopyButtons: true,
+          attachmentLinks: true,
+        }) : '';
+      }),
       media: itemMedia,
       timestamp: formatTimeOfDay(firstPart?.created_at),
       showTimestamp: msg.value.role === 'assistant',
@@ -1057,6 +1075,7 @@ watch(showMoreActions, (visible) => {
 watch(messageId, () => {
   closeMoreMenu();
   handoffEventOpen.value = false;
+  openHandoffs.value.clear();
 });
 
 const scheduleEnhanceMessageContent = () => {

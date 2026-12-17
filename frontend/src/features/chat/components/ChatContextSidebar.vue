@@ -124,7 +124,7 @@
               >
                 <div class="branch-item-main">
                   <div class="branch-item-meta">{{ searchHitMeta(hit) || '—' }}</div>
-                  <div class="branch-item-snippet" :title="hit.content">
+                  <div class="branch-item-snippet" data-i18n-ignore :title="hit.content">
                     <ChatSearchSnippet :text="hit.snippet || preview(hit.content)" :terms="branchQuery.terms" :ordered="branchSearchOrdered" />
                   </div>
                 </div>
@@ -141,7 +141,7 @@
                 >
                   <div class="branch-item-main">
                     <div class="branch-item-meta">{{ searchHitMeta(hit) || '—' }}</div>
-                    <div class="branch-item-snippet" :title="hit.content">
+                    <div class="branch-item-snippet" data-i18n-ignore :title="hit.content">
                       <ChatSearchSnippet :text="hit.snippet || preview(hit.content)" :terms="branchQuery.terms" :ordered="branchSearchOrdered" />
                     </div>
                   </div>
@@ -170,7 +170,7 @@
                   <span class="branch-item-number">#{{ idx + 1 }}</span>
                   {{ messageMetaLabel(msg) || '—' }}
                 </div>
-                <div class="branch-item-snippet" :title="messageText(msg)">{{ preview(messageText(msg)) }}</div>
+                <div class="branch-item-snippet" data-i18n-ignore :title="messageText(msg)">{{ preview(messageText(msg)) }}</div>
               </div>
               <div v-if="!readonly && msg.siblings && msg.siblings.length > 1" class="branch-links">
                 <span

@@ -59,6 +59,7 @@ function loadedChatViewModel({
     rightOpen: ref(false),
     isMobile: ref(false),
     branch: ref([]),
+    messageWindow: { start: 0, messages: [] },
     fallbackChildRelations: ref([]),
     parentRelationBanner: ref(null),
     handoffPending: ref(false),

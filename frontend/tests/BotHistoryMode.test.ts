@@ -97,6 +97,7 @@ describe('bot history mode', () => {
     const bot = ref<Bot | null>(null);
     const scope = effectScope();
     const panel = scope.run(() => useChatContextPanel({
+      revealMessage: vi.fn(),
       chatId: computed(() => 1),
       branch: ref([{ token_count: 10 }, { token_count: 20, content: { parts: [{ item_type: 'steering', text: 'Changed' }] }, usage: { latest_step: { input_tokens: 700, output_tokens: 100 } } }] as ChatBranchMessage[]),
       readOnly: computed(() => false),

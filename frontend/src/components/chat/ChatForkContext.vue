@@ -11,7 +11,7 @@
     <div v-if="taskHtml" class="message user fork-context__task">
       <div class="bubble">
         <div class="fork-context__task-label">{{ translate('Fork task') }}</div>
-        <div ref="taskEl" class="message-content" v-html="taskHtml"></div>
+        <div ref="taskEl" class="message-content" data-i18n-ignore v-html="taskHtml"></div>
       </div>
     </div>
   </section>
