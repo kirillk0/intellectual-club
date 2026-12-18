@@ -50,21 +50,26 @@ defmodule IntellectualClub.Tools.Drivers.NativeWebSearchTest do
     refute_received {:web_request, "/brave/web/search", _, _}
   end
 
-  test "Brave 429 and empty TinyFish results fall through to Firecrawl without changing the query" do
+  test "Brave 429 and empty TinyFish results fall through to Firecrawl with only supported filters" do
     query = ~s("Василий Казуров" "интервью" "Коррозия" "год")
 
     base =
       server(fn
         "/brave/web/search", params ->
           assert params["q"] == query
+          assert params["search_lang"] == "ru"
           {429, %{"error" => "Rate limited"}}
 
         "/tinyfish", params ->
           assert params["query"] == query
+          assert params["language"] == "ru"
+          assert params["location"] == "RU"
           {200, %{"results" => [], "total_results" => 0}}
 
         "/firecrawl/search", params ->
           assert params["query"] == query
+          assert params["country"] == "RU"
+          refute Map.has_key?(params, "search_lang")
 
           {200,
            %{
@@ -76,7 +81,9 @@ defmodule IntellectualClub.Tools.Drivers.NativeWebSearchTest do
 
     assert {:ok, result} =
              Driver.execute(tool(base, ~w(brave tinyfish firecrawl)), "web_search", %{
-               "query" => query
+               "query" => query,
+               "country" => "RU",
+               "search_lang" => "ru"
              })
 
     refute result.raw["isError"]
@@ -170,28 +177,35 @@ defmodule IntellectualClub.Tools.Drivers.NativeWebSearchTest do
     assert is_nil(failed.raw["provider"])
   end
 
-  test "filters are not silently dropped and invalid arguments make no requests" do
+  test "providers ignore unsupported filters without dropping them for later attempts" do
     base =
-      server(fn "/brave/web/search", params ->
-        assert params["offset"] == "2"
-        assert params["safesearch"] == "strict"
-        {200, %{"web" => %{"results" => []}}}
+      server(fn
+        "/tavily/search", _ -> {200, %{"results" => []}}
+        "/exa/search", _ -> {200, %{"results" => []}}
+        "/brave/web/search", _ -> {200, %{"web" => %{"results" => []}}}
       end)
 
-    tool = tool(base, ~w(tavily brave))
+    filters = %{"country" => "US", "search_lang" => "en", "offset" => 2, "safesearch" => "strict"}
+    tool = tool(base, ~w(tavily exa brave))
+    assert {:ok, result} = Driver.execute(tool, "web_search", Map.put(filters, "query", "q"))
+
+    refute result.raw["isError"]
+    assert Enum.map(result.raw["attempts"], & &1["status"]) == ~w(empty empty empty)
+    assert_received {:web_request, "/tavily/search", tavily, _}
+    assert Map.take(tavily, Map.keys(filters)) == %{}
+    assert_received {:web_request, "/exa/search", exa, _}
+    assert exa["userLocation"] == "US"
+    assert Map.take(exa, Map.keys(filters)) == %{}
+    assert_received {:web_request, "/brave/web/search", brave, _}
+    assert Map.take(brave, Map.keys(filters)) == %{filters | "offset" => "2"}
+  end
+
+  test "invalid arguments make no requests" do
+    tool = tool(server(fn _, _ -> {500, %{}} end), ~w(tavily brave))
     assert {:error, _} = Driver.execute(tool, "web_search", %{"query" => %{"bad" => true}})
+    assert {:error, _} = Driver.execute(tool, "web_search", %{"query" => "q", "offset" => -1})
     assert {:error, _} = Driver.execute(tool, "web_fetch", %{"urls" => ["file:///tmp/private"]})
     refute_received {:web_request, _, _, _}
-
-    assert {:ok, result} =
-             Driver.execute(tool, "web_search", %{
-               "query" => "q",
-               "offset" => 2,
-               "safesearch" => "strict"
-             })
-
-    assert hd(result.raw["attempts"])["code"] == "unsupported_parameters"
-    refute result.raw["isError"]
   end
 
   test "fetch retries only failed URLs and preserves input order across providers" do

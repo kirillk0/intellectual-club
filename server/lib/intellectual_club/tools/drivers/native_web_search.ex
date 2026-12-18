@@ -228,21 +228,20 @@ defmodule IntellectualClub.Tools.Drivers.NativeWebSearch do
             "offset" => %{
               "type" => "integer",
               "minimum" => 0,
-              "description" => "Brave pagination offset. Nonzero values require Brave."
+              "description" => "Pagination offset. Ignored by providers other than Brave."
             },
             "country" => %{
               "type" => "string",
-              "description" =>
-                "Country code preference, e.g. US. Providers without support are skipped."
+              "description" => "Country code preference, e.g. US. Ignored if unsupported."
             },
             "search_lang" => %{
               "type" => "string",
-              "description" =>
-                "Language preference, e.g. en or ru. Providers without support are skipped."
+              "description" => "Language preference, e.g. en or ru. Ignored if unsupported."
             },
             "safesearch" => %{
               "type" => "string",
-              "description" => "Safe search mode: off, moderate, strict. Requires Brave."
+              "description" =>
+                "Safe search mode: off, moderate, strict. Ignored by providers other than Brave."
             }
           }
         }
@@ -378,8 +377,7 @@ defmodule IntellectualClub.Tools.Drivers.NativeWebSearch do
           started = System.monotonic_time(:millisecond)
 
           outcome =
-            with :ok <- credentials(cfg, provider, "web_search"),
-                 :ok <- supported_filters(provider, args) do
+            with :ok <- credentials(cfg, provider, "web_search") do
               timed(fn -> cfg.module.search(cfg, args) end, cfg.timeout_ms)
             end
 
@@ -540,30 +538,6 @@ defmodule IntellectualClub.Tools.Drivers.NativeWebSearch do
       {:error, Http.error("missing_credentials", "API key is not configured for this provider.")}
 
   defp credentials(_, _, _), do: :ok
-
-  defp supported_filters(provider, args) do
-    supported =
-      case provider do
-        "brave" -> ~w(offset country search_lang safesearch)
-        "tinyfish" -> ~w(country search_lang)
-        p when p in ["exa", "firecrawl"] -> ~w(country)
-        _ -> []
-      end
-
-    unsupported =
-      Enum.filter(~w(offset country search_lang safesearch), fn key ->
-        args[key] not in [nil, "", 0] and key not in supported
-      end)
-
-    if unsupported == [],
-      do: :ok,
-      else:
-        {:error,
-         Http.error(
-           "unsupported_parameters",
-           "Unsupported search parameters: #{Enum.join(unsupported, ", ")}."
-         )}
-  end
 
   defp timed(fun, timeout) do
     task = async_attempt(fun)

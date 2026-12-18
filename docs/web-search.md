@@ -7,11 +7,10 @@ in Credentials. Credentials are stored as managed secrets and stay associated
 with their provider when the list is reordered. API endpoint overrides are
 available for proxies and testing.
 
-Search returns ranked titles, URLs, and snippets. The existing Brave arguments
-remain supported. A provider that cannot honor an explicitly supplied filter is
-skipped with a warning. In particular, nonzero Brave offsets and `safesearch`
-require Brave; `search_lang` works with Brave and TinyFish, and `country` works
-with Brave, TinyFish, Exa, and Firecrawl.
+Search returns ranked titles, URLs, and snippets. Each provider silently ignores
+unsupported search parameters without being skipped. Only Brave applies `offset`
+and `safesearch`. Brave and TinyFish support `search_lang`; Brave, TinyFish, Exa,
+and Firecrawl support `country`.
 
 Fetch accepts `urls` containing one to ten HTTP(S) URLs. It reads the supplied
 URLs without crawling linked pages. Tavily uses advanced Markdown extraction,
