@@ -1,5 +1,12 @@
 <template>
-  <div v-if="hasWorking" ref="workingBlockEl" class="working-block" :class="{ 'working-block--open': open }" @click="handleAttachmentLinkClick">
+  <div
+    v-if="hasWorking"
+    ref="workingBlockEl"
+    class="working-block"
+    :class="{ 'working-block--open': open }"
+    @click="handleAttachmentLinkClick"
+    @error.capture="handleChatImageError"
+  >
     <button
       class="working-toggle"
       type="button"
@@ -329,7 +336,7 @@ import { computed, nextTick, onMounted, onUnmounted, onUpdated, ref, watch } fro
 import ChatMediaList from '@/components/chat/ChatMediaList.vue';
 import JsonTreeView from '@/components/chat/JsonTreeView.vue';
 import SvgIcon from '@/components/icons/SvgIcon.vue';
-import { translate } from '@/i18n';
+import { effectiveLocale, translate } from '@/i18n';
 import type { ChatAttachmentOpenPayload } from '@/features/chat/attachments';
 import type {
   ChatMessageContent,
@@ -338,7 +345,13 @@ import type {
   ChatMessageWorkingSummary,
 } from '@/types/api';
 import { joinItemTextContents } from '@/utils/chatItemText';
-import { clickedChatAttachmentFileId, enhanceRenderedChatMessageHtml, renderChatMessageHtml as renderMessage } from '@/utils/chatMarkdown';
+import {
+  clickedChatAttachmentFileId,
+  enhanceRenderedChatMessageHtml,
+  handleChatImageError,
+  largeImageFileIds,
+  renderChatMessageHtml as renderMessage,
+} from '@/utils/chatMarkdown';
 import { copyTextWithFallback } from '@/utils/clipboard';
 
 interface Props {
@@ -347,6 +360,7 @@ interface Props {
   summary?: ChatMessageWorkingSummary | null;
   stepIndex?: ChatMessageStep[] | null;
   selectedStep?: ChatMessageStep | null;
+  messageMedia?: ChatMessageContent[];
   loading?: boolean;
   error?: string;
   open?: boolean;
@@ -691,14 +705,20 @@ const scheduleHighlightWorkingJsonBlocks = () => {
 onMounted(scheduleHighlightWorkingJsonBlocks);
 onUpdated(scheduleHighlightWorkingJsonBlocks);
 
+const largeImageIds = computed(() => largeImageFileIds([
+  ...(props.messageMedia || []),
+  ...(currentStep.value?.items || []).flatMap((item) => item.contents || []),
+]));
 const renderCache = new Map<string, string>();
+watch([effectiveLocale, () => [...largeImageIds.value].join(',')], () => renderCache.clear());
+
 const renderHtml = (text: string) => {
   const highlightCode = isMessageFinished.value;
   const key = `${highlightCode ? '1' : '0'}:${text}`;
   const cached = renderCache.get(key);
   if (cached != null) return cached;
 
-  const html = renderMessage(text, { highlightCode, attachmentLinks: true });
+  const html = renderMessage(text, { highlightCode, attachmentLinks: true, largeImageIds: largeImageIds.value });
   if (renderCache.size > 100) renderCache.clear();
   renderCache.set(key, html);
   return html;

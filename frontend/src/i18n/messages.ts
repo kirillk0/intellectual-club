@@ -977,6 +977,8 @@ export const ruMessages: Record<string, string> = {
   'The message was added after the existing queue.': 'Сообщение добавлено в конец существующей очереди.',
   'The message was added after the active generation.': 'Сообщение добавлено в очередь после активной генерации.',
   'Open attachment {name}': 'Открыть вложение {name}',
+  'View image': 'Открыть изображение',
+  'View image “{name}”': 'Открыть изображение «{name}»',
   'Steering': 'Направление',
   'Steering…': 'Направление…',
   'Generation is no longer active.': 'Генерация уже завершилась.',

@@ -35,6 +35,7 @@
         :summary="msg.working || null"
         :step-index="workingState?.steps || []"
         :selected-step="workingState?.selectedStep || null"
+        :message-media="messageMediaContents"
         :loading="Boolean(workingState?.loading)"
         :error="workingState?.error || ''"
         :open="workingOpen"
@@ -45,7 +46,7 @@
         @attachment-open="(payload) => emit('attachment-open', { ...payload, contents: previewAttachmentContents })"
       />
 
-      <div ref="messageContentEl" class="message-content" @click="handleMessageContentClick">
+      <div ref="messageContentEl" class="message-content" @click="handleMessageContentClick" @error.capture="handleChatImageError">
         <template v-for="(entry, entryIdx) in messageTimeline" :key="entry.key">
           <div
             v-if="entry.kind === 'content'"
@@ -398,7 +399,13 @@ import type {
   ChatRelationSummary,
   ChatUsageStats,
 } from '@/types/api';
-import { clickedChatAttachmentFileId, enhanceRenderedChatMessageHtml, renderChatMessageHtml as renderMessage } from '@/utils/chatMarkdown';
+import {
+  clickedChatAttachmentFileId,
+  enhanceRenderedChatMessageHtml,
+  handleChatImageError,
+  largeImageFileIds,
+  renderChatMessageHtml,
+} from '@/utils/chatMarkdown';
 import ChatMessageWorkingBlock from '@/components/chat/ChatMessageWorkingBlock.vue';
 import { formatTimeOfDay } from '@/utils/dates';
 import SvgIcon from '@/components/icons/SvgIcon.vue';
@@ -642,6 +649,17 @@ const timelineEntryMeta = (entry: Pick<MessageTimelineEntry, 'timestamp' | 'step
 
 const displayItemIdentity = chatMessageDisplayItemIdentity;
 
+const messageMediaContents = computed(() =>
+  (msg.value.content?.media || []).slice().sort(sortBySequence).filter((content) => content.kind === 'media')
+);
+const largeImageIds = computed(() => largeImageFileIds(messageMediaContents.value));
+const renderMessage = (text: string) => renderChatMessageHtml(text, {
+  highlightCode: shouldHighlightCode.value,
+  codeCopyButtons: true,
+  attachmentLinks: true,
+  largeImageIds: largeImageIds.value,
+});
+
 type StructuredHandoffEntry = {
   key: string;
   html: string;
@@ -669,11 +687,7 @@ const structuredHandoffEntry = (
 
   return {
     key: `handoff-context-${part.content_id || index}`,
-    html: renderMessage(String(part.text ?? ''), {
-      highlightCode: shouldHighlightCode.value,
-      codeCopyButtons: true,
-      attachmentLinks: true,
-    }),
+    html: renderMessage(String(part.text ?? '')),
     meta: entryKind === 'message' ? [role, timestamp].filter(Boolean).join(' · ') : '',
     fullTextContentId: part.content_text_truncated && part.content_id > 0 ? part.content_id : null,
   };
@@ -698,11 +712,7 @@ const messageParts = computed<Array<MessagePart | HandoffPart | HandoffCheckpoin
         typeof part.content_id === 'number' && part.content_id > 0
           ? `content-${part.content_id}`
           : `content-${part.step_sequence || 0}-${part.item_sequence || 0}-${part.sequence || index}`,
-      html: renderMessage(text, {
-        highlightCode: shouldHighlightCode.value,
-        codeCopyButtons: true,
-        attachmentLinks: true,
-      }),
+      html: renderMessage(text),
       timestamp: formatTimeOfDay(part.created_at),
       showTimestamp: msg.value.role === 'assistant',
       steering,
@@ -713,10 +723,7 @@ const messageParts = computed<Array<MessagePart | HandoffPart | HandoffCheckpoin
     });
   }
 
-  const mediaContents = (msg.value.content?.media || [])
-    .slice()
-    .sort(sortBySequence)
-    .filter((content) => content.kind === 'media');
+  const mediaContents = messageMediaContents.value;
 
   const displayItems = [...chatMessageDisplayItems(msg.value)].sort((left, right) =>
     (left.step_sequence || 0) - (right.step_sequence || 0) ||
@@ -738,7 +745,7 @@ const messageParts = computed<Array<MessagePart | HandoffPart | HandoffCheckpoin
       const text = itemParts.map((part) => String(part.text ?? '')).join('\n\n');
       parts.push({
         kind: 'content', key: `steering-${identity}`, steering: true, media: itemMedia,
-        html: text ? renderMessage(text, { highlightCode: shouldHighlightCode.value, codeCopyButtons: true, attachmentLinks: true }) : '',
+        html: text ? renderMessage(text) : '',
         timestamp: formatTimeOfDay(firstPart?.created_at), showTimestamp: true,
         stepSequence: item.step_sequence || 0, itemSequence: item.item_sequence || 0,
         sequence: 0, stableId: item.item_id || index,
@@ -794,11 +801,7 @@ const messageParts = computed<Array<MessagePart | HandoffPart | HandoffCheckpoin
       key: `handoff-${identity || index}`,
       html: computed(() => {
         const text = itemParts.map((part) => String(part.text ?? '')).join('\n\n');
-        return text ? renderMessage(text, {
-          highlightCode: shouldHighlightCode.value,
-          codeCopyButtons: true,
-          attachmentLinks: true,
-        }) : '';
+        return text ? renderMessage(text) : '';
       }),
       media: itemMedia,
       timestamp: formatTimeOfDay(firstPart?.created_at),
@@ -882,10 +885,6 @@ const chatRoute = (chatId: number) => ({
   path: `/chats/${chatId}`,
   state: { stack: true },
 });
-
-const messageMediaContents = computed(() =>
-  (msg.value.content?.media || []).slice().sort(sortBySequence).filter((content) => content.kind === 'media')
-);
 
 const regularMessageMediaContents = computed(() =>
   messageMediaContents.value.filter(

@@ -46,6 +46,19 @@ describe('chat Markdown attachment references', () => {
     expect(root.querySelector('img')?.getAttribute('src')).toBe(`/api/bff/chat-files/${otherFileId}?inline=1`);
   });
 
+  it('keeps linked large images accessible without nesting links or interpreting the alt text as HTML', () => {
+    const root = document.createElement('div');
+    root.innerHTML = renderChatMessageHtml(
+      `[![](file://${fileId})](file://${fileId})\n\n<a href="https://example.com"><img src="file://${fileId}" alt="&lt;img src=x&gt;"></a>`,
+      { attachmentLinks: true, largeImageIds: new Set([fileId]) }
+    );
+    expect(root.querySelector('img, a a')).toBeNull();
+    expect([...root.querySelectorAll('a')].map((link) => link.getAttribute('href'))).toEqual([
+      fileUrl, 'https://example.com', fileUrl,
+    ]);
+    expect(root.lastElementChild?.textContent).toContain('<img src=x>');
+  });
+
   it('leaves code examples literal', () => {
     const example = `[Download](file://${fileId})`;
     const root = render(`\`${example}\`\n\n\`\`\`markdown\n![Example](file://${fileId})\n\`\`\``);

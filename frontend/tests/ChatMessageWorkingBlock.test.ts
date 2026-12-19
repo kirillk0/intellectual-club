@@ -48,6 +48,37 @@ describe('ChatMessageWorkingBlock canonical trace', () => {
     wrapper.unmount();
   });
 
+  it('updates cached image references when a step gains file metadata or the language changes', async () => {
+    const fileId = 'c6012361-90b8-4f6b-afb0-35729ae584c6';
+    const step: ChatMessageStep = {
+      id: 20, sequence: 1, status: 'done',
+      items: [traceItem(1, 1, 'reasoning', `![Map](file://${fileId})`)],
+    };
+    const wrapper = mount(ChatMessageWorkingBlock, {
+      props: { messageId: 10, messageStatus: 'done', stepIndex: [step], selectedStep: step, open: true },
+    });
+    expect(wrapper.find('.working-item-body img').exists()).toBe(true);
+
+    const artifact: ChatMessageItem = {
+      id: 2, sequence: 2, type: 'artifact',
+      contents: [{
+        id: 21, sequence: 1, kind: 'media', media: {
+          external_id: 'content', file_external_id: fileId, filename: 'map.png', mime_type: 'image/png',
+          size_bytes: 2 * 1024 * 1024, sha256: '', is_image: true,
+        },
+      }],
+    };
+    await wrapper.setProps({ selectedStep: { ...step, items: [...step.items!, artifact] } });
+    expect(wrapper.find('.working-item-body img').exists()).toBe(false);
+    expect(wrapper.get('.working-item-body a').text()).toBe('View image “Map”');
+    setPreferredLocale('ru');
+    await wrapper.vm.$nextTick();
+    expect(wrapper.get('.working-item-body a').text()).toBe('Открыть изображение «Map»');
+    await wrapper.get('.working-item-body a').trigger('click');
+    expect(wrapper.emitted('attachment-open')).toEqual([[{ messageId: 10, fileId }]]);
+    wrapper.unmount();
+  });
+
   beforeEach(() => {
     setPreferredLocale('en');
   });

@@ -121,6 +121,18 @@ defmodule IntellectualClubWeb.Bff.ChatFilesTest do
     assert response(cached, 304) == ""
   end
 
+  test "only automatic inline images are limited to one MiB", %{conn: conn, actor: actor} do
+    limit = :binary.copy("x", 1024 * 1024)
+    small = attachment(actor, "small.jpg", "image/jpeg", limit)
+    assert conn |> get(file_url(small.file) <> "?inline=1") |> response(200) == limit
+
+    original = limit <> "x"
+    large = attachment(actor, "large.jpg", "image/jpeg", original)
+    assert conn |> get(file_url(large.file) <> "?inline=1") |> response(204) == ""
+    assert conn |> get(file_url(large.file)) |> response(200) == original
+    assert conn |> get(content_url(large)) |> response(200) == original
+  end
+
   test "rejects inline documents", %{conn: conn, actor: actor} do
     %{file: file} = attachment(actor, "page.html", "text/html", "<h1>Document</h1>")
 

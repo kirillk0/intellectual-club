@@ -8,20 +8,28 @@ defmodule IntellectualClubWeb.Bff.ChatFilesController do
   alias IntellectualClub.Chat.{ChatMessageContent, ContentFiles, Media}
   alias IntellectualClubWeb.Bff.{Helpers, ImageControllerHelpers, Serializer}
 
+  @max_inline_bytes 1024 * 1024
+
   def show(conn, %{"file_external_id" => external_id} = params) do
     with {:ok, actor} <- Helpers.require_actor(conn),
          {:ok, %ChatMessageContent{} = content} <- load_content(external_id, actor),
          {:ok, {_content, file, path}} <- ContentFiles.load_path_for_content(content) do
       inline? = Map.get(params, "inline") == "1"
 
-      if inline? and not Media.image_mime_type?(file.mime_type) do
-        conn
-        |> put_status(:unsupported_media_type)
-        |> json(%{error: "File is not an image"})
-      else
-        ImageControllerHelpers.send_file_path(conn, file, path,
-          disposition: if(inline?, do: :inline, else: :attachment)
-        )
+      cond do
+        inline? and not Media.image_mime_type?(file.mime_type) ->
+          conn
+          |> put_status(:unsupported_media_type)
+          |> json(%{error: "File is not an image"})
+
+        inline? and file.size_bytes > @max_inline_bytes ->
+          # Cross-message references may have no size in the client. Show a link instead.
+          send_resp(conn, :no_content, "")
+
+        true ->
+          ImageControllerHelpers.send_file_path(conn, file, path,
+            disposition: if(inline?, do: :inline, else: :attachment)
+          )
       end
     else
       {:error, %Plug.Conn{} = conn} -> conn

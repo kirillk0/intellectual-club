@@ -3,6 +3,8 @@ import { marked } from 'marked';
 import type { Options as TemmlOptions } from 'temml';
 import temmlScriptUrl from 'temml/dist/temml.min.js?url&no-inline';
 
+import { translate } from '@/i18n';
+import type { ChatMessageContent } from '@/types/api';
 import { highlightCodeBlocks } from './syntaxHighlight';
 
 marked.setOptions({ breaks: true });
@@ -740,7 +742,53 @@ const applyImageLoadingDefaults = (root: HTMLElement) => {
   });
 };
 
-const resolveAttachmentReferences = (root: HTMLElement) => {
+// Match ChatFilesController's inline limit to skip even the request when the size is known.
+const MAX_INLINE_IMAGE_BYTES = 1024 * 1024;
+const attachmentPath = /^\/api\/bff\/chat-files\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu;
+
+export const largeImageFileIds = (contents: ChatMessageContent[]) => {
+  const ids = new Set<string>();
+  for (const { media } of contents) {
+    if (media?.file_external_id && media.size_bytes > MAX_INLINE_IMAGE_BYTES) {
+      ids.add(media.file_external_id.toLowerCase());
+    }
+  }
+  return ids;
+};
+
+const replaceImageWithLink = (image: Element, url: string) => {
+  const name = image.getAttribute('alt')?.trim();
+  const label = name ? translate('View image “{name}”', { name }) : translate('View image');
+  const parentLink = image.closest('a');
+  if (parentLink?.getAttribute('href') === url) {
+    image.replaceWith(label);
+    return;
+  }
+
+  const link = document.createElement('a');
+  link.setAttribute('href', url);
+  link.setAttribute('download', '');
+  link.textContent = label;
+  const title = image.getAttribute('title');
+  if (title) link.title = title;
+  if (parentLink) {
+    // Keep an explicitly linked image's original destination without nesting anchors.
+    image.replaceWith(name || parentLink.getAttribute('href') || '');
+    parentLink.after(' ', link);
+  } else {
+    image.replaceWith(link);
+  }
+};
+
+// A file from another message can return 204 for an inline request. Its full preview still works.
+export const handleChatImageError = (event: Event) => {
+  const image = event.target;
+  if (!(image instanceof HTMLImageElement) || !image.classList.contains('chat-attachment-image')) return;
+  const url = image.getAttribute('src')?.split('?')[0];
+  if (url && attachmentPath.test(url)) replaceImageWithLink(image, url);
+};
+
+const resolveAttachmentReferences = (root: HTMLElement, largeImageIds?: ReadonlySet<string>) => {
   const fileReference = /^file:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu;
 
   root.querySelectorAll<HTMLAnchorElement | HTMLImageElement>('a[href], img[src]').forEach((element) => {
@@ -751,12 +799,14 @@ const resolveAttachmentReferences = (root: HTMLElement) => {
     const match = fileReference.exec(element.getAttribute(attribute) || '');
     if (!match) return;
 
-    const url = `/api/bff/chat-files/${match[1].toLowerCase()}`;
-    element.setAttribute(attribute, isImage ? `${url}?inline=1` : url);
-
+    const fileId = match[1].toLowerCase();
+    const url = `/api/bff/chat-files/${fileId}`;
     if (isImage) {
+      if (largeImageIds?.has(fileId)) return replaceImageWithLink(element, url);
+      element.setAttribute('src', `${url}?inline=1`);
       element.classList.add('chat-attachment-image');
     } else {
+      element.setAttribute('href', url);
       element.setAttribute('download', '');
       element.removeAttribute('target');
     }
@@ -768,14 +818,13 @@ export const clickedChatAttachmentFileId = (event: MouseEvent): string | null =>
   if (!(event.target instanceof Element)) return null;
 
   const anchor = event.target.closest<HTMLAnchorElement>('a[href]');
-  const match = /^\/api\/bff\/chat-files\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu
-    .exec(anchor?.getAttribute('href') || '');
+  const match = attachmentPath.exec(anchor?.getAttribute('href') || '');
   return match?.[1]?.toLowerCase() || null;
 };
 
 export const renderChatMessageHtml = (
   content: string | null | undefined,
-  options?: { highlightCode?: boolean; codeCopyButtons?: boolean; attachmentLinks?: boolean }
+  options?: { highlightCode?: boolean; codeCopyButtons?: boolean; attachmentLinks?: boolean; largeImageIds?: ReadonlySet<string> }
 ) => {
   const raw = content == null || content === '' ? '…' : content;
   const prepared = prepareMarkdownMath(raw);
@@ -788,7 +837,7 @@ export const renderChatMessageHtml = (
   wrapper.innerHTML = html;
 
   if (options?.attachmentLinks) {
-    resolveAttachmentReferences(wrapper);
+    resolveAttachmentReferences(wrapper, options.largeImageIds);
   }
 
   highlightQuotes(wrapper);

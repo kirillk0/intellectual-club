@@ -85,6 +85,51 @@ describe('ChatMessageBubble fork timeline', () => {
     wrapper.unmount();
   });
 
+  it('embeds images through one MiB and opens larger images only on click', async () => {
+    setPreferredLocale('ru');
+    const smallId = 'c6012361-90b8-4f6b-afb0-35729ae584c6';
+    const largeId = '297cb6da-fb30-4c54-8110-b8352e6ea639';
+    const media = [smallId, largeId].map((id, index) => ({
+      id: index + 2, sequence: index + 1, kind: 'media', item_type: 'artifact',
+      media: {
+        external_id: `content-${index}`, file_external_id: id, filename: 'map.png', mime_type: 'image/png',
+        size_bytes: 1024 * 1024 + index, sha256: '', is_image: true,
+      },
+    }));
+    const message: ChatBranchMessage = {
+      id: 10, role: 'assistant', status: 'done',
+      content: { items: [], media, parts: [{
+        content_id: 1, sequence: 1, item_type: 'answer',
+        text: `![Small](file://${smallId})\n\n![Карта](file://${largeId.toUpperCase()} "Original")`,
+      }] },
+    };
+    const wrapper = mount(ChatMessageBubble, { props: { message, index: 0 } });
+    const body = wrapper.get('.message-content');
+    expect(body.findAll('img')).toHaveLength(1);
+    expect(body.get('img').attributes('src')).toBe(`/api/bff/chat-files/${smallId}?inline=1`);
+    const link = body.get('a');
+    expect(link.text()).toBe('Открыть изображение «Карта»');
+    expect(link.attributes('href')).toBe(`/api/bff/chat-files/${largeId}`);
+    expect(link.attributes('title')).toBe('Original');
+    await link.trigger('click');
+    expect(wrapper.emitted('attachment-open')).toEqual([[{ messageId: 10, fileId: largeId, contents: media }]]);
+    wrapper.unmount();
+  });
+
+  it('turns an unavailable inline image from another message into a preview link', async () => {
+    const fileId = 'c6012361-90b8-4f6b-afb0-35729ae584c6';
+    const message = messageWithItem(10, 'user', 'input', `![](file://${fileId}) ![Web](https://example.com/image.jpg)`);
+    const wrapper = mount(ChatMessageBubble, { props: { message, index: 0 } });
+    const body = wrapper.get('.message-content');
+    for (const image of body.findAll('img')) image.element.dispatchEvent(new Event('error'));
+    expect(body.findAll('img')).toHaveLength(1);
+    expect(body.get('img').attributes('alt')).toBe('Web');
+    expect(body.get('a').text()).toBe('View image');
+    await body.get('a').trigger('click');
+    expect(wrapper.emitted('attachment-open')).toEqual([[{ messageId: 10, fileId, contents: [] }]]);
+    wrapper.unmount();
+  });
+
   it('keeps external links and modified attachment clicks native', async () => {
     const fileId = 'c6012361-90b8-4f6b-afb0-35729ae584c6';
     const wrapper = mount(ChatMessageBubble, {
