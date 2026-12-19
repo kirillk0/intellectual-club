@@ -136,6 +136,26 @@ describe('attachment preview', () => {
     }
   });
 
+  it('opens a tool result image on its own when it is absent from the message gallery', async () => {
+    const image = {
+      id: 18, sequence: 2, kind: 'media' as const,
+      media: { external_id: 'image', filename: 'test.jpg', mime_type: 'image/jpeg', size_bytes: 10, sha256: '', is_image: true },
+    };
+    const pdf = {
+      id: 19, sequence: 1, kind: 'media' as const,
+      media: { external_id: 'pdf', filename: 'report.pdf', mime_type: 'application/pdf', size_bytes: 20, sha256: '', is_image: false },
+    };
+    const inspectors = createInspectors();
+
+    await inspectors.openAttachmentPreview({ messageId: 7, content: image, contents: [pdf] });
+
+    expect(inspectors.attachmentPreviewOpen.value).toBe(true);
+    expect(inspectors.attachmentPreviewKind.value).toBe('image');
+    expect(inspectors.attachmentPreviewTitle.value).toBe('test.jpg');
+    expect(inspectors.attachmentPreviewUrl.value).toBe('/api/bff/chat-messages/7/contents/18/file');
+    expect(inspectors.attachmentPreviewCanNavigate.value).toBe(false);
+  });
+
   const officeContent = (filename: string, size = 100) => ({
     id: 18, sequence: 1, kind: 'media' as const,
     media: { external_id: 'office', filename, mime_type: 'application/octet-stream', size_bytes: size, sha256: '', is_image: false },

@@ -671,10 +671,9 @@ export function useChatInspectors(params: Params) {
       return;
     }
 
-    const items = buildMessagePreviewItems(messageId, payload.contents?.length ? payload.contents : [payload.content]);
-    const currentKey = messagePreviewKey(messageId, contentId);
-    const currentIndex = items.findIndex((item) => previewItemKey(item) === currentKey);
-    await openAttachmentPreviewItems(items, currentIndex >= 0 ? currentIndex : 0);
+    const items = buildMessagePreviewItems(messageId, payload.contents);
+    const currentIndex = items.findIndex((item) => previewItemKey(item) === currentItem.key);
+    await openAttachmentPreviewItems(currentIndex >= 0 ? items : [currentItem], Math.max(currentIndex, 0));
   };
 
   const showAttachmentPreviewItem = async (item: AttachmentPreviewItem) => {
