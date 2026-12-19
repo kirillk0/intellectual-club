@@ -110,6 +110,15 @@ including entries retained from before the continuation delta. The normal Worker
 cache callback is preserved; fallback does not wait for the Worker to handle it.
 Wire hydration never changes the logical request returned in transport events.
 
+Responses WSS sends each `response.create` as one text message. `RequestSender`
+encodes the hydrated JSON as iodata and consumes up to 256 KiB of input per
+iteration. Small requests naturally fit in one frame. Larger requests use
+masked continuation frames on the same connection. When the peer negotiates
+`permessage-deflate`, the sender uses Mint's compressor across fragments and
+flushes only at the end of the message. Fragment boundaries never remove
+media or change the JSON the provider receives. A failed write stops the
+message and invalidates the connection.
+
 ## Final preparation
 
 Builders and steering construct logical requests and independent snapshots; they

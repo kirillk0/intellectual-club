@@ -13,6 +13,7 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.Session do
   alias IntellectualClub.Llm.Providers.Responses.CodexHeaders
   alias IntellectualClub.Llm.Providers.Responses.Endpoint
   alias IntellectualClub.Llm.Providers.Responses.StreamEvents
+  alias IntellectualClub.Llm.Providers.ResponsesWss.RequestSender
 
   @openai_beta_header "responses_websockets=2026-02-06"
   @retryable_http_status_codes MapSet.new([429, 502, 503, 504, 507, 520])
@@ -467,27 +468,17 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.Session do
   end
 
   defp send_payload(%{conn: conn, websocket: websocket, ref: ref} = connection, wire_payload) do
-    case Jason.encode(wire_payload) do
-      {:ok, json} ->
-        case Mint.WebSocket.encode(websocket, {:text, json}) do
-          {:ok, websocket, data} ->
-            case Mint.WebSocket.stream_request_body(conn, ref, data) do
-              {:ok, conn} ->
-                {:ok, %{connection | conn: conn, websocket: websocket}}
+    send_frame = &Mint.WebSocket.stream_request_body(&1, ref, &2)
 
-              {:error, conn, error} ->
-                {:error, %{connection | conn: conn, websocket: websocket},
-                 error
-                 |> send_error_meta(Map.get(connection, :url))
-                 |> failure_context("send", true, false)}
-            end
+    case RequestSender.write(websocket, wire_payload, conn, send_frame) do
+      {:ok, conn} ->
+        {:ok, %{connection | conn: conn}}
 
-          {:error, websocket, error} ->
-            {:error, %{connection | websocket: websocket},
-             error
-             |> send_error_meta(Map.get(connection, :url))
-             |> failure_context("send", false, false)}
-        end
+      {:error, conn, error} ->
+        {:error, %{connection | conn: conn},
+         error
+         |> send_error_meta(Map.get(connection, :url))
+         |> failure_context("send", true, false)}
 
       {:error, error} ->
         {:error, connection,

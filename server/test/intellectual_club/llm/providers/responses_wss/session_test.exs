@@ -8,7 +8,9 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.SessionTest do
   alias IntellectualClub.Generation.RuntimeTrace
   alias IntellectualClub.Llm.Providers.Common.PreparedRequest
   alias IntellectualClub.Llm.Providers.Responses
+  alias IntellectualClub.Llm.Providers.ResponsesWss.RequestSender
   alias IntellectualClub.Llm.Providers.ResponsesWss.Session
+  alias Mint.WebSocket
 
   test "first wire payload is response.create without HTTP stream fields" do
     payload = %{
@@ -102,6 +104,111 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.SessionTest do
 
     refute Map.has_key?(wire, "previous_response_id")
     assert wire["input"] == current_request["input"]
+  end
+
+  describe "outbound WebSocket messages" do
+    for compress? <- [false, true] do
+      @compress? compress?
+      test "short and fragmented requests share a continuation chain with compression #{compress?}" do
+        scripts = for id <- ~w(first second third), do: [completed_event(id)]
+
+        {base_url, agent} =
+          start_wss_server!(scripts, compress: @compress?, max_frame_size: 300_000)
+
+        first = %{"role" => "user", "content" => "Hello"}
+        image = "data:image/png;base64," <> Base.encode64(:rand.bytes(520_000))
+        large = %{"type" => "input_image", "image_url" => image}
+        last = %{"role" => "user", "content" => "Continue"}
+
+        payloads =
+          for input <- [[first], [first, large], [first, large, last]], do: %{"input" => input}
+
+        events = run_session_and_capture_events!(base_url, payloads)
+
+        assert Enum.count(events, &match?({:response_complete, _}, &1)) == 3
+        assert_received {:ws_open, _, _}
+        refute_received {:ws_open, _, _}
+
+        assert [
+                 %{"input" => [^first]},
+                 %{"previous_response_id" => "first", "input" => [^large]},
+                 %{"previous_response_id" => "second", "input" => [^last]}
+               ] = requests_for(agent)
+      end
+    end
+
+    test "plain fragments preserve exact JSON bytes at length boundaries and across UTF-8 splits" do
+      chunk = 256 * 1024
+      overhead = byte_size(Jason.encode!(%{"input" => ""}))
+
+      for size <- [125, 126, 65_535, 65_536, chunk, chunk + 1, 2 * chunk] do
+        payload = %{"input" => String.duplicate("x", size - overhead)}
+        frames = request_frames(%WebSocket{}, payload)
+        assert length(frames) == div(size + chunk - 1, chunk)
+
+        assert {:ok, _, [{:text, json}]} =
+                 WebSocket.decode(%WebSocket{}, IO.iodata_to_binary(frames))
+
+        assert json == Jason.encode!(payload)
+      end
+
+      payload = %{"input" => String.duplicate("x", chunk - overhead + 1) <> "🧪"}
+
+      assert [<<0x01, 1::1, _::bitstring>>, <<0x80, 1::1, _::bitstring>>] =
+               frames = request_frames(%WebSocket{}, payload)
+
+      assert {:ok, _, [{:text, json}]} =
+               WebSocket.decode(%WebSocket{}, IO.iodata_to_binary(frames))
+
+      assert json == Jason.encode!(payload)
+    end
+
+    test "only the first fragment signals compression and a fresh decoder can read each reset message" do
+      deflate = %WebSocket.Extension{
+        module: WebSocket.PerMessageDeflate,
+        params: [{"client_no_context_takeover", "true"}]
+      }
+
+      {:ok, extension} = WebSocket.PerMessageDeflate.init(deflate, [])
+      ws = %WebSocket{extensions: [extension]}
+      random = Base.encode64(:rand.bytes(520_000))
+      suffix = binary_part(random, byte_size(random) - 1024, 1024)
+
+      for text <- [random, suffix, String.duplicate("a", 600_000)] do
+        payload = %{"input" => text}
+        frames = request_frames(ws, payload)
+
+        if text == random do
+          assert [
+                   <<0x41, 1::1, _::bitstring>>,
+                   <<0x00, 1::1, _::bitstring>>,
+                   <<0x80, 1::1, _::bitstring>>
+                 ] = frames
+        end
+
+        {:ok, decoder} = WebSocket.PerMessageDeflate.init(deflate, [])
+
+        assert {:ok, _, [{:text, json}]} =
+                 WebSocket.decode(%WebSocket{extensions: [decoder]}, IO.iodata_to_binary(frames))
+
+        assert json == Jason.encode!(payload)
+      end
+    end
+
+    test "encoding fails before the first write and a failed write stops the message" do
+      assert {:error, %Jason.EncodeError{}} =
+               RequestSender.write(%WebSocket{}, %{"input" => <<255>>}, nil, fn _, _ ->
+                 flunk()
+               end)
+
+      payload = %{"input" => String.duplicate("x", 800_000)}
+
+      assert {:error, :closed, :econnreset} =
+               RequestSender.write(%WebSocket{}, payload, :start, fn
+                 :start, _frame -> {:ok, :sent_first}
+                 :sent_first, _frame -> {:error, :closed, :econnreset}
+               end)
+    end
   end
 
   test "streams websocket text frames through shared Responses event reducer" do
@@ -873,7 +980,16 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.SessionTest do
     end)
   end
 
-  defp start_wss_server!(scripts) when is_list(scripts) do
+  defp request_frames(websocket, payload) do
+    {:ok, reversed} =
+      RequestSender.write(websocket, payload, [], fn acc, frame ->
+        {:ok, [IO.iodata_to_binary(frame) | acc]}
+      end)
+
+    Enum.reverse(reversed)
+  end
+
+  defp start_wss_server!(scripts, socket_opts \\ []) when is_list(scripts) do
     {:ok, agent} =
       start_supervised(
         {Agent,
@@ -887,7 +1003,9 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.SessionTest do
       )
 
     {base_url, _port} =
-      start_http_server!({__MODULE__.ScriptedWssPlug, agent: agent, observer: self()})
+      start_http_server!(
+        {__MODULE__.ScriptedWssPlug, agent: agent, observer: self(), socket_opts: socket_opts}
+      )
 
     {base_url, agent}
   end
@@ -923,8 +1041,14 @@ defmodule IntellectualClub.Llm.Providers.ResponsesWss.SessionTest do
         session_ids: get_req_header(conn, "session-id")
       }
 
+      socket_opts = Keyword.get(opts, :socket_opts, [])
+
       conn
-      |> WebSockAdapter.upgrade(__MODULE__.ScriptedWssSocket, state, timeout: 60_000)
+      |> WebSockAdapter.upgrade(
+        __MODULE__.ScriptedWssSocket,
+        state,
+        [timeout: 60_000] ++ socket_opts
+      )
       |> halt()
     end
 
