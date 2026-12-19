@@ -733,6 +733,13 @@ const addSafeExternalLinkTargets = (root: HTMLElement) => {
   });
 };
 
+const applyImageLoadingDefaults = (root: HTMLElement) => {
+  root.querySelectorAll<HTMLImageElement>('img').forEach((image) => {
+    image.setAttribute('loading', 'lazy');
+    image.setAttribute('decoding', 'async');
+  });
+};
+
 const resolveAttachmentReferences = (root: HTMLElement) => {
   const fileReference = /^file:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu;
 
@@ -791,9 +798,13 @@ export const renderChatMessageHtml = (
   }
 
   const sanitized = DOMPurify.sanitize(wrapper.innerHTML, SANITIZE_OPTIONS);
+  const sanitizedTemplate = document.createElement('template');
   const sanitizedWrapper = document.createElement('div');
+  // Keep sanitized HTML inert while adding link targets and lazy-loading attributes.
+  sanitizedTemplate.content.append(sanitizedWrapper);
   sanitizedWrapper.innerHTML = sanitized;
   addSafeExternalLinkTargets(sanitizedWrapper);
+  applyImageLoadingDefaults(sanitizedWrapper);
   return wrapTables(sanitizedWrapper.innerHTML);
 };
 

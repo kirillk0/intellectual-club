@@ -6,7 +6,7 @@
     :style="sizeStyle"
     aria-hidden="true"
   >
-    <img v-if="src" :src="src" :alt="alt" />
+    <img v-if="src" :src="src" :alt="alt" loading="lazy" decoding="async" />
     <span v-else>{{ fallback }}</span>
   </div>
 </template>

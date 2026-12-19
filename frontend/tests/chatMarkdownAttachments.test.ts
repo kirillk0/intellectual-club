@@ -24,6 +24,19 @@ describe('chat Markdown attachment references', () => {
     expect(image.getAttribute('src')).toBe(`${fileUrl}?inline=1`);
     expect(image.alt).toBe('Signature');
     expect(image.classList.contains('chat-attachment-image')).toBe(true);
+    expect(image.getAttribute('loading')).toBe('lazy');
+    expect(image.getAttribute('decoding')).toBe('async');
+  });
+
+  it('enforces lazy loading and async decoding on all rendered images', () => {
+    const root = render(`![External](https://example.com/photo.png)\n\n<img src="file://${fileId}" loading="eager" decoding="sync">`);
+    const images = Array.from(root.querySelectorAll('img'));
+
+    expect(images).toHaveLength(2);
+    for (const image of images) {
+      expect(image.getAttribute('loading')).toBe('lazy');
+      expect(image.getAttribute('decoding')).toBe('async');
+    }
   });
 
   it('supports reference-style Markdown, multiple files and uppercase UUIDs', () => {
