@@ -202,7 +202,7 @@ defmodule IntellectualClub.Llm.ModelDiscoveryTest do
                  auth_method: "api_key",
                  base_url: "http://127.0.0.1:1",
                  api_key: nil,
-                 oauth_refresh_token: nil
+                 auth_data: nil
                })
     end
 

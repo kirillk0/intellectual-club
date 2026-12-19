@@ -12,12 +12,15 @@ defmodule IntellectualClub.Llm.Providers.Responses.ModelDiscovery do
 
   @spec list_models(map()) :: {:ok, [model_option()]} | {:error, String.t()}
   def list_models(provider) when is_map(provider) do
+    chatgpt? = Map.get(provider, :auth_method) == "chatgpt_oauth"
+    params = if chatgpt?, do: %{}, else: %{"client_version" => "1.0.0"}
+
     with {:ok, endpoint} <- resolve_endpoint(provider),
          {:ok, token} <- bearer_token(provider),
          {:ok, url} <-
            CommonModelDiscovery.models_url(
              Map.put(provider, :base_url, endpoint.http_base_url),
-             %{"client_version" => "1.0.0"}
+             params
            ),
          {:ok, body} <-
            CommonModelDiscovery.request_json(
@@ -32,9 +35,15 @@ defmodule IntellectualClub.Llm.Providers.Responses.ModelDiscovery do
                token
              )
            ) do
-      parse_models(body)
+      if chatgpt?, do: parse_plan_models(body), else: parse_models(body)
     end
   end
+
+  defp parse_plan_models(%{"models" => models}) when is_list(models) do
+    parse_models(%{"models" => Enum.filter(models, &match?(%{"visibility" => "list"}, &1))})
+  end
+
+  defp parse_plan_models(body), do: parse_models(body)
 
   defp resolve_endpoint(provider) do
     case Endpoint.resolve(Map.get(provider, :base_url)) do
@@ -68,7 +77,7 @@ defmodule IntellectualClub.Llm.Providers.Responses.ModelDiscovery do
       provider_id: Map.get(provider, :id),
       auth_method: Map.get(provider, :auth_method),
       api_key: Map.get(provider, :api_key),
-      oauth_refresh_token: Map.get(provider, :oauth_refresh_token)
+      actor_id: Map.get(provider, :owner_id)
     })
   end
 

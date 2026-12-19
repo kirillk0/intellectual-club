@@ -176,14 +176,15 @@ export async function jsonApiCreate<TAttributes extends Record<string, unknown> 
   basePath: string,
   type: string,
   attributes: Record<string, unknown>,
-  params?: URLSearchParams
+  params?: URLSearchParams,
+  options: Pick<ApiRequestOptions, 'showErrorBanner'> = {}
 ): Promise<JsonApiMutationResponse<TAttributes>> {
   const qs = params?.toString();
   const url = qs ? `${basePath}?${qs}` : basePath;
   return api.post<JsonApiMutationResponse<TAttributes>>(
     url,
     { data: { type, attributes } },
-    { headers: jsonApiHeaders() }
+    { ...options, headers: jsonApiHeaders() }
   );
 }
 
@@ -192,14 +193,15 @@ export async function jsonApiUpdate<TAttributes extends Record<string, unknown> 
   type: string,
   id: number,
   attributes: Record<string, unknown>,
-  params?: URLSearchParams
+  params?: URLSearchParams,
+  options: Pick<ApiRequestOptions, 'showErrorBanner'> = {}
 ): Promise<JsonApiMutationResponse<TAttributes>> {
   const qs = params?.toString();
   const url = qs ? `${basePath}/${id}?${qs}` : `${basePath}/${id}`;
   return api.patch<JsonApiMutationResponse<TAttributes>>(
     url,
     { data: { type, id: String(id), attributes } },
-    { headers: jsonApiHeaders() }
+    { ...options, headers: jsonApiHeaders() }
   );
 }
 

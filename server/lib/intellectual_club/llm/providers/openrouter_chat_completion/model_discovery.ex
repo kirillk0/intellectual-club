@@ -39,7 +39,7 @@ defmodule IntellectualClub.Llm.Providers.OpenRouterChatCompletion.ModelDiscovery
       provider_id: Map.get(provider, :id),
       auth_method: Map.get(provider, :auth_method),
       api_key: Map.get(provider, :api_key),
-      oauth_refresh_token: Map.get(provider, :oauth_refresh_token)
+      actor_id: Map.get(provider, :owner_id)
     })
   end
 

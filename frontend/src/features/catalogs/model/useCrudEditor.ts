@@ -1,8 +1,11 @@
 import { computed, reactive, ref, watch, type Reactive } from 'vue';
 import { useQuery } from '@tanstack/vue-query';
 import { useRoute } from 'vue-router';
+import { isHttpError } from '@/api/client';
 import type { JsonApiResource, JsonApiSingleResponse } from '@/api/jsonApi';
 import {
+  fieldErrorsFromJsonApiErrors,
+  getJsonApiErrors,
   jsonApiCreate,
   jsonApiDelete,
   jsonApiGet,
@@ -86,6 +89,7 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
   defaultForm: () => TForm;
   fromApi: (resource: JsonApiResource) => Partial<TForm>;
   toAttributes: (form: CrudFormState<TForm>) => Record<string, unknown>;
+  sensitiveAttribute?: { name: string; error: string };
   normalizeForDirty?: (form: CrudDirtyForm<TForm>) => unknown;
   duplicatePath?: (id: number) => string;
   preserveQueryKeys?: string[];
@@ -423,12 +427,24 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
     loadError.value = null;
     saving.value = true;
 
+    let sensitive: typeof options.sensitiveAttribute;
     try {
       const attrs = options.toAttributes(form);
+      if (options.sensitiveAttribute && attrs[options.sensitiveAttribute.name] != null) {
+        sensitive = options.sensitiveAttribute;
+      }
+      // A server diagnostic can echo the submitted secret, including in the global banner.
+      const requestOptions = sensitive ? [{ showErrorBanner: (error: unknown) => !isHttpError(error) }] : [];
       let savedDocument: JsonApiSingleResponse;
 
       if (isCreating.value) {
-        const created = await jsonApiCreate(options.basePath, options.type, attrs, documentQuery('save'));
+        const created = await jsonApiCreate(
+          options.basePath,
+          options.type,
+          attrs,
+          documentQuery('save'),
+          ...requestOptions
+        );
         if (sessionVersion !== writeSession) return false;
         if (options.afterSave) await options.afterSave(created);
         if (sessionVersion !== writeSession) return false;
@@ -453,7 +469,8 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
           options.type,
           writeId,
           attrs,
-          documentQuery('save')
+          documentQuery('save'),
+          ...requestOptions
         );
         if (sessionVersion !== writeSession || (numericId.value ?? createdId.value) !== writeId) return false;
         if (options.afterSave) await options.afterSave(updated);
@@ -480,6 +497,15 @@ export function useCrudEditor<TForm extends Record<string, unknown>>(options: {
 
       return true;
     } catch (error) {
+      if (sensitive && isHttpError(error)) {
+        const fields = Object.keys(fieldErrorsFromJsonApiErrors(getJsonApiErrors(error) ?? []));
+        if (!fields.length) fields.push(sensitive.name);
+        for (const path of fields) {
+          const [field] = path.split('/');
+          errors.setField(field, field === sensitive.name ? sensitive.error : 'Invalid value');
+        }
+        return false;
+      }
       if (errors.setFromApiError(error)) return false;
       console.error(error);
       alert('Failed to save record.');

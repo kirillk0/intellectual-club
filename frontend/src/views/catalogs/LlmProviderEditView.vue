@@ -94,6 +94,7 @@
             <EditableCombobox
               v-model="form.base_url"
               :options="baseUrlSuggestions"
+              :option-hints="baseUrlHints"
               :placeholder="baseUrlPlaceholder"
               toggle-label="Show base URL options"
             />
@@ -127,7 +128,7 @@
             Auth method
             <select v-model="form.auth_method" class="full" @change="errors.clearField('auth_method')">
               <option v-for="opt in authMethodOptions" :key="opt.value" :value="opt.value">
-                {{ opt.label }}
+                {{ translate(opt.label) }}
               </option>
             </select>
             <div v-if="errors.hasField('auth_method')" class="error-text">
@@ -158,69 +159,70 @@
                 placeholder="Stored on server"
                 @input="
                   errors.clearField('api_key');
-                  clearApiKey = false;
+                  form.clearCredential = false;
                 "
               />
               <button
                 type="button"
                 class="danger"
                 :disabled="!apiKeyPresent || saving || loading"
-                @click="markApiKeyForClear"
+                @click="resetCredentialDraft(true)"
                 title="Remove the stored API key on the server."
               >
                 Clear
               </button>
             </div>
             <div v-if="errors.hasField('api_key')" class="error-text">{{ errors.messageFor('api_key') }}</div>
-            <div v-if="clearApiKey" class="muted" style="margin-top: 6px">API key will be removed on save.</div>
+            <div v-if="form.clearCredential" class="muted" style="margin-top: 6px">API key will be removed on save.</div>
           </label>
 
-          <label
-            v-if="showsOauthRefreshTokenCredential"
-            :class="{ 'field-error': errors.hasField('oauth_refresh_token') }"
-          >
-            Refresh token
-            <div class="flex" style="justify-content: space-between; gap: 10px; align-items: baseline">
-              <div class="muted" style="font-size: 0.85rem">
-                Write-only. Stored on the server and not displayed once saved.
-              </div>
-              <span
-                class="badge"
-                :class="oauthRefreshTokenPresent ? '' : 'muted'"
-                :title="oauthRefreshTokenPresent ? 'Refresh token is set' : 'Refresh token is not set'"
-              >
-                {{ oauthRefreshTokenPresent ? 'set' : 'not set' }}
+          <div v-if="showsAuthData" class="stack oauth-credential" :class="{ 'field-error': errors.hasField('auth_data') }">
+            <div class="flex">
+              <label :for="credentialId">{{ translate(isChatgpt ? 'IC Authenticator JSON' : 'Refresh token') }}</label>
+              <span class="badge" :class="{ muted: !authDataPresent }"
+                :title="translate(authDataPresent ? 'Credential is set' : 'Credential is not set')">
+                {{ translate(authDataPresent ? 'set' : 'not set') }}
               </span>
             </div>
-            <div class="flex" style="gap: 8px; align-items: center">
+            <template v-if="isChatgpt">
+              <div>{{ translate('In IC Authenticator, choose “Sign in with ChatGPT” and paste the one-line JSON here.') }}</div>
+              <strong>{{ translate('Use this JSON for one provider only. Sign in again for each additional provider.') }}</strong>
+            </template>
+            <div v-else class="muted">{{ translate('Paste the refresh token from IC Authenticator or the CLI.') }}</div>
+            <div class="flex credential-input">
               <input
-                v-model="form.oauth_refresh_token"
+                :id="credentialId"
+                :key="form.auth_method"
+                v-model="form.oauthInput"
                 type="password"
                 class="full"
-                autocomplete="new-password"
-                placeholder="Stored on server"
-                @input="
-                  errors.clearField('oauth_refresh_token');
-                  clearOauthRefreshToken = false;
-                "
+                autocomplete="off"
+                spellcheck="false"
+                :placeholder="oauthPlaceholder"
+                :aria-invalid="errors.hasField('auth_data')"
+                @input="errors.clearField('auth_data'); form.clearCredential = false"
               />
-              <button
-                type="button"
-                class="danger"
-                :disabled="!oauthRefreshTokenPresent || saving || loading"
-                @click="markOauthRefreshTokenForClear"
-                title="Remove the stored refresh token on the server."
-              >
-                Clear
+              <button type="button" class="danger" :disabled="!authDataPresent || saving || loading"
+                @click="resetCredentialDraft(true)" :title="translate('Remove the stored credential on the server.')">
+                {{ translate('Clear') }}
               </button>
             </div>
-            <div v-if="errors.hasField('oauth_refresh_token')" class="error-text">
-              {{ errors.messageFor('oauth_refresh_token') }}
+            <div v-if="errors.hasField('auth_data')" class="error-text" role="alert">
+              {{ translate(errors.messageFor('auth_data')) }}
             </div>
-            <div v-if="clearOauthRefreshToken" class="muted" style="margin-top: 6px">
-              Refresh token will be removed on save.
+            <div class="muted">{{ translate(form.clearCredential ? 'Credential will be removed on save.' : 'Write-only. Stored on the server and not displayed once saved.') }}</div>
+            <div v-if="isChatgpt && form.registrationJson" class="flex reconnect">
+              <button type="button" @click="copyRegistration" aria-live="polite">
+                {{ translate(registrationCopied ? 'Copied' : 'Copy for Reconnect') }}
+              </button>
+              <span class="muted">{{ translate('Optional: paste these two IDs into Reconnect in IC Authenticator before signing in again.') }}</span>
             </div>
-          </label>
+            <div v-if="isChatgpt" class="flex oauth-links">
+              <span>{{ translate('Base URL') }}: <code>https://api.openai.com/v1</code>
+                {{ translate('or') }} <code>wss://api.openai.com/v1</code></span>
+              <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">{{ translate('ChatGPT usage') }}</a>
+            </div>
+          </div>
           </div>
         </fieldset>
       </div>
@@ -230,10 +232,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue';
 import { useQuery } from '@tanstack/vue-query';
 import { api } from '@/api/client';
 import { translate } from '@/i18n';
+import { copyTextWithFallback } from '@/utils/clipboard';
 import CrudHeader from '@/components/CrudHeader.vue';
 import RemoteUpdateNotice from '@/components/RemoteUpdateNotice.vue';
 import EditableCombobox from '@/components/EditableCombobox.vue';
@@ -275,7 +278,9 @@ type ProviderForm = {
   auth_method: string;
   base_url: string;
   api_key: string;
-  oauth_refresh_token: string;
+  oauthInput: string;
+  clearCredential: boolean;
+  registrationJson: string;
   credentials_present: string[];
   can_edit: boolean;
   shared_incoming: boolean;
@@ -295,6 +300,7 @@ type ProviderTypeMetadata = {
   default_auth_method: string;
   auth_methods: ProviderAuthMethodMetadata[];
   base_url_options: string[];
+  base_url_hints?: Record<string, string> | null;
   default_base_url?: string | null;
   supports_model_discovery: boolean;
   supports_hosted_web_search: boolean;
@@ -305,6 +311,14 @@ type ProviderTypeMetadata = {
 type ProviderTypesResponse = {
   types: ProviderTypeMetadata[];
 };
+
+function registrationJson(value: unknown): string {
+  if (!value || typeof value !== 'object') return '';
+  const { ext_agent_host_id, client_id } = value as Record<string, unknown>;
+  if (typeof ext_agent_host_id !== 'string' || !ext_agent_host_id.trim()) return '';
+  if (typeof client_id !== 'string' || !client_id.trim()) return '';
+  return JSON.stringify({ ext_agent_host_id, client_id });
+}
 
 function fromApi(resource: JsonApiResource): Partial<ProviderForm> {
   const attrs = (resource.attributes || {}) as Record<string, unknown>;
@@ -318,7 +332,7 @@ function fromApi(resource: JsonApiResource): Partial<ProviderForm> {
     auth_method: String(attrs.auth_method || 'api_key'),
     base_url: String(attrs.base_url || ''),
     api_key: '',
-    oauth_refresh_token: '',
+    registrationJson: attrs.can_edit === false ? '' : registrationJson(attrs.chatgpt_registration),
     header_rows: attrs.can_edit !== false && attrs.custom_headers && typeof attrs.custom_headers === 'object'
       ? Object.entries(attrs.custom_headers).flatMap(([name, value]) => typeof value === 'string' ? [headerRow(name, value)] : [])
       : [],
@@ -329,8 +343,7 @@ function fromApi(resource: JsonApiResource): Partial<ProviderForm> {
   };
 }
 
-const clearApiKey = ref(false);
-const clearOauthRefreshToken = ref(false);
+const credentialId = useId();
 const providerTypesQuery = useQuery<ProviderTypeMetadata[]>({
   queryKey: serverStateKeys.reference('llm-provider-types', 'metadata'),
   queryFn: async ({ signal }) => {
@@ -348,6 +361,10 @@ const providerTypesLoadError = computed(() => {
 
 const editor = useCrudEditor<ProviderForm>({
   type: 'llm-providers',
+  sensitiveAttribute: {
+    name: 'auth_data',
+    error: 'Could not save credentials. Check the data from IC Authenticator or the CLI and try again.',
+  },
   basePath: '/api/ash/llm-providers',
   indexPath: '/catalogs/llm-providers',
   editPath: (id) => `/catalogs/llm-providers/${id}`,
@@ -357,7 +374,9 @@ const editor = useCrudEditor<ProviderForm>({
     auth_method: 'api_key',
     base_url: '',
     api_key: '',
-    oauth_refresh_token: '',
+    oauthInput: '',
+    clearCredential: false,
+    registrationJson: '',
     credentials_present: [],
     header_rows: [],
     can_edit: true,
@@ -375,14 +394,13 @@ const editor = useCrudEditor<ProviderForm>({
     if (JSON.stringify(form.header_rows) !== JSON.stringify(editor.base.value.header_rows)) {
       attrs.custom_headers = Object.fromEntries(form.header_rows.map(({ name, value }) => [name.trim(), value]));
     }
-    const apiKey = form.api_key.trim();
-    const refreshToken = form.oauth_refresh_token.trim();
-
-    if (apiKey) attrs.api_key = apiKey;
-    if (refreshToken) attrs.oauth_refresh_token = refreshToken;
-
-    if (clearApiKey.value && !apiKey) attrs.api_key = null;
-    if (clearOauthRefreshToken.value && !refreshToken) attrs.oauth_refresh_token = null;
+    if (showsApiKeyCredential.value) {
+      if (form.api_key.trim()) attrs.api_key = form.api_key.trim();
+      else if (form.clearCredential) attrs.api_key = null;
+    } else if (showsAuthData.value) {
+      if (authData.value) attrs.auth_data = authData.value;
+      else if (form.clearCredential && authDataPresent.value) attrs.auth_data = null;
+    }
 
     return attrs;
   },
@@ -393,9 +411,8 @@ const editor = useCrudEditor<ProviderForm>({
     base_url: form.base_url,
     header_rows: form.header_rows.map(({ name, value }) => [name, value]),
     api_key_set: Boolean(form.api_key.trim()),
-    oauth_refresh_token_set: Boolean(form.oauth_refresh_token.trim()),
-    clear_api_key: Boolean(clearApiKey.value),
-    clear_oauth_refresh_token: Boolean(clearOauthRefreshToken.value),
+    oauth_input_set: Boolean(form.oauthInput.trim()),
+    clear_credential: form.clearCredential,
   }),
   duplicatePath: (id) => `/api/ash/llm-providers/${id}/duplicate`,
 });
@@ -423,9 +440,22 @@ const sharedReadonly = computed(() => !isNew.value && form.can_edit === false);
 const headerDirty = computed(() => dirty.value && !loading.value && !loadError.value);
 const providerTab = useEditorTabState<'settings' | 'credentials'>('llm-provider', 'settings');
 const apiKeyPresent = computed(() => (form.credentials_present || []).includes('api_key'));
-const oauthRefreshTokenPresent = computed(() =>
-  (form.credentials_present || []).includes('oauth_refresh_token')
+const authDataPresent = computed(() =>
+  form.auth_method === editor.base.value.auth_method && form.credentials_present.includes('auth_data')
 );
+
+const registrationCopied = ref(false);
+let copyTimer: number | undefined;
+async function copyRegistration() {
+  const copied = await copyTextWithFallback(form.registrationJson, {
+    promptLabel: translate('Copy the registration JSON for Reconnect manually:'),
+  });
+  if (!copied) return;
+  registrationCopied.value = true;
+  window.clearTimeout(copyTimer);
+  copyTimer = window.setTimeout(() => { registrationCopied.value = false; }, 1800);
+}
+onBeforeUnmount(() => window.clearTimeout(copyTimer));
 
 const providerTypesByType = computed(() => {
   const map = new Map<string, ProviderTypeMetadata>();
@@ -466,7 +496,11 @@ function fallbackAuthMethods(): ProviderAuthMethodMetadata[] {
   const method = String(form.auth_method || 'api_key').trim() || 'api_key';
 
   if (method === 'openai_oauth_refresh_token') {
-    return [{ value: method, label: 'OpenAI OAuth (Refresh token)', credential: 'oauth_refresh_token' }];
+    return [{ value: method, label: 'OpenAI OAuth (Codex)', credential: 'auth_data' }];
+  }
+
+  if (method === 'chatgpt_oauth') {
+    return [{ value: method, label: 'Sign in with ChatGPT', credential: 'auth_data' }];
   }
 
   if (method === 'api_key') {
@@ -476,22 +510,37 @@ function fallbackAuthMethods(): ProviderAuthMethodMetadata[] {
   return [{ value: method, label: method, credential: null }];
 }
 
-const authMethodOptions = computed(() => {
-  const methods = currentProviderType.value?.auth_methods || fallbackAuthMethods();
-  return methods.map((method) => ({ value: method.value, label: method.label }));
-});
-
-const selectedAuthMethod = computed(() => {
-  const methods = currentProviderType.value?.auth_methods || fallbackAuthMethods();
-  return methods.find((method) => method.value === form.auth_method) || methods[0] || null;
-});
-const selectedCredential = computed(() => selectedAuthMethod.value?.credential || null);
-const showsApiKeyCredential = computed(() => selectedCredential.value === 'api_key');
-const showsOauthRefreshTokenCredential = computed(
-  () => selectedCredential.value === 'oauth_refresh_token'
+const authMethodOptions = computed(() => currentProviderType.value?.auth_methods || fallbackAuthMethods());
+const selectedAuthMethod = computed(() => authMethodOptions.value.find((method) => method.value === form.auth_method));
+const showsApiKeyCredential = computed(() => selectedAuthMethod.value?.credential === 'api_key');
+const isChatgpt = computed(() => form.auth_method === 'chatgpt_oauth');
+const showsAuthData = computed(() =>
+  selectedAuthMethod.value?.credential === 'auth_data' &&
+  (isChatgpt.value || form.auth_method === 'openai_oauth_refresh_token')
 );
+const oauthPlaceholder = computed(() => {
+  if (authDataPresent.value && !form.clearCredential) return translate('Leave blank to keep the stored value');
+  return translate(isChatgpt.value ? 'Paste JSON' : 'Refresh token');
+});
+const authData = computed(() => {
+  const input = form.oauthInput.trim();
+  if (!input || !showsAuthData.value) return null;
+  if (!isChatgpt.value) return { refresh_token: input };
+  try {
+    const parsed: unknown = JSON.parse(input);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    // JSON parser diagnostics can contain fragments of the secret.
+    return null;
+  }
+});
 
 const baseUrlSuggestions = computed(() => currentProviderType.value?.base_url_options || []);
+const baseUrlHints = computed(() => {
+  const hints = currentProviderType.value?.base_url_hints;
+  if (!hints) return undefined;
+  return Object.fromEntries(Object.entries(hints).map(([url, hint]) => [url, translate(hint)]));
+});
 const baseUrlPlaceholder = computed(
   () => currentProviderType.value?.default_base_url || baseUrlSuggestions.value[0] || ''
 );
@@ -535,30 +584,18 @@ watch(
 watch(
   () => form.auth_method,
   () => {
-    if (selectedCredential.value === 'api_key') {
-      form.oauth_refresh_token = '';
-      clearOauthRefreshToken.value = false;
-    } else if (selectedCredential.value === 'oauth_refresh_token') {
-      form.api_key = '';
-      clearApiKey.value = false;
-    } else {
-      form.api_key = '';
-      form.oauth_refresh_token = '';
-      clearApiKey.value = false;
-      clearOauthRefreshToken.value = false;
-    }
+    resetCredentialDraft();
+    registrationCopied.value = false;
   }
 );
 
-const markApiKeyForClear = () => {
-  clearApiKey.value = true;
+function resetCredentialDraft(clear = false) {
+  form.clearCredential = clear;
   form.api_key = '';
-};
-
-const markOauthRefreshTokenForClear = () => {
-  clearOauthRefreshToken.value = true;
-  form.oauth_refresh_token = '';
-};
+  form.oauthInput = '';
+  errors.clearField('api_key');
+  errors.clearField('auth_data');
+}
 
 const totalCount = editor.totalCount;
 const positionNumber = editor.positionNumber;
@@ -574,19 +611,28 @@ const save = async () => {
     errors.setField('custom_headers', headerError);
     return;
   }
+  if (showsAuthData.value && !authData.value && (form.oauthInput.trim() || !authDataPresent.value)) {
+    providerTab.value = 'credentials';
+    errors.setField('auth_data', isChatgpt.value
+      ? 'Paste a valid JSON object from IC Authenticator.'
+      : 'Enter a refresh token.');
+    return;
+  }
   const saved = await editor.save();
-  if (!saved && errors.hasField('custom_headers')) providerTab.value = 'settings';
-  if (!saved) return;
+  if (!saved) {
+    if (errors.hasField('auth_data') || errors.hasField('auth_method')) {
+      providerTab.value = 'credentials';
+    } else if (errors.hasField('custom_headers') || errors.hasField('base_url') || errors.hasField('type')) {
+      providerTab.value = 'settings';
+    }
+    return;
+  }
   showHeaderValues.value = false;
-  clearApiKey.value = false;
-  clearOauthRefreshToken.value = false;
   await editor.reloadRemoteDocument();
 };
 const reset = () => {
   if (busy.value) return;
   showHeaderValues.value = false;
-  clearApiKey.value = false;
-  clearOauthRefreshToken.value = false;
   editor.reset();
 };
 const remove = editor.remove;
@@ -596,6 +642,16 @@ const goList = editor.goList;
 </script>
 
 <style scoped>
+.oauth-credential {
+  font-size: 0.9rem;
+}
+
+.credential-input input { min-width: 0; }
+.reconnect, .oauth-links { flex-wrap: wrap; }
+.reconnect button { font-size: 0.85rem; padding: 4px 8px; }
+.oauth-links { justify-content: space-between; overflow-wrap: anywhere; }
+.oauth-links a { color: var(--color-primary); text-decoration: underline; }
+
 .header-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) auto;

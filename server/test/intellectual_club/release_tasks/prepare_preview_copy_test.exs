@@ -154,12 +154,20 @@ defmodule IntellectualClub.ReleaseTasks.PreparePreviewCopyTest do
           auth_method: :openai_oauth_refresh_token,
           base_url: "https://api.openai.com/v1",
           api_key: nil,
-          oauth_refresh_token: "rt_main_instance"
+          auth_data: %{"refresh_token" => "rt_main_instance"}
         )
 
       api_key_provider = create_provider!(actor, type: :openrouter_chat_completion)
 
-      assert {:ok, %{oauth_refresh_tokens_cleared: 1}} = PreparePreviewCopy.run()
+      plan =
+        create_provider!(actor,
+          type: :responses,
+          auth_method: :chatgpt_oauth,
+          auth_data: chatgpt_credentials()
+        )
+
+      assert {:ok, %{oauth_refresh_tokens_cleared: 2}} = PreparePreviewCopy.run()
+      assert is_nil(Ash.get!(LlmProvider, plan.id, actor: actor).auth_data)
 
       cleared =
         LlmProvider
@@ -168,7 +176,7 @@ defmodule IntellectualClub.ReleaseTasks.PreparePreviewCopyTest do
         |> Ash.read_one!(actor: actor)
 
       assert cleared.auth_method == "openai_oauth_refresh_token"
-      assert is_nil(cleared.oauth_refresh_token)
+      assert is_nil(cleared.auth_data)
       assert cleared.credentials_present == []
 
       assert Ash.get!(LlmProvider, api_key_provider.id, actor: actor).api_key == "test-key"
@@ -190,7 +198,7 @@ defmodule IntellectualClub.ReleaseTasks.PreparePreviewCopyTest do
       auth_method: :openai_oauth_refresh_token,
       base_url: "https://api.openai.com/v1",
       api_key: nil,
-      oauth_refresh_token: "rt_main_instance"
+      auth_data: %{"refresh_token" => "rt_main_instance"}
     )
 
     assert {:ok, first} = PreparePreviewCopy.run()

@@ -38,6 +38,7 @@ defmodule IntellectualClub.Llm do
             :auth_method,
             :base_url,
             :editable_custom_headers,
+            :chatgpt_registration,
             :credentials_present,
             :can_edit,
             :shared_incoming,

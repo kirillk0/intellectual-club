@@ -4,6 +4,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-exec "${SCRIPT_DIR}/build-macos-app" \
+export IC_BUNDLE_BUILD_VERSION="${IC_BUNDLE_BUILD_VERSION:-$(date -u +%s)}"
+
+"${SCRIPT_DIR}/build-macos-app" \
   --mode "${IC_DEV_RELEASE_ENV:-dev}" \
   --output "build/dev"
+
+exec "${SCRIPT_DIR}/build-macos-native-tools" --output "build/dev"

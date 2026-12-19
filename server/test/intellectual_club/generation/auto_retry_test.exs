@@ -81,7 +81,9 @@ defmodule IntellectualClub.Generation.AutoRetryTest do
             auth_method: :openai_oauth_refresh_token,
             base_url: "https://api.openai.com/v1",
             api_key: nil,
-            oauth_refresh_token: "rt_retry_transport_#{System.unique_integer([:positive])}"
+            auth_data: %{
+              "refresh_token" => "rt_retry_transport_#{System.unique_integer([:positive])}"
+            }
           },
           "Please fail OAuth refresh"
         )

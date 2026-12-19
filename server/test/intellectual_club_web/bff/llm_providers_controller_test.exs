@@ -46,8 +46,18 @@ defmodule IntellectualClubWeb.Bff.LlmProvidersControllerTest do
 
       assert Enum.any?(responses["auth_methods"], fn method ->
                method["value"] == "openai_oauth_refresh_token" and
-                 method["credential"] == "oauth_refresh_token"
+                 method["credential"] == "auth_data"
              end)
+
+      assert Enum.any?(
+               responses["auth_methods"],
+               &(&1["value"] == "chatgpt_oauth" and &1["credential"] == "auth_data")
+             )
+
+      assert responses["base_url_hints"]["https://api.openai.com/v1"] =~ "Sign in with ChatGPT"
+
+      assert responses["base_url_hints"]["wss://api.openai.com/v1"] ==
+               "OpenAI API key or Sign in with ChatGPT · WebSocket"
 
       assert responses_wss["label"] == "Responses API (WSS)"
       assert responses_wss["selectable"] == false
@@ -257,6 +267,39 @@ defmodule IntellectualClubWeb.Bff.LlmProvidersControllerTest do
         assert request.query_string == unquote(query)
         for header <- unquote(Macro.escape(headers)), do: assert(header in request.headers)
       end
+    end
+
+    test "a plan provider uses its bearer and lists only visible models in server order", %{
+      conn: conn
+    } do
+      %{user: actor} = fixture = user_fixture()
+
+      models = [
+        %{"slug" => "visible-b", "display_name" => "B", "visibility" => "list"},
+        %{"slug" => "hidden", "visibility" => "hidden"},
+        %{"slug" => "visible-a", "display_name" => "A", "visibility" => "list"}
+      ]
+
+      {base_url, agent} =
+        start_scripted_server!(%{"/v1/models" => [{200, %{"models" => models}}]},
+          response: :json,
+          record: :query
+        )
+
+      provider =
+        create_provider!(actor,
+          type: :responses,
+          base_url: base_url <> "/v1",
+          auth_method: :chatgpt_oauth,
+          auth_data: chatgpt_credentials()
+        )
+
+      assert %{"models" => [%{"id" => "visible-b", "label" => "B"}, %{"id" => "visible-a"}]} =
+               conn |> sign_in_conn(fixture) |> get_models(provider) |> json_response(200)
+
+      assert [request] = scripted_requests(agent, "/v1/models")
+      assert request.query_string == ""
+      assert {"authorization", "Bearer current-private"} in request.headers
     end
 
     test "returns an empty list for demo providers", %{conn: conn} do

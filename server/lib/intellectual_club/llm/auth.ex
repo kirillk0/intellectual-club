@@ -1,21 +1,17 @@
 defmodule IntellectualClub.Llm.Auth do
   @moduledoc """
-  Provider auth utilities.
-
-  This module returns a bearer token string that can be used as:
-  `Authorization: Bearer <token>`.
+  Resolves API keys or provider-owned OAuth sessions into bearer tokens.
   """
-
   alias IntellectualClub.Llm.Auth.OpenAIOAuth
 
-  @type auth_method :: String.t()
-
-  @spec get_bearer_token(%{
+  @type options :: %{
           optional(:provider_id) => integer() | nil,
-          optional(:auth_method) => auth_method() | nil,
-          optional(:api_key) => String.t() | nil,
-          optional(:oauth_refresh_token) => String.t() | nil
-        }) :: {:ok, String.t()} | {:error, String.t()}
+          optional(:actor_id) => integer() | nil,
+          optional(:auth_method) => String.t() | nil,
+          optional(:api_key) => String.t() | nil
+        }
+
+  @spec get_bearer_token(options()) :: {:ok, String.t()} | {:error, String.t()}
   def get_bearer_token(opts) when is_map(opts) do
     case get_bearer_token_with_meta(opts) do
       {:ok, token} -> {:ok, token}
@@ -23,49 +19,21 @@ defmodule IntellectualClub.Llm.Auth do
     end
   end
 
-  @spec get_bearer_token_with_meta(%{
-          optional(:provider_id) => integer() | nil,
-          optional(:auth_method) => auth_method() | nil,
-          optional(:api_key) => String.t() | nil,
-          optional(:oauth_refresh_token) => String.t() | nil
-        }) :: {:ok, String.t()} | {:error, String.t(), OpenAIOAuth.error_meta()}
+  @spec get_bearer_token_with_meta(options()) ::
+          {:ok, String.t()} | {:error, String.t(), OpenAIOAuth.error_meta()}
   def get_bearer_token_with_meta(opts) when is_map(opts) do
-    provider_id = Map.get(opts, :provider_id)
-    auth_method = normalize_auth_method(Map.get(opts, :auth_method))
+    case String.trim(Map.get(opts, :auth_method) || "") do
+      method when method in ["openai_oauth_refresh_token", "chatgpt_oauth"] ->
+        OpenAIOAuth.for_provider(method, Map.get(opts, :provider_id), Map.get(opts, :actor_id))
 
-    case auth_method do
-      "api_key" ->
-        api_key = Map.get(opts, :api_key)
+      _ ->
+        key = Map.get(opts, :api_key)
 
-        if blank?(api_key) do
+        if is_binary(key) and String.trim(key) != "" do
+          {:ok, String.trim(key)}
+        else
           {:error, "Provider API key is not set", %{retryable: false, error_kind: "auth"}}
-        else
-          {:ok, String.trim(api_key)}
-        end
-
-      "openai_oauth_refresh_token" ->
-        refresh_token = Map.get(opts, :oauth_refresh_token)
-
-        if blank?(refresh_token) do
-          {:error, "Provider OAuth refresh token is not set",
-           %{retryable: false, error_kind: "auth"}}
-        else
-          OpenAIOAuth.get_access_token_with_meta(String.trim(refresh_token),
-            provider_id: provider_id
-          )
         end
     end
   end
-
-  defp normalize_auth_method(value) when is_binary(value) do
-    case String.trim(value) do
-      "openai_oauth_refresh_token" -> "openai_oauth_refresh_token"
-      _other -> "api_key"
-    end
-  end
-
-  defp normalize_auth_method(_value), do: "api_key"
-
-  defp blank?(value) when is_binary(value), do: String.trim(value) == ""
-  defp blank?(_value), do: true
 end

@@ -43,7 +43,6 @@ jobs:
       app_version: ${{ steps.release.outputs.app_version }}
       commit_epoch: ${{ steps.release.outputs.commit_epoch }}
       commit_sha: ${{ steps.release.outputs.commit_sha }}
-      outlet_version: ${{ steps.release.outputs.outlet_version }}
       preview: ${{ steps.preview.outputs.enabled }}
       preview_head_sha: ${{ steps.preview.outputs.head_sha }}
       preview_pr_number: ${{ steps.preview.outputs.pr_number }}
@@ -73,13 +72,9 @@ jobs:
           app_version="$({
             sed -nE 's/^[[:space:]]*version: "([^"]+)",$/\1/p' server/mix.exs
           } | head -n 1)"
-          outlet_version="$({
-            sed -nE 's/^version = "([^"]+)"$/\1/p' \
-              native_tools/crates/outlet-shell-desktop/Cargo.toml
-          } | head -n 1)"
 
-          if [ -z "${app_version}" ] || [ -z "${outlet_version}" ]; then
-            echo "Could not read the application versions" >&2
+          if [ -z "${app_version}" ]; then
+            echo "Could not read the application version" >&2
             exit 1
           fi
 
@@ -87,7 +82,6 @@ jobs:
             echo "app_version=${app_version}"
             echo "commit_epoch=${commit_epoch}"
             echo "commit_sha=${commit_sha}"
-            echo "outlet_version=${outlet_version}"
             echo "release_id=${release_id}"
             echo "release_tag=${release_tag}"
             echo "release_timestamp=${release_timestamp}"
@@ -392,29 +386,20 @@ jobs:
         run: |
           set -euo pipefail
 
-          codesign \
-            --force \
-            --sign - \
-            --timestamp=none \
-            "build/release-native-tools/openai-oauth"
-          codesign \
-            --force \
-            --deep \
-            --sign - \
-            --timestamp=none \
-            "build/release-native-tools/IC Shell Outlet.app"
-          codesign \
-            --force \
-            --deep \
-            --sign - \
-            --timestamp=none \
-            "build/release/Intellectual Club.app"
+          codesign --force --sign - --timestamp=none "build/release-native-tools/openai-oauth"
+          for app in \
+            "build/release-native-tools/IC Shell Outlet.app" \
+            "build/release-native-tools/IC Authenticator.app" \
+            "build/release/Intellectual Club.app"; do
+            codesign --force --deep --sign - --timestamp=none "${app}"
+          done
 
-      - name: Validate application bundle
+      - name: Validate application and native tools
         shell: bash
         env:
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
-          OUTLET_VERSION: ${{ needs.prepare.outputs.outlet_version }}
+          IC_BUNDLE_BUILD_ID: ${{ needs.prepare.outputs.release_id }}
+          IC_BUNDLE_BUILD_VERSION: ${{ needs.prepare.outputs.commit_epoch }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -425,8 +410,7 @@ jobs:
           plist="${app}/Contents/Info.plist"
           beam=("${release}"/erts-*/bin/beam.smp)
           outlet_app="build/release-native-tools/IC Shell Outlet.app"
-          outlet_executable="${outlet_app}/Contents/MacOS/outlet-shell-desktop"
-          outlet_plist="${outlet_app}/Contents/Info.plist"
+          authenticator_app="build/release-native-tools/IC Authenticator.app"
           oauth="build/release-native-tools/openai-oauth"
 
           test "$(uname -m)" = "arm64"
@@ -448,27 +432,22 @@ jobs:
           test "$(plutil -extract LSMinimumSystemVersion raw "${plist}")" = "15.0"
           test "$(lipo -archs "${launcher}")" = "arm64"
           test "$(lipo -archs "${beam[0]}")" = "arm64"
-          test -x "${outlet_executable}"
-          test -x "${oauth}"
-          test -s "${outlet_app}/Contents/Resources/AppIcon.icns"
+          ./bin/tests/build-macos-native-tools-test --check-only build/release-native-tools
           test -d "${outlet_app}/Contents/_CodeSignature"
-          plutil -lint "${outlet_plist}"
-          test "$(plutil -extract CFBundleDisplayName raw "${outlet_plist}")" = "IC Shell Outlet"
-          test "$(plutil -extract CFBundleIdentifier raw "${outlet_plist}")" = "org.intellectualclub.outlet-shell"
-          test "$(plutil -extract CFBundleName raw "${outlet_plist}")" = "IC Shell Outlet"
-          test "$(plutil -extract CFBundleShortVersionString raw "${outlet_plist}")" = "${OUTLET_VERSION}"
-          test "$(plutil -extract LSMinimumSystemVersion raw "${outlet_plist}")" = "11.0"
-          test "$(lipo -archs "${outlet_executable}")" = "arm64"
-          test "$(lipo -archs "${oauth}")" = "arm64"
+          test -d "${authenticator_app}/Contents/_CodeSignature"
 
           codesign --verify --deep --strict --verbose=2 "${app}"
           codesign --verify --deep --strict --verbose=2 "${outlet_app}"
+          codesign --verify --deep --strict --verbose=2 "${authenticator_app}"
           codesign --verify --strict --verbose=2 "${oauth}"
           signature_info="$(codesign --display --verbose=4 "${app}" 2>&1)"
           grep -q '^Signature=adhoc$' <<<"${signature_info}"
           grep -q '^TeamIdentifier=not set$' <<<"${signature_info}"
 
-          for payload in "${outlet_executable}" "${oauth}"; do
+          for payload in \
+            "${outlet_app}/Contents/MacOS/outlet-shell-desktop" \
+            "${authenticator_app}/Contents/MacOS/ic-authenticator" \
+            "${oauth}"; do
             signature_info="$(codesign --display --verbose=4 "${payload}" 2>&1)"
             grep -q '^Signature=adhoc$' <<<"${signature_info}"
             grep -q '^TeamIdentifier=not set$' <<<"${signature_info}"
@@ -532,15 +511,17 @@ jobs:
           full_image="dist/intellectual-club-${RELEASE_ID}-macos-arm64.dmg"
           native_tools_image="dist/intellectual-club-native-tools-${RELEASE_ID}-macos-arm64.dmg"
 
-          ./bin/build-macos-dmg \
-            --app "build/release-native-tools/IC Shell Outlet.app" \
-            --binary "build/release-native-tools/openai-oauth" \
+          native_tools=(
+            --app "build/release-native-tools/IC Shell Outlet.app"
+            --app "build/release-native-tools/IC Authenticator.app"
+            --binary "build/release-native-tools/openai-oauth"
+          )
+          ./bin/build-macos-dmg "${native_tools[@]}" \
             --volume-name "Intellectual Club Native Tools" \
             --output "${native_tools_image}"
           ./bin/build-macos-dmg \
             --app "build/release/Intellectual Club.app" \
-            --app "build/release-native-tools/IC Shell Outlet.app" \
-            --binary "build/release-native-tools/openai-oauth" \
+            "${native_tools[@]}" \
             --volume-name "Intellectual Club" \
             --output "${full_image}"
 
@@ -575,24 +556,32 @@ jobs:
 
             test -n "${device}"
             if [ "${includes_full_app}" = true ]; then
-              expected_items=$'Applications\nFirst Launch.txt\nIC Shell Outlet.app\nIntellectual Club.app\nopenai-oauth'
+              expected_items=$'Applications\nFirst Launch.txt\nIC Authenticator.app\nIC Shell Outlet.app\nIntellectual Club.app\nopenai-oauth'
             else
-              expected_items=$'Applications\nFirst Launch.txt\nIC Shell Outlet.app\nopenai-oauth'
+              expected_items=$'Applications\nFirst Launch.txt\nIC Authenticator.app\nIC Shell Outlet.app\nopenai-oauth'
             fi
             actual_items="$(LC_ALL=C ls -1 "${mount_dir}")"
             test "${actual_items}" = "${expected_items}"
             test -x "${mount_dir}/IC Shell Outlet.app/Contents/MacOS/outlet-shell-desktop"
+            test -x "${mount_dir}/IC Authenticator.app/Contents/MacOS/ic-authenticator"
             test -x "${mount_dir}/openai-oauth"
             test "$(readlink "${mount_dir}/Applications")" = /Applications
             grep -q 'Privacy & Security' "${mount_dir}/First Launch.txt"
             grep -q 'openai-oauth' "${mount_dir}/First Launch.txt"
+            grep -Fq 'IC Authenticator.app' "${mount_dir}/First Launch.txt"
+            grep -Fq 'Responses API → Credentials → Sign in with ChatGPT' "${mount_dir}/First Launch.txt"
+            grep -Fq 'https://api.openai.com/v1' "${mount_dir}/First Launch.txt"
+            grep -Fq 'OpenAI OAuth (Codex)' "${mount_dir}/First Launch.txt"
+            grep -Fq 'refresh token' "${mount_dir}/First Launch.txt"
             if grep -q 'УСТАНОВКА\|Перетащите\|Терминальные утилиты' \
               "${mount_dir}/First Launch.txt"; then
               echo "First Launch.txt must contain English instructions only" >&2
               exit 1
             fi
-            plutil -lint "${mount_dir}/IC Shell Outlet.app/Contents/Info.plist"
-            codesign --verify --deep --strict --verbose=2 "${mount_dir}/IC Shell Outlet.app"
+            for name in "IC Shell Outlet.app" "IC Authenticator.app"; do
+              plutil -lint "${mount_dir}/${name}/Contents/Info.plist"
+              codesign --verify --deep --strict --verbose=2 "${mount_dir}/${name}"
+            done
             codesign --verify --strict --verbose=2 "${mount_dir}/openai-oauth"
 
             if [ "${includes_full_app}" = true ]; then
@@ -695,7 +684,7 @@ jobs:
             -PrebuiltStaticDirectory "build/ci-static" `
             -OutputDirectory "dist\windows\$env:RELEASE_ID"
 
-      - name: Upload four release assets
+      - name: Upload five Windows release assets
         uses: actions/upload-artifact@v4
         with:
           name: intellectual-club-windows-${{ needs.prepare.outputs.release_id }}
@@ -747,6 +736,7 @@ jobs:
             "intellectual-club-${RELEASE_ID}-macos-arm64.dmg"
             "intellectual-club-native-tools-${RELEASE_ID}-macos-arm64.dmg"
             "outlet-shell-desktop-${RELEASE_ID}-windows-x64.exe"
+            "ic-authenticator-${RELEASE_ID}-windows-x64.exe"
             "openai-oauth-${RELEASE_ID}-windows-x64.exe"
             "intellectual-club-${RELEASE_ID}-windows-x64.zip"
             "SHA256SUMS.txt"
@@ -754,14 +744,15 @@ jobs:
           actual="$(find dist -maxdepth 1 -type f -exec basename {} \; | sort)"
           sorted_expected="$(printf '%s\n' "${expected[@]}" | sort)"
           if [ "${actual}" != "${sorted_expected}" ]; then
-            echo "Expected exactly six release assets for macOS and Windows" >&2
+            echo "Expected exactly seven release assets for macOS and Windows" >&2
             printf 'Expected:\n%s\nActual:\n%s\n' "${sorted_expected}" "${actual}" >&2
             exit 1
           fi
 
           (
             cd dist
-            sha256sum --check SHA256SUMS.txt
+            diff -u <(printf '%s\n' *.exe *.zip | sort) <(awk '{print $2}' SHA256SUMS.txt | sort)
+            sha256sum --check --strict SHA256SUMS.txt
             sha256sum -- *.dmg *.exe *.zip >SHA256SUMS.txt
           )
 
@@ -778,7 +769,19 @@ jobs:
               "${tag_flag[@]}" \
               --draft \
               --title "Intellectual Club ${RELEASE_TIMESTAMP} (${SHORT_SHA})" \
-              --notes "Automated build from commit ${COMMIT_SHA}. Includes ad-hoc-signed, non-notarized macOS Apple Silicon disk images and unsigned portable Windows 11 x64 binaries. Verify downloads with SHA256SUMS.txt."
+              --notes-file - <<EOF
+          Automated build from commit ${COMMIT_SHA}. Includes ad-hoc-signed, non-notarized macOS Apple Silicon disk images and unsigned portable Windows 11 x64 binaries. Verify downloads with SHA256SUMS.txt.
+
+          **IC Authenticator** (GUI) and **openai-oauth** (CLI) work without an Intellectual Club server. In the GUI, choose:
+
+          - **Sign in with ChatGPT** — paste the full JSON into Responses API → Credentials → Sign in with ChatGPT. Base URL: https://api.openai.com/v1
+          - **OpenAI OAuth (Codex)** — copy only the refresh token string.
+
+          **IC Authenticator** (GUI) и **openai-oauth** (CLI) работают без подключения к серверу Intellectual Club. В приложении выберите:
+
+          - **Sign in with ChatGPT** — вставьте весь JSON в Responses API → Credentials → Sign in with ChatGPT. Базовый URL: https://api.openai.com/v1
+          - **OpenAI OAuth (Codex)** — скопируйте только строку refresh token.
+          EOF
           fi
 
           gh release upload "${RELEASE_TAG}" dist/* --clobber

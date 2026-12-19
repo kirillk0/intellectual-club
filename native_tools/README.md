@@ -4,7 +4,8 @@ This directory contains native helper tools for Intellectual Club.
 
 The Rust workspace builds all native binaries together:
 
-- `openai-oauth` — OpenAI OAuth PKCE helper with token refresh support
+- `ic-authenticator` — standalone GUI for Sign in with ChatGPT and OpenAI OAuth (Codex)
+- `openai-oauth` — command-line OpenAI OAuth PKCE helper with token refresh support
 - `intellectual-club-launcher` — launcher core; Windows builds separate GUI and CLI EXEs, while macOS keeps one combined executable
 - `outlet-core` — shared HTTP transport, pairing, file helpers, runner loop, and provider interfaces
 - `outlet-shell` — reusable shell outlet tools
@@ -66,6 +67,38 @@ and removing a saved connection. Reconnecting leaves the current runner active u
 new credentials have been verified and saved. Canceling the dialog stops pending
 pairing or verification. The footer switches between English and Russian.
 
+## IC Authenticator
+
+Open `IC Authenticator.app` on macOS or `ic-authenticator.exe` on Windows.
+No Intellectual Club server, launcher, or pairing is needed. Choose a mode and
+complete sign-in in the browser. When configuring the provider, use the result
+for the selected mode:
+
+- **Sign in with ChatGPT** — paste the complete JSON into **Responses API →
+  Credentials → Sign in with ChatGPT**. Set the base URL to `https://api.openai.com/v1`
+  (HTTP) or `wss://api.openai.com/v1` (WebSocket).
+- **OpenAI OAuth (Codex)** — paste the refresh token string alone into the
+  provider's **Refresh token** field, as with the existing CLI.
+
+Use one export per provider; after import, let the IC server alone refresh the
+session. New ChatGPT connections get independent host IDs (`urn:uuid:…`) and
+request new registrations. To renew the same registration, use **Copy for
+Reconnect** on the existing provider and **Reconnect** in the authenticator
+before signing in again. This optional code contains only the client and host
+IDs. It is not the credentials JSON. The GUI keeps no persistent account store.
+Separate connections do not increase the overall ChatGPT plan allowance.
+
+Treat both results as secrets and clear the clipboard after pasting. Clearing a
+provider in IC is local; manage remote access and usage in ChatGPT settings.
+The `openai-oauth` CLI is still included for
+terminal use and token refresh. To run either tool during development:
+
+```bash
+cargo run --manifest-path native_tools/Cargo.toml -p ic-authenticator
+cargo run --manifest-path native_tools/Cargo.toml -p openai-oauth
+cargo run --manifest-path native_tools/Cargo.toml -p openai-oauth -- --refresh '<refresh_token>'
+```
+
 ## macOS Releases
 
 Build the Apple Silicon native tools payload locally:
@@ -74,12 +107,12 @@ Build the Apple Silicon native tools payload locally:
 ./bin/build-macos-native-tools --output build/native-tools
 ```
 
-This creates `IC Shell Outlet.app` and the `openai-oauth` terminal executable. The
-`Publish Intellectual Club macOS` workflow publishes two ad-hoc-signed,
-non-notarized disk images:
+This creates `IC Shell Outlet.app`, `IC Authenticator.app` and `openai-oauth`
+side by side. The `Publish Intellectual Club` workflow publishes two
+ad-hoc-signed, non-notarized disk images:
 
 - `intellectual-club-native-tools-<release-id>-macos-arm64.dmg` contains
-  `IC Shell Outlet.app` and `openai-oauth`;
+  `IC Shell Outlet.app`, `IC Authenticator.app` and `openai-oauth`;
 - `intellectual-club-<release-id>-macos-arm64.dmg` additionally contains the
   full `Intellectual Club.app` launcher and server bundle.
 
@@ -103,33 +136,39 @@ and Node.js 24.16.0. Install those tools, then run the same script used by CI:
 pwsh -NoProfile -File .\bin\build-windows-release.ps1
 ```
 
-The script downloads checksum-pinned PostgreSQL 16.13.0 and
-the Windows PDF NIF into `build\windows`; it does not install PostgreSQL
+The script downloads checksum-pinned PostgreSQL 16.13.0 and asset tools
+into `build\windows`; it does not install PostgreSQL
 system-wide. It runs frontend, Rust, and Elixir checks and tests before
 building the release. `-SkipTests` is available for an incremental packaging
 iteration after a successful full run. The packaging contract has a fast,
-standalone test:
+standalone test. The second command checks the GUI/console PE subsystems
+and requires the built release executables:
 
 ```powershell
 pwsh -NoProfile -File .\bin\tests\build-windows-release-test.ps1
 pwsh -NoProfile -File .\bin\tests\windows-launcher-subsystems-test.ps1
 ```
 
-`Publish Intellectual Club Windows` runs on pull requests, pushes to `main`,
-and manual dispatches. Publishing is restricted to `main`. Its deterministic
-tag combines the commit UTC timestamp and short SHA:
+The Windows job of `Publish Intellectual Club` runs on pull requests, pushes
+to `main`, and manual desktop builds. The combined desktop release is published
+only from `main`. Its tag uses the commit UTC timestamp and short SHA:
 
 ```text
-intellectual-club-windows-20260711T074742Z-45940cc0a1a8
+intellectual-club-20260711T074742Z-45940cc0a1a8
 ```
 
-Each published release contains exactly four assets:
+The Windows job produces five files:
 
 - `outlet-shell-desktop-<id>-windows-x64.exe` — standalone GUI outlet with an
   embedded PE/window icon;
+- `ic-authenticator-<id>-windows-x64.exe` — standalone IC Authenticator GUI
+  with the launcher icon;
 - `openai-oauth-<id>-windows-x64.exe` — standalone console OAuth helper;
 - `intellectual-club-<id>-windows-x64.zip` — complete portable distribution;
-- `SHA256SUMS.txt` — SHA-256 for the three payloads above.
+- `SHA256SUMS.txt` — SHA-256 for the four Windows downloads.
+
+The published release adds both macOS DMGs and expands `SHA256SUMS.txt` to
+cover all six downloads (seven files including the checksum list).
 
 The ZIP root is stable:
 
@@ -137,6 +176,7 @@ The ZIP root is stable:
 intellectual-club-launcher.exe
 intellectual-club-launcher-cli.exe
 outlet-shell-desktop.exe
+ic-authenticator.exe
 openai-oauth.exe
 First Launch.txt
 resources/
@@ -167,14 +207,13 @@ before running it. Windows 11 x64 is the tested and guaranteed platform.
 Windows 10 is best-effort, and Windows ARM64, MSI/MSIX, code signing,
 auto-update, and an independent installer flow are not provided.
 
-Run OpenAI OAuth from the Rust workspace during development:
+## macOS Development Bundles
 
-```bash
-cargo run --manifest-path native_tools/Cargo.toml -p openai-oauth
-cargo run --manifest-path native_tools/Cargo.toml -p openai-oauth -- --refresh '<refresh_token>'
-```
-
-Build and run the desktop launcher from the development macOS app bundle:
+`build-dev-artifacts` puts the launcher, both native GUI apps and the OAuth CLI
+in `build/dev`. To check those bundles without rebuilding, run
+`./bin/tests/build-macos-native-tools-test --check-only build/dev`.
+Open just `IC Authenticator.app` to sign in without starting the server.
+To build and open the launcher instead:
 
 ```bash
 ./bin/build-dev-artifacts

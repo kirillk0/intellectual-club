@@ -64,6 +64,9 @@ vi.mock('@/api/knowledgeBlockFiles', async () => {
   };
 });
 
+import { HttpError } from '@/api/client';
+import { setPreferredLocale } from '@/i18n';
+import * as clipboard from '@/utils/clipboard';
 import { usePersonalBotBindings } from '@/features/catalogs/model/usePersonalBotBindings';
 import BotEditView from '@/views/catalogs/BotEditView.vue';
 import BotKnowledgeBlocksSection from '@/features/catalogs/components/BotKnowledgeBlocksSection.vue';
@@ -81,6 +84,13 @@ import KnowledgeBlockEditView from '@/views/catalogs/KnowledgeBlockEditView.vue'
 import LlmProviderEditView from '@/views/catalogs/LlmProviderEditView.vue';
 import ToolInstanceEditView from '@/views/catalogs/ToolInstanceEditView.vue';
 
+const responseUrlHints = {
+  'https://api.openai.com/v1': 'OpenAI API key or Sign in with ChatGPT · HTTP',
+  'wss://api.openai.com/v1': 'OpenAI API key or Sign in with ChatGPT · WebSocket',
+  'https://chatgpt.com/backend-api/codex': 'OpenAI OAuth (Codex) · HTTP',
+  'wss://chatgpt.com/backend-api/codex': 'OpenAI OAuth (Codex) · WebSocket',
+};
+
 const providerTypes = [
   {
     type: 'test-provider',
@@ -96,8 +106,13 @@ const providerTypes = [
     type: 'responses',
     label: 'Responses API',
     default_auth_method: 'api_key',
-    auth_methods: [{ value: 'api_key', label: 'API key', credential: 'api_key' }],
-    base_url_options: ['https://api.openai.com/v1', 'wss://api.openai.com/v1'],
+    auth_methods: [
+      { value: 'api_key', label: 'API key', credential: 'api_key' },
+      { value: 'openai_oauth_refresh_token', label: 'OpenAI OAuth (Codex)', credential: 'auth_data' },
+      { value: 'chatgpt_oauth', label: 'Sign in with ChatGPT', credential: 'auth_data' },
+    ],
+    base_url_options: Object.keys(responseUrlHints),
+    base_url_hints: responseUrlHints,
     default_base_url: 'https://api.openai.com/v1',
     supports_model_discovery: true,
     supports_hosted_web_search: true,
@@ -238,6 +253,7 @@ async function mountView(component: Component, path: string) {
 
   wrapper = shallowMount(component, {
     global: {
+      stubs: { EditableCombobox: false },
       plugins: [router, [VueQueryPlugin, { queryClient: serverStateQueryClient }]],
     },
   });
@@ -436,6 +452,190 @@ describe('shared read-only editor tabs', () => {
     view.getComponent(CrudHeader).vm.$emit('save');
     await flushPromises();
     expect(jsonApiMocks.update.mock.calls[1]?.[3].custom_headers).toEqual({});
+  });
+
+  describe('Responses provider credentials', () => {
+    const registration = { ext_agent_host_id: 'urn:uuid:example', client_id: 'oaiapp_example' };
+    const authData = {
+      ...registration, version: 1, subject: 'subject', email: 'a@example.org',
+      access_token: 'secret-access', refresh_token: 'secret-refresh', id_token: 'secret-id',
+      expires_at: 1999999999, earliest_refresh_at: 1888888888, scopes: ['chatgpt.tokens.use.direct'],
+    };
+
+    async function editProvider(attributes: Record<string, unknown> = {}) {
+      const document = { data: { id: '27', type: 'llm-providers', attributes: {
+        name: 'Responses', type: 'responses', auth_method: 'chatgpt_oauth', can_edit: true,
+        base_url: 'https://custom.example/v1', credentials_present: ['auth_data'], ...attributes,
+      } } };
+      jsonApiMocks.get.mockResolvedValue(document);
+      jsonApiMocks.update.mockResolvedValue(document);
+      const view = await mountView(LlmProviderEditView, '/catalogs/llm-providers/27');
+      await tabByText(view, 'Credentials').trigger('click');
+      return view;
+    }
+
+    const secret = (view: VueWrapper) => view.get<HTMLInputElement>('input[type="password"]');
+    async function save(view: VueWrapper) {
+      view.getComponent(CrudHeader).vm.$emit('save');
+      await flushPromises();
+    }
+
+    it('creates a ChatGPT provider without reusing a previously entered API key', async () => {
+      const document = { data: { id: '27', type: 'llm-providers', attributes: {
+        name: 'New provider', type: 'responses', auth_method: 'chatgpt_oauth',
+        base_url: 'https://api.openai.com/v1', credentials_present: ['auth_data'],
+      } } };
+      jsonApiMocks.create.mockResolvedValue(document);
+      jsonApiMocks.get.mockResolvedValue(document);
+      const view = await mountView(LlmProviderEditView, '/catalogs/llm-providers/new');
+      await view.get('input.full').setValue('New provider');
+      await tabByText(view, 'Settings').trigger('click');
+      await view.get('select').setValue('responses');
+      await tabByText(view, 'Credentials').trigger('click');
+      await secret(view).setValue('unused-api-key');
+      await view.get('select').setValue('chatgpt_oauth');
+      expect(secret(view).element.value).toBe('');
+      await secret(view).setValue(JSON.stringify(authData));
+      await save(view);
+      expect(jsonApiMocks.create.mock.calls[0][2]).toEqual({
+        name: 'New provider', type: 'responses', base_url: 'https://api.openai.com/v1',
+        auth_method: 'chatgpt_oauth', auth_data: authData,
+      });
+    });
+
+    it('accepts masked Authenticator JSON, preserves the URL and omits write-only data on subsequent saves', async () => {
+      const view = await editProvider();
+      expect(view.text()).toContain('one provider only');
+      expect(view.text()).toContain('https://api.openai.com/v1');
+      expect(view.text()).toContain('wss://api.openai.com/v1');
+      expect(view.get('a').attributes('href')).toBe('https://chatgpt.com/settings/usage');
+      expect(view.find('.reconnect').exists()).toBe(false);
+      expect(secret(view).attributes('autocomplete')).toBe('off');
+      expect(secret(view).element.value).toBe('');
+      await secret(view).setValue(JSON.stringify(authData));
+      expect(view.text()).not.toContain('secret-access');
+      await save(view);
+      expect(jsonApiMocks.update.mock.calls[0][3]).toEqual({
+        name: 'Responses', type: 'responses', base_url: 'https://custom.example/v1',
+        auth_method: 'chatgpt_oauth', auth_data: authData,
+      });
+      expect(secret(view).element.value).toBe('');
+      await view.get('input.full').setValue('Renamed');
+      await save(view);
+      expect(jsonApiMocks.update.mock.calls[1][3]).not.toHaveProperty('auth_data');
+    });
+
+    it('rejects malformed JSON and non-objects without displaying input or parser diagnostics', async () => {
+      const view = await editProvider();
+      for (const value of ['secret-invalid', '["secret-value"]', 'null', '"secret-string"', '1']) {
+        await secret(view).setValue(value);
+        await tabByText(view, 'Settings').trigger('click');
+        await save(view);
+        expect(view.get('[role="alert"]').text()).toBe('Paste a valid JSON object from IC Authenticator.');
+        expect(view.text()).not.toContain('secret-');
+      }
+      expect(jsonApiMocks.update).not.toHaveBeenCalled();
+      await secret(view).setValue('{}');
+      await save(view);
+      expect(jsonApiMocks.update.mock.calls[0][3].auth_data).toEqual({});
+    });
+
+    it('does not expose rejected OAuth data in API errors', async () => {
+      const view = await editProvider();
+      await secret(view).setValue(JSON.stringify(authData));
+      const rejection = new HttpError({
+        status: 422, statusText: 'Invalid', bodyText: '', bodyJson: { errors: [
+          { detail: 'Invalid secret-access', source: { pointer: '/data/attributes/auth_data' } },
+          { detail: 'Invalid secret-refresh' },
+        ] },
+      });
+      jsonApiMocks.update.mockRejectedValueOnce(rejection);
+      await tabByText(view, 'Settings').trigger('click');
+      await save(view);
+      expect(jsonApiMocks.update.mock.calls[0][5].showErrorBanner(rejection)).toBe(false);
+      expect(view.get('[role="alert"]').text()).toContain('IC Authenticator');
+      expect(view.text()).not.toContain('secret-');
+    });
+
+    it('does not reuse drafts or stored auth_data across OAuth methods and wraps the Codex token', async () => {
+      const view = await editProvider();
+      await secret(view).setValue(JSON.stringify(authData));
+      await view.get('select').setValue('openai_oauth_refresh_token');
+      expect(view.text()).toContain('Refresh token');
+      expect(view.find('a').exists()).toBe(false);
+      expect(secret(view).element.value).toBe('');
+      expect(view.get('.badge').text()).toBe('not set');
+      expect(view.get('button.danger').attributes('disabled')).toBeDefined();
+      await save(view);
+      expect(jsonApiMocks.update).not.toHaveBeenCalled();
+      await secret(view).setValue('  first-token  ');
+      await view.get('select').setValue('chatgpt_oauth');
+      expect(secret(view).element.value).toBe('');
+      expect(view.get('.badge').text()).toBe('set');
+      await view.get('select').setValue('openai_oauth_refresh_token');
+      await secret(view).setValue('  next-token  ');
+      await save(view);
+      expect(jsonApiMocks.update.mock.calls[0][3]).toEqual({
+        name: 'Responses', type: 'responses', base_url: 'https://custom.example/v1',
+        auth_method: 'openai_oauth_refresh_token', auth_data: { refresh_token: 'next-token' },
+      });
+    });
+
+    it('clears only explicitly and discards clear flags and OAuth input when switching to API key', async () => {
+      const view = await editProvider({ auth_method: 'openai_oauth_refresh_token' });
+      await view.get('button.danger').trigger('click');
+      expect(view.getComponent(CrudHeader).props('dirty')).toBe(true);
+      await save(view);
+      expect(jsonApiMocks.update.mock.calls[0][3].auth_data).toBeNull();
+      await view.get('button.danger').trigger('click');
+      await view.get('select').setValue('chatgpt_oauth');
+      await save(view);
+      expect(jsonApiMocks.update).toHaveBeenCalledTimes(1);
+      await secret(view).setValue(JSON.stringify(authData));
+      await view.get('select').setValue('api_key');
+      expect(secret(view).element.value).toBe('');
+      await secret(view).setValue('  test-key  ');
+      await save(view);
+      expect(jsonApiMocks.update.mock.calls[1][3]).toEqual({
+        name: 'Responses', type: 'responses', base_url: 'https://custom.example/v1',
+        auth_method: 'api_key', api_key: 'test-key',
+      });
+    });
+
+    it('copies only the two registration IDs for Reconnect, not the draft or extra fields', async () => {
+      const copy = vi.spyOn(clipboard, 'copyTextWithFallback').mockResolvedValue(true);
+      const view = await editProvider({ chatgpt_registration: { ...registration, extra: 'not-for-copy' } });
+      await secret(view).setValue(JSON.stringify(authData));
+      await view.get('.reconnect button').trigger('click');
+      await flushPromises();
+      expect(copy.mock.calls[0][0]).toBe(JSON.stringify(registration));
+      expect(view.get('.reconnect button').text()).toBe('Copied');
+      await view.get('select').setValue('openai_oauth_refresh_token');
+      expect(view.find('.reconnect').exists()).toBe(false);
+    });
+
+    it('does not offer Reconnect in a read-only provider', async () => {
+      const view = await editProvider({ can_edit: false, chatgpt_registration: registration });
+      expect(view.find('.reconnect').exists()).toBe(false);
+    });
+
+    it('translates hints by exact URL without changing the selected value or restricting manual input', async ({ onTestFinished }) => {
+      onTestFinished(() => setPreferredLocale(null));
+      const view = await editProvider();
+      await tabByText(view, 'Settings').trigger('click');
+      await view.get('.combo-box__toggle').trigger('click');
+      expect(view.findAll('.combo-box__hint').map((el) => el.text())).toEqual(Object.values(responseUrlHints));
+      setPreferredLocale('ru');
+      await nextTick();
+      expect(view.get('.combo-box__hint').text()).toBe('API-ключ OpenAI или вход через ChatGPT · HTTP');
+      expect(view.findAll('.combo-box__hint')[1].text()).toBe('API-ключ OpenAI или вход через ChatGPT · WebSocket');
+      await view.findAll('.combo-box__option')[1].trigger('click');
+      const url = view.get<HTMLInputElement>('.combo-box__input');
+      expect(url.element.value).toBe('wss://api.openai.com/v1');
+      await url.setValue('https://other.example/v1');
+      await save(view);
+      expect(jsonApiMocks.update.mock.calls[0][3].base_url).toBe('https://other.example/v1');
+    });
   });
 
   it('hides a non-selectable provider type for other provider records', async () => {

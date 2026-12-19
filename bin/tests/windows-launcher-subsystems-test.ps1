@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
     [string]$GuiLauncherPath,
-    [string]$CliLauncherPath
+    [string]$CliLauncherPath,
+    [string]$AuthenticatorPath,
+    [string]$OAuthPath
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,6 +16,13 @@ if (-not $GuiLauncherPath) {
 }
 if (-not $CliLauncherPath) {
     $CliLauncherPath = Join-Path $releaseDirectory "intellectual-club-launcher-cli.exe"
+}
+
+if (-not $AuthenticatorPath) {
+    $AuthenticatorPath = Join-Path $releaseDirectory "ic-authenticator.exe"
+}
+if (-not $OAuthPath) {
+    $OAuthPath = Join-Path $releaseDirectory "openai-oauth.exe"
 }
 
 function Get-PeSubsystem {
@@ -37,14 +46,17 @@ function Get-PeSubsystem {
     return [BitConverter]::ToUInt16($bytes, $subsystemOffset)
 }
 
-$guiSubsystem = Get-PeSubsystem -Path $GuiLauncherPath
-$cliSubsystem = Get-PeSubsystem -Path $CliLauncherPath
-
-if ($guiSubsystem -ne 2) {
-    throw "GUI launcher PE subsystem must be Windows GUI (2), got $guiSubsystem"
+foreach ($path in @($GuiLauncherPath, $AuthenticatorPath)) {
+    $subsystem = Get-PeSubsystem -Path $path
+    if ($subsystem -ne 2) {
+        throw "$path must use the Windows GUI subsystem (2), got $subsystem"
+    }
 }
-if ($cliSubsystem -ne 3) {
-    throw "CLI launcher PE subsystem must be Windows CUI (3), got $cliSubsystem"
+foreach ($path in @($CliLauncherPath, $OAuthPath)) {
+    $subsystem = Get-PeSubsystem -Path $path
+    if ($subsystem -ne 3) {
+        throw "$path must use the Windows CUI subsystem (3), got $subsystem"
+    }
 }
 
-Write-Host "Windows launcher subsystem test passed (GUI=2, CLI=3)."
+Write-Host "Windows launcher and OAuth subsystem test passed (GUI=2, CLI=3)."

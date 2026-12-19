@@ -20,7 +20,7 @@ defmodule IntellectualClub.ReleaseTasks.PreparePreviewCopy do
       (the runners belong to the main instance);
     * Web Push subscriptions are deleted and undelivered generation events are
       acknowledged, so the preview never notifies real devices;
-    * stored OAuth refresh tokens are cleared, so the preview never rotates a
+    * stored OAuth credentials are cleared, so the preview never rotates a
       token the main instance depends on. Providers stay configured and can be
       re-authenticated in the preview.
 
@@ -238,14 +238,14 @@ defmodule IntellectualClub.ReleaseTasks.PreparePreviewCopy do
 
   defp clear_oauth_refresh_tokens! do
     LlmProvider
-    |> Ash.Query.filter(not is_nil(oauth_refresh_token))
+    |> Ash.Query.filter(not is_nil(auth_data))
     |> Ash.Query.sort(id: :asc)
     |> Ash.read!(authorize?: false)
     |> Enum.map(fn provider ->
       actor = owner(provider.owner_id)
 
       provider
-      |> Ash.Changeset.for_update(:clear_oauth_refresh_token, %{}, actor: actor)
+      |> Ash.Changeset.for_update(:clear_auth_data, %{}, actor: actor)
       |> Ash.update!(actor: actor)
     end)
     |> length()

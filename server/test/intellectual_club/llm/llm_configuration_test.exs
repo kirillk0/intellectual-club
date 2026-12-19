@@ -34,7 +34,7 @@ defmodule IntellectualClub.Llm.LlmConfigurationTest do
             type: :responses,
             auth_method: :openai_oauth_refresh_token,
             base_url: "https://api.openai.com/v1",
-            oauth_refresh_token: "rt_test"
+            auth_data: %{"refresh_token" => "rt_test"}
           },
           actor: actor
         )
@@ -56,7 +56,7 @@ defmodule IntellectualClub.Llm.LlmConfigurationTest do
             type: :openrouter_chat_completion,
             auth_method: :openai_oauth_refresh_token,
             base_url: "https://openrouter.ai/api/v1",
-            oauth_refresh_token: "rt_test"
+            auth_data: %{"refresh_token" => "rt_test"}
           },
           actor: actor
         )

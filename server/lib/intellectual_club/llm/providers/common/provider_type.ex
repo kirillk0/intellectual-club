@@ -35,6 +35,7 @@ defmodule IntellectualClub.Llm.Providers.Common.ProviderType do
           required(:default_auth_method) => String.t(),
           required(:auth_methods) => [auth_method_metadata()],
           required(:base_url_options) => [String.t()],
+          optional(:base_url_hints) => %{String.t() => String.t()},
           required(:default_base_url) => String.t() | nil,
           required(:supports_model_discovery) => boolean(),
           optional(:supports_audio_input) => boolean(),

@@ -121,6 +121,23 @@ wait for the first output and the gap between subsequent parts, including reason
 and tool-call arguments. A stream of pings, status events or empty deltas will
 time out if the provider stops sending output.
 
+## Responses OAuth connections
+
+Each provider owns its private, write-only `auth_data` document. The Codex
+method still takes a refresh token in the editor; existing credentials are
+migrated to `{"refresh_token":"…"}`. **Sign in with ChatGPT** takes the full
+one-line JSON from [IC Authenticator](../native_tools/README.md#ic-authenticator).
+Use `https://api.openai.com/v1` (HTTP) or `wss://api.openai.com/v1` (WebSocket)
+for ChatGPT plan requests. The base URL is editable: the selected endpoint receives the bearer, so only use trusted URLs.
+Generation parameters, tools and retry policy are the same as for Responses.
+
+The server reloads the authorized provider by ID for generation and model
+selection. It serializes refreshes per provider and conditionally writes the
+replacement based on the previous grant. A fresh ChatGPT access token survives
+restarts; `earliest_refresh_at` constrains early renewal. An unusable grant
+requires sign-in again. Configuration shares use the same connection; copying
+a provider or preparing a preview database does not copy OAuth sessions.
+
 ## Provider HTTP headers
 
 The provider owner can set custom HTTP headers in the provider settings, for example

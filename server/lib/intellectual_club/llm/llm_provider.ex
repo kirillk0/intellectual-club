@@ -15,7 +15,7 @@ defmodule IntellectualClub.Llm.LlmProvider do
 
   require Ash.Query
 
-  @editable_fields ~w(name type auth_method base_url api_key oauth_refresh_token custom_headers)a
+  @editable_fields ~w(name type auth_method base_url api_key auth_data custom_headers)a
 
   postgres do
     table("llm_providers")
@@ -58,8 +58,9 @@ defmodule IntellectualClub.Llm.LlmProvider do
       allow_nil?(true)
     end
 
-    attribute :oauth_refresh_token, :string do
+    attribute :auth_data, :map do
       allow_nil?(true)
+      sensitive?(true)
     end
 
     create_timestamp(:created_at)
@@ -89,8 +90,8 @@ defmodule IntellectualClub.Llm.LlmProvider do
           end
 
         credentials =
-          if credential_present?(Map.get(record, :oauth_refresh_token)) do
-            ["oauth_refresh_token" | credentials]
+          if credential_present?(get_in(record.auth_data, ["refresh_token"])) do
+            ["auth_data" | credentials]
           else
             credentials
           end
@@ -99,7 +100,22 @@ defmodule IntellectualClub.Llm.LlmProvider do
       end)
     end do
       public? true
-      load [:api_key, :oauth_refresh_token]
+      load [:api_key, :auth_data]
+    end
+
+    # The optional reconnect code contains registration identifiers, never credentials.
+    calculate :chatgpt_registration, :map, fn records, context ->
+      Enum.map(records, fn record ->
+        if record.auth_method == "chatgpt_oauth" and not is_nil(context.actor) and
+             record.owner_id == context.actor.id and is_map(record.auth_data) do
+          Map.take(record.auth_data, ["client_id", "ext_agent_host_id"])
+        end
+      end)
+    end do
+      public?(true)
+      filterable?(false)
+      sortable?(false)
+      load [:auth_data, :auth_method, :owner_id]
     end
 
     # The private attribute is available to generation for shared configurations.
@@ -199,17 +215,18 @@ defmodule IntellectualClub.Llm.LlmProvider do
 
         preserve_credentials? = Duplication.owned_by_actor?(source.owner_id, actor)
 
+        # Two independently rotating providers cannot share the same refresh token.
+        missing_credentials? = !preserve_credentials? or source.auth_method != "api_key"
+
         changeset
-        |> Ash.Changeset.put_context(:duplicate_without_credentials, !preserve_credentials?)
+        |> Ash.Changeset.put_context(:duplicate_without_credentials, missing_credentials?)
         |> Ash.Changeset.change_attributes(%{
           name: Duplication.next_copy_label(source.name),
           type: source.type,
           auth_method: source.auth_method,
           base_url: source.base_url,
           custom_headers: if(preserve_credentials?, do: source.custom_headers, else: %{}),
-          api_key: if(preserve_credentials?, do: source.api_key, else: nil),
-          oauth_refresh_token:
-            if(preserve_credentials?, do: source.oauth_refresh_token, else: nil)
+          api_key: if(!missing_credentials?, do: source.api_key, else: nil)
         })
       end
 
@@ -224,12 +241,28 @@ defmodule IntellectualClub.Llm.LlmProvider do
       change({ValidateProviderAuth, []})
     end
 
+    # A late response must not overwrite a newly imported or cleared session.
+    update :rotate_auth_data do
+      public?(false)
+      accept([:auth_data])
+      require_atomic?(false)
+
+      change fn changeset, _context ->
+        provider = changeset.data
+
+        Ash.Changeset.filter(
+          changeset,
+          expr(auth_method == ^provider.auth_method and auth_data == ^provider.auth_data)
+        )
+      end
+    end
+
     # Leaves the provider in the same "credentials missing" state as a
     # duplicate of a provider owned by someone else, so it is not validated.
-    update :clear_oauth_refresh_token do
+    update :clear_auth_data do
       public?(false)
       accept([])
-      change(set_attribute(:oauth_refresh_token, nil))
+      change(set_attribute(:auth_data, nil))
       require_atomic?(false)
     end
   end

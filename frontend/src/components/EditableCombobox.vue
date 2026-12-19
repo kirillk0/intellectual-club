@@ -37,6 +37,7 @@
         @click="selectOption(option)"
       >
         {{ option }}
+        <span v-if="optionHints?.[option]" class="combo-box__hint">{{ optionHints[option] }}</span>
       </button>
     </div>
   </div>
@@ -48,6 +49,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 type Props = {
   modelValue: string;
   options: string[];
+  optionHints?: Record<string, string>;
   placeholder?: string;
   toggleLabel?: string;
   disabled?: boolean;
@@ -179,6 +181,13 @@ onBeforeUnmount(() => {
   color: inherit;
   text-align: left;
   cursor: pointer;
+}
+
+.combo-box__hint {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.85rem;
+  color: var(--color-text-muted);
 }
 
 .combo-box__option:hover,

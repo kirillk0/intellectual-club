@@ -44,8 +44,14 @@ defmodule IntellectualClub.Llm.Providers.Responses do
         %{value: "api_key", label: "API key", credential: "api_key", required: true},
         %{
           value: "openai_oauth_refresh_token",
-          label: "OpenAI OAuth (Refresh token)",
-          credential: "oauth_refresh_token",
+          label: "OpenAI OAuth (Codex)",
+          credential: "auth_data",
+          required: true
+        },
+        %{
+          value: "chatgpt_oauth",
+          label: "Sign in with ChatGPT",
+          credential: "auth_data",
           required: true
         }
       ],
@@ -55,6 +61,12 @@ defmodule IntellectualClub.Llm.Providers.Responses do
         "https://chatgpt.com/backend-api/codex",
         "wss://chatgpt.com/backend-api/codex"
       ],
+      base_url_hints: %{
+        "https://api.openai.com/v1" => "OpenAI API key or Sign in with ChatGPT · HTTP",
+        "wss://api.openai.com/v1" => "OpenAI API key or Sign in with ChatGPT · WebSocket",
+        "https://chatgpt.com/backend-api/codex" => "OpenAI OAuth (Codex) · HTTP",
+        "wss://chatgpt.com/backend-api/codex" => "OpenAI OAuth (Codex) · WebSocket"
+      },
       default_base_url: "https://api.openai.com/v1",
       supports_audio_input: true,
       supports_model_discovery: true,
@@ -256,7 +268,7 @@ defmodule IntellectualClub.Llm.Providers.Responses do
         provider_id: Map.get(context, :provider_id),
         auth_method: Map.get(context, :provider_auth_method),
         api_key: Map.get(context, :provider_api_key),
-        oauth_refresh_token: Map.get(context, :provider_oauth_refresh_token)
+        actor_id: Map.get(context, :owner_id)
       })
 
     case token_result do

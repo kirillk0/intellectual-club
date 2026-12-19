@@ -15,6 +15,26 @@ defmodule IntellectualClub.LlmFixtures do
 
   @openrouter_base_url "https://openrouter.ai/api/v1"
 
+  @doc "A synthetic export from IC Authenticator."
+  def chatgpt_credentials(overrides \\ %{}) do
+    Map.merge(
+      %{
+        "version" => 1,
+        "client_id" => "oaiapp_#{System.unique_integer([:positive])}",
+        "ext_agent_host_id" => "urn:uuid:" <> Ecto.UUID.generate(),
+        "subject" => "subject-private",
+        "email" => "private@example.com",
+        "access_token" => "current-private",
+        "refresh_token" => "refresh-private",
+        "id_token" => "identity-private",
+        "expires_at" => System.system_time(:second) + 3600,
+        "scopes" =>
+          ~w(openid profile email offline_access resource.invoke chatgpt.tokens.use.direct)
+      },
+      overrides
+    )
+  end
+
   @doc """
   Creates an LLM provider. Defaults: a unique `name`, `type: :demo`,
   `auth_method: :api_key`.

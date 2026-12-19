@@ -449,13 +449,6 @@ function Get-PeMachine {
   [BitConverter]::ToUInt16($bytes, $offset + 4)
 }
 
-function Get-PeSubsystem {
-  param([Parameter(Mandatory = $true)][string]$Path)
-  $bytes = [IO.File]::ReadAllBytes($Path)
-  $offset = [BitConverter]::ToInt32($bytes, 0x3C)
-  [BitConverter]::ToUInt16($bytes, $offset + 24 + 68)
-}
-
 function Get-PeImports {
   param([Parameter(Mandatory = $true)][string]$Path)
   $output = & dumpbin.exe /nologo /dependents $Path 2>$null
@@ -504,12 +497,13 @@ function Assert-WindowsPayload {
   $launcher = Join-Path $StagingRoot 'intellectual-club-launcher.exe'
   $launcherCli = Join-Path $StagingRoot 'intellectual-club-launcher-cli.exe'
   $outlet = Join-Path $StagingRoot 'outlet-shell-desktop.exe'
+  $authenticator = Join-Path $StagingRoot 'ic-authenticator.exe'
   $oauth = Join-Path $StagingRoot 'openai-oauth.exe'
   $release = Join-Path $StagingRoot 'resources\intellectual_club'
   $postgres = Join-Path $StagingRoot 'resources\postgresql'
 
   foreach ($path in @(
-      $launcher, $launcherCli, $outlet, $oauth,
+      $launcher, $launcherCli, $outlet, $authenticator, $oauth,
       (Join-Path $release 'bin\intellectual_club.bat'),
       (Join-Path $release 'bin\create-admin.bat'),
       (Join-Path $release 'bin\create-admin.ps1'),
@@ -536,26 +530,23 @@ function Assert-WindowsPayload {
     }
   }
 
-  foreach ($rustExe in @($launcher, $launcherCli, $outlet, $oauth)) {
+  foreach ($rustExe in @($launcher, $launcherCli, $outlet, $authenticator, $oauth)) {
+    if (-not (Test-PeFile $rustExe)) { throw "Invalid PE executable: $rustExe" }
     $imports = Get-PeImports $rustExe
     if ($imports | Where-Object { $_ -match '^(?i:VCRUNTIME|MSVCP|UCRTBASE)' }) {
       throw "Rust executable is not using the static CRT: $rustExe"
     }
   }
 
-  $launcherSubsystem = Get-PeSubsystem $launcher
-  if ($launcherSubsystem -ne 2) {
-    throw "GUI launcher PE subsystem must be Windows GUI (2), found $launcherSubsystem"
-  }
-  $launcherCliSubsystem = Get-PeSubsystem $launcherCli
-  if ($launcherCliSubsystem -ne 3) {
-    throw "CLI launcher PE subsystem must be Windows CUI (3), found $launcherCliSubsystem"
-  }
+  & (Join-Path $PSScriptRoot 'tests\windows-launcher-subsystems-test.ps1') `
+    -GuiLauncherPath $launcher -CliLauncherPath $launcherCli `
+    -AuthenticatorPath $authenticator -OAuthPath $oauth
 
   Initialize-PeResourceInspector
   if (-not [ReleasePeResources]::HasResource($launcher, 14)) { throw 'Launcher PE icon resource is missing.' }
   if (-not [ReleasePeResources]::HasResource($launcherCli, 14)) { throw 'CLI launcher PE icon resource is missing.' }
   if (-not [ReleasePeResources]::HasResource($outlet, 14)) { throw 'Outlet PE icon resource is missing.' }
+  if (-not [ReleasePeResources]::HasResource($authenticator, 14)) { throw 'Authenticator PE icon resource is missing.' }
 
   $allNames = @{}
   foreach ($pe in $peFiles) { $allNames[$pe.Name.ToLowerInvariant()] = $true }
@@ -571,20 +562,25 @@ function Assert-WindowsPayload {
   }
 }
 
-function Assert-ReleaseTree {
-  param([Parameter(Mandatory = $true)][string]$StagingRoot)
+function Assert-ReleaseRootEntries {
+  param([Parameter(Mandatory = $true)][string[]]$Names)
   $expectedRoot = @(
     'First Launch.txt',
+    'ic-authenticator.exe',
     'intellectual-club-launcher-cli.exe',
     'intellectual-club-launcher.exe',
     'openai-oauth.exe',
     'outlet-shell-desktop.exe',
     'resources'
   )
-  $actualRoot = @(Get-ChildItem -LiteralPath $StagingRoot -Force | Select-Object -ExpandProperty Name | Sort-Object)
-  if (($actualRoot -join "`n") -ne (($expectedRoot | Sort-Object) -join "`n")) {
-    throw "Unexpected staging root. Expected $($expectedRoot -join ', '), found $($actualRoot -join ', ')"
+  if ((($Names | Sort-Object) -join "`n") -ne (($expectedRoot | Sort-Object) -join "`n")) {
+    throw "Unexpected release root. Expected $($expectedRoot -join ', '), found $($Names -join ', ')"
   }
+}
+
+function Assert-ReleaseTree {
+  param([Parameter(Mandatory = $true)][string]$StagingRoot)
+  Assert-ReleaseRootEntries -Names (Get-ChildItem -LiteralPath $StagingRoot -Force | Select-Object -ExpandProperty Name)
   $resourceNames = @(Get-ChildItem -LiteralPath (Join-Path $StagingRoot 'resources') -Directory | Select-Object -ExpandProperty Name | Sort-Object)
   if (($resourceNames -join ',') -ne 'intellectual_club,postgresql') {
     throw "Unexpected resources directories: $($resourceNames -join ', ')"
@@ -603,8 +599,11 @@ INTELLECTUAL CLUB - FIRST LAUNCH
 Use intellectual-club-launcher-cli.exe from PowerShell or Command Prompt for status, doctor, backup, and other command-line operations.
 
 Keep both launcher executables and the resources folder together. You may move the fully extracted directory as a unit. Application data is stored in your Windows user profile, not beside these executables.
+
+Double-click ic-authenticator.exe to sign in. For the command-line alternative, run openai-oauth.exe in PowerShell or Command Prompt.
 '@
-  [IO.File]::WriteAllText($Path, $text.TrimStart() + "`r`n", [Text.UTF8Encoding]::new($false))
+  $instructions = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'authenticator-instructions.txt') -Raw -Encoding utf8
+  [IO.File]::WriteAllText($Path, $text.TrimStart() + "`r`n`r`n" + $instructions, [Text.UTF8Encoding]::new($false))
 }
 
 function New-ReleaseArtifacts {
@@ -615,6 +614,7 @@ function New-ReleaseArtifacts {
     [Parameter(Mandatory = $true)][string]$LauncherPath,
     [Parameter(Mandatory = $true)][string]$LauncherCliPath,
     [Parameter(Mandatory = $true)][string]$OutletPath,
+    [Parameter(Mandatory = $true)][string]$AuthenticatorPath,
     [Parameter(Mandatory = $true)][string]$OAuthPath,
     [Parameter(Mandatory = $true)][string]$BeamReleaseRoot,
     [Parameter(Mandatory = $true)][string]$PostgresRoot,
@@ -627,19 +627,19 @@ function New-ReleaseArtifacts {
   Remove-ManagedDirectory $staging $stagingParent
   New-Item -ItemType Directory -Path (Join-Path $staging 'resources') | Out-Null
 
-  Copy-Item -LiteralPath $LauncherPath -Destination (Join-Path $staging 'intellectual-club-launcher.exe')
-  Copy-Item -LiteralPath $LauncherCliPath -Destination (Join-Path $staging 'intellectual-club-launcher-cli.exe')
-  Copy-Item -LiteralPath $OutletPath -Destination (Join-Path $staging 'outlet-shell-desktop.exe')
-  Copy-Item -LiteralPath $OAuthPath -Destination (Join-Path $staging 'openai-oauth.exe')
-  foreach ($binaryCopy in @(
-      @($LauncherPath, (Join-Path $staging 'intellectual-club-launcher.exe')),
-      @($LauncherCliPath, (Join-Path $staging 'intellectual-club-launcher-cli.exe')),
-      @($OutletPath, (Join-Path $staging 'outlet-shell-desktop.exe')),
-      @($OAuthPath, (Join-Path $staging 'openai-oauth.exe'))
-    )) {
-    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $binaryCopy[0]).Hash -ne
-        (Get-FileHash -Algorithm SHA256 -LiteralPath $binaryCopy[1]).Hash) {
-      throw "Staged executable differs from its release build: $($binaryCopy[1])"
+  $executables = @{
+    'intellectual-club-launcher.exe' = $LauncherPath
+    'intellectual-club-launcher-cli.exe' = $LauncherCliPath
+    'outlet-shell-desktop.exe' = $OutletPath
+    'ic-authenticator.exe' = $AuthenticatorPath
+    'openai-oauth.exe' = $OAuthPath
+  }
+  foreach ($binary in $executables.GetEnumerator()) {
+    $destination = Join-Path $staging $binary.Key
+    Copy-Item -LiteralPath $binary.Value -Destination $destination
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $binary.Value).Hash -ne
+        (Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash) {
+      throw "Staged executable differs from its release build: $destination"
     }
   }
   Write-FirstLaunchInstructions (Join-Path $staging 'First Launch.txt')
@@ -652,27 +652,23 @@ function New-ReleaseArtifacts {
   if ($ValidateBinaries) { Assert-WindowsPayload $staging }
 
   New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
-  $outletAsset = Join-Path $OutputRoot "outlet-shell-desktop-$Id-windows-x64.exe"
-  $oauthAsset = Join-Path $OutputRoot "openai-oauth-$Id-windows-x64.exe"
+  $standalone = [ordered]@{
+    'outlet-shell-desktop.exe' = Join-Path $OutputRoot "outlet-shell-desktop-$Id-windows-x64.exe"
+    'ic-authenticator.exe' = Join-Path $OutputRoot "ic-authenticator-$Id-windows-x64.exe"
+    'openai-oauth.exe' = Join-Path $OutputRoot "openai-oauth-$Id-windows-x64.exe"
+  }
   $zipAsset = Join-Path $OutputRoot "intellectual-club-$Id-windows-x64.zip"
   $sumsAsset = Join-Path $OutputRoot 'SHA256SUMS.txt'
-  foreach ($asset in @($outletAsset, $oauthAsset, $zipAsset, $sumsAsset)) {
+  $payloads = @($standalone.Values) + $zipAsset
+  foreach ($asset in ($payloads + $sumsAsset)) {
     if (Test-Path -LiteralPath $asset) { Remove-Item -LiteralPath $asset -Force }
   }
 
-  Copy-Item -LiteralPath $OutletPath -Destination $outletAsset
-  Copy-Item -LiteralPath $OAuthPath -Destination $oauthAsset
+  foreach ($binary in $standalone.GetEnumerator()) {
+    Copy-Item -LiteralPath (Join-Path $staging $binary.Key) -Destination $binary.Value
+  }
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   [IO.Compression.ZipFile]::CreateFromDirectory($staging, $zipAsset, [IO.Compression.CompressionLevel]::Optimal, $false)
-
-  if ((Get-FileHash -Algorithm SHA256 -LiteralPath $outletAsset).Hash -ne
-      (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $staging 'outlet-shell-desktop.exe')).Hash) {
-    throw 'Standalone outlet executable differs from the copy in the ZIP.'
-  }
-  if ((Get-FileHash -Algorithm SHA256 -LiteralPath $oauthAsset).Hash -ne
-      (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $staging 'openai-oauth.exe')).Hash) {
-    throw 'Standalone OAuth executable differs from the copy in the ZIP.'
-  }
 
   $archive = [IO.Compression.ZipFile]::OpenRead($zipAsset)
   try {
@@ -680,22 +676,31 @@ function New-ReleaseArtifacts {
         Where-Object { $_.FullName.TrimEnd('/') -ne '' } |
         ForEach-Object { $_.FullName.TrimEnd('/').Split('/')[0] } |
         Sort-Object -Unique)
-    $expected = @('First Launch.txt', 'intellectual-club-launcher-cli.exe', 'intellectual-club-launcher.exe', 'openai-oauth.exe', 'outlet-shell-desktop.exe', 'resources') | Sort-Object
-    if (($rootEntries -join "`n") -ne ($expected -join "`n")) {
-      throw "Unexpected ZIP root entries: $($rootEntries -join ', ')"
+    Assert-ReleaseRootEntries -Names $rootEntries
+    foreach ($binary in $standalone.GetEnumerator()) {
+      $stream = $archive.GetEntry($binary.Key).Open()
+      try {
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $binary.Value).Hash -ne
+            (Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash) {
+          throw "Standalone executable differs from the copy in the ZIP: $($binary.Key)"
+        }
+      }
+      finally { $stream.Dispose() }
     }
   }
   finally { $archive.Dispose() }
 
-  $sumLines = foreach ($asset in @($outletAsset, $oauthAsset, $zipAsset)) {
+  $sumLines = foreach ($asset in $payloads) {
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $asset).Hash.ToLowerInvariant()
     "$hash  $(Split-Path -Leaf $asset)"
   }
-  [IO.File]::WriteAllLines($sumsAsset, $sumLines, [Text.UTF8Encoding]::new($false))
+  # Keep the manifest readable by both sha256sum and macOS shasum.
+  [IO.File]::WriteAllText($sumsAsset, ($sumLines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
 
   [pscustomobject]@{
-    Outlet = $outletAsset
-    OAuth = $oauthAsset
+    Outlet = $standalone['outlet-shell-desktop.exe']
+    Authenticator = $standalone['ic-authenticator.exe']
+    OAuth = $standalone['openai-oauth.exe']
     Zip = $zipAsset
     Checksums = $sumsAsset
     Staging = $staging
@@ -726,6 +731,17 @@ function Close-GuiProcess {
     $Process.Kill($true)
     $Process.WaitForExit()
   }
+}
+
+function Test-GuiLaunch {
+  param([Parameter(Mandatory = $true)][string]$Executable)
+
+  $startInfo = [Diagnostics.ProcessStartInfo]::new($Executable)
+  $startInfo.WorkingDirectory = Split-Path -Parent $Executable
+  $startInfo.UseShellExecute = $false
+  $process = [Diagnostics.Process]::Start($startInfo)
+  try { Wait-ForMainWindow $process (Split-Path -Leaf $Executable) }
+  finally { Close-GuiProcess $process }
 }
 
 function Wait-ForHttpStatus {
@@ -799,12 +815,15 @@ function Invoke-EndToEndSmoke {
   $launcherCli = Join-Path $distribution 'intellectual-club-launcher-cli.exe'
   $outlet = Join-Path $distribution 'outlet-shell-desktop.exe'
   $oauth = Join-Path $distribution 'openai-oauth.exe'
-  $launcherGui = $null
-  $outletGui = $null
   try {
     $env:APPDATA = Join-Path $profileRoot 'AppData\Roaming'
     $env:LOCALAPPDATA = Join-Path $profileRoot 'AppData\Local'
     New-Item -ItemType Directory -Force -Path $env:APPDATA, $env:LOCALAPPDATA | Out-Null
+
+    # Launch the standalone GUI with no launcher, server or resources alongside it.
+    $standalone = Join-Path $smokeRoot 'ic-authenticator.exe'
+    Copy-Item -LiteralPath (Join-Path $distribution 'ic-authenticator.exe') -Destination $standalone
+    Test-GuiLaunch $standalone
 
     $paths = Invoke-CaptureNative $launcherCli @('paths', '--json') $distribution | ConvertFrom-Json
     if ([IO.Path]::GetFullPath($paths.app_dir) -ne [IO.Path]::GetFullPath((Join-Path $distribution 'resources\intellectual_club'))) {
@@ -845,26 +864,13 @@ function Invoke-EndToEndSmoke {
       if (-not (Test-Path -LiteralPath $backupPath)) { throw "Backup smoke output is missing: $backupPath" }
     }
 
-    $launcherStartInfo = [Diagnostics.ProcessStartInfo]::new($launcher)
-    $launcherStartInfo.WorkingDirectory = $distribution
-    $launcherStartInfo.UseShellExecute = $false
-    $launcherGui = [Diagnostics.Process]::Start($launcherStartInfo)
-    Wait-ForMainWindow $launcherGui 'launcher GUI'
-    Close-GuiProcess $launcherGui
-    $launcherGui = $null
+    Test-GuiLaunch $launcher
     $statusAfterGui = Invoke-CaptureNative $launcherCli @('status', '--json') $distribution | ConvertFrom-Json
     if (-not $statusAfterGui.app.healthy -or -not $statusAfterGui.postgres.healthy) {
       throw 'Closing the launcher GUI stopped a managed service.'
     }
 
-    $outletStartInfo = [Diagnostics.ProcessStartInfo]::new($outlet)
-    $outletStartInfo.WorkingDirectory = $distribution
-    $outletStartInfo.UseShellExecute = $false
-    $outletGui = [Diagnostics.Process]::Start($outletStartInfo)
-    Wait-ForMainWindow $outletGui 'outlet GUI'
-    Close-GuiProcess $outletGui
-    $outletGui = $null
-
+    Test-GuiLaunch $outlet
     Invoke-Native $oauth @('--help') $distribution
     Assert-ReleaseTree $distribution
     Invoke-Native $launcherCli @('stop') $distribution
@@ -875,8 +881,6 @@ function Invoke-EndToEndSmoke {
     Wait-ForManagedDistributionProcessesToExit $distribution 30
   }
   finally {
-    if ($launcherGui) { Close-GuiProcess $launcherGui }
-    if ($outletGui) { Close-GuiProcess $outletGui }
     if (Test-Path -LiteralPath $launcherCli) { & $launcherCli stop 2>$null | Out-Null }
     foreach ($name in @('DATABASE_URL', 'FILE_STORAGE_PATH', 'PORT', 'SECRET_KEY_BASE', 'TOKEN_SIGNING_SECRET')) {
       Remove-Item "Env:$name" -ErrorAction SilentlyContinue
@@ -958,6 +962,7 @@ function Invoke-PackagingSelfTest {
     [IO.File]::WriteAllText((Join-Path $sources 'launcher.exe'), 'launcher')
     [IO.File]::WriteAllText((Join-Path $sources 'launcher-cli.exe'), 'launcher cli')
     [IO.File]::WriteAllText((Join-Path $sources 'outlet.exe'), 'outlet')
+    [IO.File]::WriteAllText((Join-Path $sources 'authenticator.exe'), 'authenticator')
     [IO.File]::WriteAllText((Join-Path $sources 'oauth.exe'), 'oauth')
     [IO.File]::WriteAllText((Join-Path $beam 'bin\intellectual_club.bat'), 'release')
     [IO.File]::WriteAllText((Join-Path $postgres 'bin\postgres.exe'), 'postgres')
@@ -973,19 +978,35 @@ function Invoke-PackagingSelfTest {
       -LauncherPath (Join-Path $sources 'launcher.exe') `
       -LauncherCliPath (Join-Path $sources 'launcher-cli.exe') `
       -OutletPath (Join-Path $sources 'outlet.exe') `
+      -AuthenticatorPath (Join-Path $sources 'authenticator.exe') `
       -OAuthPath (Join-Path $sources 'oauth.exe') `
       -BeamReleaseRoot $beam `
       -PostgresRoot $postgres
 
-    foreach ($asset in @($result.Outlet, $result.OAuth, $result.Zip, $result.Checksums)) {
-      if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Self-test asset is missing: $asset" }
+    $payloads = @($result.Outlet, $result.Authenticator, $result.OAuth, $result.Zip)
+    if ([IO.File]::ReadAllText($result.Checksums).Contains("`r")) { throw 'SHA256SUMS.txt must use LF endings.' }
+    $checksums = @(Get-Content -LiteralPath $result.Checksums)
+    if ($checksums.Count -ne 4) { throw 'Expected exactly four Windows payload checksums.' }
+    foreach ($asset in $payloads) {
+      $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $asset).Hash.ToLowerInvariant()
+      if ($checksums -cnotcontains "$hash  $(Split-Path -Leaf $asset)") { throw "Missing or invalid checksum: $asset" }
+    }
+    foreach ($tool in @('ic-authenticator', 'openai-oauth')) {
+      $asset = Join-Path $root "output\$tool-selftest-0000000-windows-x64.exe"
+      $expected = if ($tool -eq 'ic-authenticator') { 'authenticator' } else { 'oauth' }
+      if ([IO.File]::ReadAllText($asset) -ne $expected) { throw "Incorrect standalone executable: $asset" }
+      if ([IO.File]::ReadAllText((Join-Path $result.Staging "$tool.exe")) -ne $expected) {
+        throw "Incorrect portable executable: $tool.exe"
+      }
+    }
+    $instructions = Get-Content -LiteralPath (Join-Path $result.Staging 'First Launch.txt') -Raw
+    foreach ($phrase in @('ic-authenticator.exe', 'openai-oauth.exe', 'Responses API → Credentials → Sign in with ChatGPT',
+                          'https://api.openai.com/v1', 'OpenAI OAuth (Codex)', 'refresh token')) {
+      if (-not $instructions.Contains($phrase)) { throw "First Launch.txt is missing: $phrase" }
     }
     $stagedLauncherCli = Join-Path $result.Staging 'intellectual-club-launcher-cli.exe'
     if (-not (Test-Path -LiteralPath $stagedLauncherCli -PathType Leaf)) {
       throw "CLI launcher is missing from the portable distribution: $stagedLauncherCli"
-    }
-    if ((Get-Content -LiteralPath $result.Checksums).Count -ne 3) {
-      throw 'SHA256SUMS.txt must contain exactly three payload checksums.'
     }
     foreach ($removed in @(
         (Join-Path $result.Staging 'resources\postgresql\lib\plperl.dll'),
@@ -1077,18 +1098,20 @@ if (-not $SkipTests) {
   }
 }
 
-Write-Step 'Building four static-CRT Rust release executables'
+Write-Step 'Building five static-CRT Rust release executables'
 $nativeRoot = Join-Path $script:RepositoryRoot 'native_tools'
 Invoke-Native 'cargo' @(
   'build', '--locked', '--release', '--target', 'x86_64-pc-windows-msvc',
   '--package', 'intellectual-club-launcher',
   '--package', 'outlet-shell-desktop',
+  '--package', 'ic-authenticator',
   '--package', 'openai-oauth'
 ) $nativeRoot
 $rustRelease = Join-Path $nativeRoot 'target\x86_64-pc-windows-msvc\release'
 $launcherPath = Join-Path $rustRelease 'intellectual-club-launcher.exe'
 $launcherCliPath = Join-Path $rustRelease 'intellectual-club-launcher-cli.exe'
 $outletPath = Join-Path $rustRelease 'outlet-shell-desktop.exe'
+$authenticatorPath = Join-Path $rustRelease 'ic-authenticator.exe'
 $oauthPath = Join-Path $rustRelease 'openai-oauth.exe'
 
 Write-Step 'Building the Windows BEAM release'
@@ -1118,6 +1141,7 @@ $artifacts = New-ReleaseArtifacts `
   -LauncherPath $launcherPath `
   -LauncherCliPath $launcherCliPath `
   -OutletPath $outletPath `
+  -AuthenticatorPath $authenticatorPath `
   -OAuthPath $oauthPath `
   -BeamReleaseRoot $beamRelease `
   -PostgresRoot $dependencies.PostgresRoot `
@@ -1129,6 +1153,6 @@ if (-not $SkipTests) {
 }
 
 Write-Host "`nWindows release is ready:" -ForegroundColor Green
-foreach ($path in @($artifacts.Outlet, $artifacts.OAuth, $artifacts.Zip, $artifacts.Checksums)) {
+foreach ($path in @($artifacts.Outlet, $artifacts.Authenticator, $artifacts.OAuth, $artifacts.Zip, $artifacts.Checksums)) {
   Write-Host "  $path"
 }

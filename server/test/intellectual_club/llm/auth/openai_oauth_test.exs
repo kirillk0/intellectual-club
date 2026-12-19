@@ -13,6 +13,21 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
     :ok
   end
 
+  defp oauth_options(provider) do
+    %{provider_id: provider.id, actor_id: provider.owner_id, auth_method: provider.auth_method}
+  end
+
+  defp codex_options(token) do
+    %{user: actor} = user_fixture()
+
+    create_provider!(actor,
+      type: :responses,
+      auth_method: :openai_oauth_refresh_token,
+      auth_data: %{"refresh_token" => token}
+    )
+    |> oauth_options()
+  end
+
   test "returns API key as bearer token" do
     assert Auth.get_bearer_token(%{auth_method: "api_key", api_key: "  k  "}) == {:ok, "k"}
   end
@@ -31,7 +46,7 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
           type: :responses,
           auth_method: :openai_oauth_refresh_token,
           base_url: "https://api.openai.com/v1",
-          oauth_refresh_token: refresh_token
+          auth_data: %{"refresh_token" => refresh_token}
         },
         actor: actor
       )
@@ -52,12 +67,223 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
       })
     end)
 
-    assert OpenAIOAuth.get_access_token(refresh_token, provider_id: provider.id) == {:ok, "at_1"}
+    assert Auth.get_bearer_token(oauth_options(provider)) == {:ok, "at_1"}
 
     reloaded_provider = Ash.get!(LlmProvider, provider.id, actor: actor)
-    assert reloaded_provider.oauth_refresh_token == next_refresh_token
+    assert reloaded_provider.auth_data["refresh_token"] == next_refresh_token
 
-    assert OpenAIOAuth.get_access_token(refresh_token, provider_id: provider.id) == {:ok, "at_1"}
+    assert Auth.get_bearer_token(oauth_options(provider)) == {:ok, "at_1"}
+  end
+
+  test "a fresh Codex import supersedes its cached bearer and a cleared provider cannot refresh" do
+    %{user: owner} = user_fixture()
+
+    provider =
+      create_provider!(owner,
+        type: :responses,
+        auth_method: :openai_oauth_refresh_token,
+        auth_data: %{"refresh_token" => "first"}
+      )
+
+    opts = oauth_options(provider)
+
+    Req.Test.expect(OpenAIOAuth, 2, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      form = URI.decode_query(body)
+      assert conn.request_path == "/oauth/token"
+      assert form["client_id"] == "app_EMoamEEZ73f0CkXaXp7hrann"
+      refute Map.has_key?(form, "resource")
+      Req.Test.json(conn, %{"access_token" => form["refresh_token"] <> "-access"})
+    end)
+
+    assert Auth.get_bearer_token(opts) == {:ok, "first-access"}
+
+    saved =
+      Ash.update!(provider, %{auth_data: %{"refresh_token" => "second"}},
+        action: :update,
+        actor: owner
+      )
+
+    assert Auth.get_bearer_token(opts) == {:ok, "second-access"}
+    Ash.update!(saved, %{auth_data: nil}, action: :update, actor: owner)
+    assert {:error, _} = Auth.get_bearer_token(opts)
+  end
+
+  describe "direct ChatGPT plan grants" do
+    setup do
+      %{user: owner} = user_fixture()
+      data = chatgpt_credentials(%{"expires_at" => System.system_time(:second) - 1})
+
+      provider =
+        create_provider!(owner,
+          type: :responses,
+          auth_method: :chatgpt_oauth,
+          api_key: nil,
+          auth_data: data
+        )
+
+      %{owner: owner, provider: provider, opts: oauth_options(provider), data: data}
+    end
+
+    test "rotates once for concurrent users, persists the entire session and reuses it after cache loss",
+         %{provider: provider, owner: actor, opts: opts, data: data} do
+      parent = self()
+      earliest = System.system_time(:second) + 3000
+
+      Req.Test.expect(OpenAIOAuth, 1, fn conn ->
+        send(parent, :refresh_started)
+        assert conn.method == "POST"
+        assert conn.host == "auth.openai.com"
+        assert conn.request_path == "/api/accounts/oauth/token"
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+
+        assert URI.decode_query(body) == %{
+                 "grant_type" => "refresh_token",
+                 "refresh_token" => data["refresh_token"],
+                 "resource" => "https://api.openai.com/v1",
+                 "client_id" => data["client_id"]
+               }
+
+        assert_receive :finish_refresh, 5_000
+
+        Req.Test.json(conn, %{
+          "access_token" => "next-access",
+          "expires_in" => 3600,
+          "refresh_token" => "next-refresh",
+          "earliest_refresh_at" => DateTime.from_unix!(earliest) |> DateTime.to_iso8601()
+        })
+      end)
+
+      task = Task.async(fn -> Auth.get_bearer_token(opts) end)
+      assert_receive :refresh_started, 5_000
+      waiter = Task.async(fn -> Auth.get_bearer_token(opts) end)
+      send(task.pid, :finish_refresh)
+      assert Task.await(task) == {:ok, "next-access"}
+      assert Task.await(waiter) == {:ok, "next-access"}
+      persisted = Ash.get!(LlmProvider, provider.id, actor: actor).auth_data
+      assert persisted["expires_at"] > earliest
+      assert persisted["earliest_refresh_at"] == earliest
+      assert persisted["scopes"] == data["scopes"]
+      assert persisted["refresh_token"] == "next-refresh"
+      assert persisted["client_id"] == data["client_id"]
+      assert persisted["ext_agent_host_id"] == data["ext_agent_host_id"]
+      OpenAIOAuthCache.clear()
+      assert Auth.get_bearer_token(opts) == {:ok, "next-access"}
+    end
+
+    test "does not refresh before earliest_refresh_at, even if expiration is near or already past",
+         %{owner: owner, provider: provider, opts: opts, data: data} do
+      now = System.system_time(:second)
+      data = Map.merge(data, %{"earliest_refresh_at" => now + 600, "expires_at" => now + 50})
+      saved = Ash.update!(provider, %{auth_data: data}, action: :update, actor: owner)
+      assert Auth.get_bearer_token(opts) == {:ok, "current-private"}
+
+      Ash.update!(saved, %{auth_data: Map.put(data, "expires_at", now - 1)},
+        action: :update,
+        actor: owner
+      )
+
+      assert {:error, message, %{retryable: true}} = Auth.get_bearer_token_with_meta(opts)
+      assert message =~ "cannot be refreshed yet"
+    end
+
+    test "checks sharing before resolving a bearer and can renew on behalf of an authorized recipient",
+         %{provider: provider, owner: owner, opts: opts} do
+      %{user: recipient} = user_fixture()
+      recipient_opts = %{opts | actor_id: recipient.id}
+      assert {:error, _} = Auth.get_bearer_token(recipient_opts)
+      %{group: group} = user_group_fixture(%{users: [owner, recipient]})
+      cfg = create_configuration!(owner, provider: provider)
+      share_configuration!(owner, cfg, group)
+
+      Req.Test.expect(OpenAIOAuth, fn conn ->
+        Req.Test.json(conn, %{
+          "access_token" => "shared",
+          "refresh_token" => "next",
+          "expires_in" => 3600
+        })
+      end)
+
+      assert {:ok, "shared"} = Auth.get_bearer_token(recipient_opts)
+      assert {:ok, "shared"} = Auth.get_bearer_token(opts)
+      assert Ash.get!(LlmProvider, provider.id, actor: owner).auth_data["refresh_token"] == "next"
+    end
+
+    test "a manual reauthorization wins over a late refresh response", %{
+      provider: provider,
+      owner: actor,
+      opts: opts
+    } do
+      replacement = chatgpt_credentials(%{"access_token" => "manual"})
+
+      Req.Test.expect(OpenAIOAuth, fn conn ->
+        Ash.update!(provider, %{auth_data: replacement}, action: :update, actor: actor)
+
+        Req.Test.json(conn, %{
+          "access_token" => "late",
+          "refresh_token" => "late-refresh",
+          "expires_in" => 3600
+        })
+      end)
+
+      assert {:error, _} = Auth.get_bearer_token(opts)
+      assert {:ok, "manual"} = Auth.get_bearer_token(opts)
+      assert Ash.get!(LlmProvider, provider.id, actor: actor).auth_data == replacement
+    end
+
+    test "invalid grant or loss of plan consent clears unusable credentials but not the registration",
+         %{owner: owner, provider: provider, opts: opts, data: data} do
+      for response <- [:invalid_grant, :no_scope] do
+        Ash.update!(Ash.get!(LlmProvider, provider.id, actor: owner), %{auth_data: data},
+          action: :update,
+          actor: owner
+        )
+
+        Req.Test.expect(OpenAIOAuth, fn conn ->
+          case response do
+            :invalid_grant ->
+              Req.Test.json(Plug.Conn.put_status(conn, 400), %{"error" => "invalid_grant"})
+
+            :no_scope ->
+              Req.Test.json(conn, %{
+                "access_token" => "no-plan",
+                "refresh_token" => "no-plan-rt",
+                "expires_in" => 3600,
+                "scope" => "openid"
+              })
+          end
+        end)
+
+        assert {:error, msg, %{retryable: false}} = Auth.get_bearer_token_with_meta(opts)
+        assert msg =~ "Sign in with ChatGPT"
+        provider = Ash.get!(LlmProvider, provider.id, actor: owner, load: [:credentials_present])
+
+        assert provider.auth_data ==
+                 Map.take(data, ~w(version client_id ext_agent_host_id subject))
+
+        assert provider.credentials_present == []
+        assert {:error, ^msg, _} = Auth.get_bearer_token_with_meta(opts)
+      end
+    end
+
+    test "temporary failures and malformed success do not publish unpersisted access or echo credentials",
+         %{owner: actor, provider: provider, opts: opts, data: data} do
+      Req.Test.expect(OpenAIOAuth, fn conn ->
+        Req.Test.json(Plug.Conn.put_status(conn, 503), %{
+          "error_description" => data["refresh_token"]
+        })
+      end)
+
+      assert {:error, message, %{retryable: true}} = Auth.get_bearer_token_with_meta(opts)
+      refute message =~ "refresh-private"
+
+      Req.Test.expect(OpenAIOAuth, fn conn ->
+        Req.Test.json(conn, %{"access_token" => "invalid", "expires_in" => 3600})
+      end)
+
+      assert {:error, _} = Auth.get_bearer_token(opts)
+      assert Ash.get!(LlmProvider, provider.id, actor: actor).auth_data == data
+    end
   end
 
   describe "concurrent refreshes for one provider" do
@@ -68,10 +294,10 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
         create_provider!(actor,
           type: :responses,
           auth_method: :openai_oauth_refresh_token,
-          oauth_refresh_token: "rt_initial"
+          auth_data: %{"refresh_token" => "rt_initial"}
         )
 
-      %{opts: [provider_id: provider.id]}
+      %{opts: oauth_options(provider)}
     end
 
     test "a caller timing out does not send a second refresh request", %{opts: opts} do
@@ -84,15 +310,15 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
         Req.Test.json(conn, %{"access_token" => "at_shared", "refresh_token" => "rt_rotated"})
       end)
 
-      owner = Task.async(fn -> OpenAIOAuth.get_access_token("rt_initial", opts) end)
+      owner = Task.async(fn -> Auth.get_bearer_token(opts) end)
       assert_receive {:refreshing, request}, 5_000
 
       assert {:error, _, %{retryable: true, error_kind: "timeout"}} =
-               OpenAIOAuth.get_access_token_with_meta("rt_initial", opts)
+               Auth.get_bearer_token_with_meta(opts)
 
       send(request, :complete_refresh)
       assert Task.await(owner) == {:ok, "at_shared"}
-      assert OpenAIOAuth.get_access_token("rt_initial", opts) == {:ok, "at_shared"}
+      assert Auth.get_bearer_token(opts) == {:ok, "at_shared"}
     end
 
     @tag :whitebox
@@ -128,13 +354,13 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
       end)
     end
 
-    owner = Task.async(fn -> OpenAIOAuth.get_access_token("rt_initial", opts) end)
+    owner = Task.async(fn -> Auth.get_bearer_token(opts) end)
     assert_receive {:refreshing, request}, 5_000
 
     waiter =
       Task.async(fn ->
         receive do
-          :start -> OpenAIOAuth.get_access_token("rt_initial", opts)
+          :start -> Auth.get_bearer_token(opts)
         end
       end)
 
@@ -153,6 +379,7 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
 
   test "keeps cached tokens after the caller process exits" do
     refresh_token = "rt_" <> Integer.to_string(System.unique_integer([:positive]))
+    opts = codex_options(refresh_token)
     test_pid = self()
 
     Req.Test.expect(OpenAIOAuth, 1, fn conn ->
@@ -165,7 +392,7 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
     task =
       Task.async(fn ->
         receive do
-          :continue -> OpenAIOAuth.get_access_token(refresh_token)
+          :continue -> Auth.get_bearer_token(opts)
         end
       end)
 
@@ -178,7 +405,7 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
     assert :ets.info(OpenAIOAuthCache.table(), :owner) ==
              Process.whereis(OpenAIOAuthCache)
 
-    assert OpenAIOAuth.get_access_token(refresh_token) == {:ok, "at_from_task"}
+    assert Auth.get_bearer_token(opts) == {:ok, "at_from_task"}
   end
 
   test "uses rotated refresh token on subsequent refresh" do
@@ -196,7 +423,7 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
           type: :responses,
           auth_method: :openai_oauth_refresh_token,
           base_url: "https://api.openai.com/v1",
-          oauth_refresh_token: refresh_token
+          auth_data: %{"refresh_token" => refresh_token}
         },
         actor: actor
       )
@@ -228,11 +455,11 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
       end
     end)
 
-    assert OpenAIOAuth.get_access_token(refresh_token, provider_id: provider.id) == {:ok, "at_1"}
-    assert OpenAIOAuth.get_access_token(refresh_token, provider_id: provider.id) == {:ok, "at_2"}
+    assert Auth.get_bearer_token(oauth_options(provider)) == {:ok, "at_1"}
+    assert Auth.get_bearer_token(oauth_options(provider)) == {:ok, "at_2"}
 
     reloaded_provider = Ash.get!(LlmProvider, provider.id, actor: actor)
-    assert reloaded_provider.oauth_refresh_token == refresh_token_3
+    assert reloaded_provider.auth_data["refresh_token"] == refresh_token_3
   end
 
   test "returns error on refresh failure" do
@@ -248,7 +475,7 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
           type: :responses,
           auth_method: :openai_oauth_refresh_token,
           base_url: "https://api.openai.com/v1",
-          oauth_refresh_token: refresh_token
+          auth_data: %{"refresh_token" => refresh_token}
         },
         actor: actor
       )
@@ -263,7 +490,7 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
     end)
 
     assert {:error, message} =
-             OpenAIOAuth.get_access_token(refresh_token, provider_id: provider.id)
+             Auth.get_bearer_token(oauth_options(provider))
 
     assert message =~ "status 400"
     assert message =~ "invalid_grant"
@@ -276,7 +503,7 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
       Req.Test.transport_error(conn, :timeout)
     end)
 
-    assert {:error, message, meta} = OpenAIOAuth.get_access_token_with_meta(refresh_token)
+    assert {:error, message, meta} = Auth.get_bearer_token_with_meta(codex_options(refresh_token))
 
     assert message =~ "OAuth token refresh failed"
     assert meta.retryable == true
@@ -293,7 +520,8 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
         Plug.Conn.send_resp(conn, @status, "Request failed")
       end)
 
-      assert {:error, message, meta} = OpenAIOAuth.get_access_token_with_meta(refresh_token)
+      assert {:error, message, meta} =
+               Auth.get_bearer_token_with_meta(codex_options(refresh_token))
 
       assert message =~ "OAuth token refresh failed (status #{@status})"
       assert meta.status_code == @status
@@ -313,13 +541,10 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
       })
     end)
 
-    assert Auth.get_bearer_token(%{
-             auth_method: "openai_oauth_refresh_token",
-             oauth_refresh_token: refresh_token
-           }) == {:ok, "at_from_auth"}
+    assert Auth.get_bearer_token(codex_options(refresh_token)) == {:ok, "at_from_auth"}
   end
 
-  test "prefers stored refresh token over caller input when provider_id is present" do
+  test "uses the latest stored refresh token on a cache miss" do
     %{user: actor} = user_fixture()
     refresh_token_db = "rt_db_" <> Integer.to_string(System.unique_integer([:positive]))
 
@@ -332,7 +557,7 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
           type: :responses,
           auth_method: :openai_oauth_refresh_token,
           base_url: "https://api.openai.com/v1",
-          oauth_refresh_token: refresh_token_db
+          auth_data: %{"refresh_token" => refresh_token_db}
         },
         actor: actor
       )
@@ -351,12 +576,13 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
       })
     end)
 
-    assert OpenAIOAuth.get_access_token("rt_arg", provider_id: provider.id) == {:ok, "at_1"}
+    assert Auth.get_bearer_token(oauth_options(provider)) == {:ok, "at_1"}
   end
 
   test "responses provider forwards OAuth refresh retry metadata to common generation errors" do
     refresh_token = "rt_" <> Integer.to_string(System.unique_integer([:positive]))
     parent = self()
+    opts = codex_options(refresh_token)
 
     Req.Test.expect(OpenAIOAuth, 1, fn conn ->
       Req.Test.transport_error(conn, :timeout)
@@ -368,7 +594,8 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuthTest do
                  context: %{
                    provider_type: "responses",
                    provider_auth_method: "openai_oauth_refresh_token",
-                   provider_oauth_refresh_token: refresh_token
+                   provider_id: opts.provider_id,
+                   owner_id: opts.actor_id
                  },
                  request_payload: %{"model" => "gpt-4.1", "input" => []}
                },

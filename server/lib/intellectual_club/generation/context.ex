@@ -39,8 +39,7 @@ defmodule IntellectualClub.Generation.Context do
   @turn_aborted_user_interrupt_reason "The user interrupted the previous turn on purpose"
   @turn_aborted_error_reason "The move was interrupted due to an error."
 
-  @derive {Inspect,
-           except: [:provider_api_key, :provider_oauth_refresh_token, :provider_custom_headers]}
+  @derive {Inspect, except: [:provider_api_key, :provider_custom_headers]}
   defstruct [
     :owner_id,
     :chat_id,
@@ -59,7 +58,6 @@ defmodule IntellectualClub.Generation.Context do
     :provider_custom_headers,
     :provider_api_key,
     :provider_auth_method,
-    :provider_oauth_refresh_token,
     :adapter_module,
     :model_name,
     :parameters,
@@ -260,12 +258,6 @@ defmodule IntellectualClub.Generation.Context do
           _other -> nil
         end
 
-      provider_oauth_refresh_token =
-        case provider do
-          %{} = value -> Map.get(value, :oauth_refresh_token)
-          _other -> nil
-        end
-
       provider_type = provider_type_for_configuration(llm_configuration)
       adapter_module = ProviderRegistry.fetch_or_missing(provider_type)
       request_snapshot = adapter_module.request_snapshot(request_payload)
@@ -293,7 +285,6 @@ defmodule IntellectualClub.Generation.Context do
         provider_custom_headers: custom_headers(provider),
         provider_api_key: provider_api_key,
         provider_auth_method: provider_auth_method,
-        provider_oauth_refresh_token: provider_oauth_refresh_token,
         adapter_module: adapter_module,
         model_name: payload_model_name(request_payload, llm_configuration),
         parameters: payload_parameters(request_payload, llm_configuration),
@@ -440,7 +431,6 @@ defmodule IntellectualClub.Generation.Context do
       provider_custom_headers: custom_headers(provider),
       provider_api_key: provider && Map.get(provider, :api_key),
       provider_auth_method: provider && Map.get(provider, :auth_method),
-      provider_oauth_refresh_token: provider && Map.get(provider, :oauth_refresh_token),
       adapter_module: adapter_module,
       model_name: payload_model_name(request_payload, llm_configuration),
       parameters: payload_parameters(request_payload, llm_configuration),
@@ -890,7 +880,6 @@ defmodule IntellectualClub.Generation.Context do
       provider_custom_headers: custom_headers(provider),
       provider_api_key: provider.api_key,
       provider_auth_method: provider.auth_method,
-      provider_oauth_refresh_token: provider.oauth_refresh_token,
       adapter_module: adapter_module,
       model_name: configuration.model_name,
       parameters: parameters,

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="{{lang}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{{title}} · IC Authenticator</title>
+  <link rel="icon" type="image/png" href="data:image/png;base64,{{icon}}">
+  <style>
+    :root {
+      --base: #f3f6fa; --panel: #fff; --ink: #152030; --muted: #536175;
+      --line: #142e4f19; --key: #f6f8fa; --shadow: #20375512;
+      --success: #008562; --cancel: #516eab; --failure: #c34236;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --base: #101317; --panel: #1b1f26; --ink: #f4f7fa; --muted: #b1bccb;
+        --line: #d6e7ff20; --key: #262c35; --shadow: #0003;
+        --success: #60e2b6; --cancel: #99baff; --failure: #ff9187;
+      }
+    }
+    * { box-sizing: border-box }
+    body {
+      --accent: var(--success);
+      margin: 0; min-height: 100vh; min-height: 100svh; padding: 24px 16px;
+      display: grid; place-items: center; color: var(--ink); background: var(--base);
+      font: 16px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background-image: radial-gradient(ellipse at 50% 35%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 62%);
+    }
+    .cancel { --accent: var(--cancel) }
+    .failure { --accent: var(--failure) }
+    main { width: min(100%, 466px); text-align: center; }
+    header, footer { display: flex; align-items: center; justify-content: center; gap: 10px }
+    header { margin-bottom: 22px; font-weight: 600; letter-spacing: -.03em }
+    header img { border-radius: 23% }
+    article {
+      overflow: hidden; border: 1px solid var(--line); border-radius: 24px;
+      background: var(--panel); box-shadow: 0 24px 65px -12px var(--shadow), 0 5px 14px -6px var(--shadow);
+    }
+    section { padding: 40px clamp(20px, 6vw, 48px) 36px }
+    .symbol {
+      display: grid; place-items: center; margin: 8px auto 30px; width: 68px; height: 68px;
+      border-radius: 50%; color: var(--accent); background: color-mix(in srgb, currentColor 12%, transparent);
+      box-shadow: 0 0 0 9px color-mix(in srgb, currentColor 5%, transparent);
+    }
+    h1 { margin: 0; font-size: clamp(24px, 5.8vw, 30px); line-height: 1.2; letter-spacing: -.035em; font-weight: 650 }
+    p { margin: 14px auto 0; color: var(--muted); line-height: 1.6; text-wrap: balance }
+    footer { padding: 17px 12px; border-top: 1px solid var(--line); font-size: 14px; color: var(--muted) }
+    span { display: flex; gap: 4px }
+    kbd {
+      font: 500 13px/22px system-ui, sans-serif; min-width: 25px; padding: 0 5px;
+      background: var(--key); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 6px;
+    }
+    @media (max-width: 440px), (pointer: coarse) { span { display: none } }
+    @media (max-height: 500px) {
+      body { padding-block: 12px }
+      header { margin-bottom: 12px }
+      section { padding-block: 22px }
+      footer { padding-block: 10px }
+    }
+    @media (max-height: 385px) and (min-width: 510px) {
+      main { width: min(100%, 550px) }
+      section { display: grid; grid-template-columns: 60px 1fr; column-gap: 26px; text-align: left; padding: 25px 32px }
+      .symbol { grid-row: 1 / 3; align-self: center; margin: 0; width: 60px; height: 60px }
+      h1 { font-size: 25px }
+      p { margin: 7px 0 0; text-wrap: pretty }
+    }
+  </style>
+</head>
+<body class="{{status}}">
+  <main>
+    <header>
+      <img src="data:image/png;base64,{{icon}}" width="36" height="36" alt="">
+      IC Authenticator
+    </header>
+    <article>
+      <section>
+        <div class="symbol">
+          <svg width="38" height="38" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.4">
+            <path d="{{symbol}}"/>
+          </svg>
+        </div>
+        <h1>{{title}}</h1>
+        <p>{{message}}</p>
+      </section>
+      <footer>{{close}}<span><kbd>{{modifier}}</kbd><kbd>W</kbd></span></footer>
+    </article>
+  </main>
+</body>
+</html>

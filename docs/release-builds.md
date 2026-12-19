@@ -35,8 +35,10 @@ first start (see the module documentation).
 
 Pushes to `main` build desktop packages and detect changes affecting the two
 Docker images. Manual runs expose `build_desktop`, `build_app`, and
-`build_shell_outlet` switches. Docker image tags and the six desktop release
-assets retain their existing conventions.
+`build_shell_outlet` switches. Desktop releases include seven assets: two macOS DMGs, the Windows ZIP,
+three standalone Windows executables and `SHA256SUMS.txt`. Both DMGs and
+the ZIP contain [IC Authenticator](../native_tools/README.md#ic-authenticator)
+alongside the original `openai-oauth` CLI.
 
 ## Local builds
 

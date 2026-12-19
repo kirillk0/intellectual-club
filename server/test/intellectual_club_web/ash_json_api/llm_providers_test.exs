@@ -11,11 +11,11 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmProvidersTest do
   alias IntellectualClub.Llm.LlmProvider
   alias IntellectualClub.Llm.LlmConfiguration
 
-  @secret_keys ["api_key", "oauth_refresh_token"]
+  @secret_keys ["api_key", "auth_data"]
 
   @credentials [
     {"API key", %{type: :openrouter_chat_completion, api_key: "sk_test_123"}, ["api_key"]},
-    {"OAuth refresh token", :refresh_token_provider, ["oauth_refresh_token"]},
+    {"OAuth refresh token", :refresh_token_provider, ["auth_data"]},
     {"no credentials", %{type: :demo, base_url: nil}, []}
   ]
 
@@ -56,7 +56,7 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmProvidersTest do
       assert attributes["name"] == provider.name
       assert attributes["shared_incoming"] == true
       assert attributes["shared_outgoing"] == true
-      assert attributes["credentials_present"] == ["oauth_refresh_token"]
+      assert attributes["credentials_present"] == ["auth_data"]
       for key <- @secret_keys, do: refute(Map.has_key?(attributes, key))
       assert attributes["custom_headers"] == %{}
 
@@ -65,6 +65,108 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmProvidersTest do
 
       refute inspect(sparse) =~ "provider-secret"
       assert Enum.any?(sparse["data"], &(&1["attributes"]["custom_headers"] == %{}))
+    end
+  end
+
+  describe "provider-owned OAuth documents" do
+    test "only the owner can copy the two reconnect IDs and even the owner cannot read tokens" do
+      %{user: owner} = fixture = user_fixture()
+      %{user: recipient} = shared = user_fixture()
+      %{group: group} = user_group_fixture(%{users: [owner, recipient]})
+      data = chatgpt_credentials()
+      collection = "/api/ash/llm-providers"
+
+      attrs = %{
+        "type" => "responses",
+        "auth_method" => "chatgpt_oauth",
+        "name" => "Plan",
+        "auth_data" => data
+      }
+
+      response = api_create(fixture, collection, "llm-providers", attrs)
+      id = response |> json_response(201) |> response_id()
+      refute response.resp_body =~ "-private"
+      path = "#{collection}/#{id}"
+      attrs = api_attributes!(fixture, path)
+      assert attrs["credentials_present"] == ["auth_data"]
+      assert attrs["chatgpt_registration"] == Map.take(data, ~w(client_id ext_agent_host_id))
+      refute Map.has_key?(attrs, "auth_data")
+      refute inspect(attrs) =~ "-private"
+      assert api_patch(fixture, path, "llm-providers", id, %{"name" => "Renamed"}).status == 200
+      provider = Ash.get!(LlmProvider, id, actor: owner)
+      assert provider.auth_data == data
+      configuration = create_configuration!(owner, provider: provider)
+      share_configuration!(owner, configuration, group)
+      shared_attrs = api_attributes!(shared, path)
+      refute shared_attrs["chatgpt_registration"]
+      refute inspect(shared_attrs) =~ data["client_id"]
+      refute inspect(shared_attrs) =~ "-private"
+      assert api_patch(fixture, path, "llm-providers", id, %{"auth_data" => nil}).status == 200
+      assert is_nil(Ash.get!(LlmProvider, id, actor: owner).auth_data)
+      assert api_attributes!(fixture, path)["credentials_present"] == []
+    end
+
+    test "rejects incompatible grants and mismatched reconnect without replacing or echoing credentials" do
+      %{user: actor} = fixture = user_fixture()
+      data = chatgpt_credentials()
+
+      provider =
+        create_provider!(actor,
+          type: :responses,
+          auth_method: :chatgpt_oauth,
+          api_key: nil,
+          auth_data: data
+        )
+
+      path = "/api/ash/llm-providers/#{provider.id}"
+
+      for change <- [
+            %{"scopes" => ["openid"]},
+            %{"client_id" => "dynamic_agent_client"},
+            %{"subject" => "wrong"},
+            %{"expires_at" => nil},
+            %{"ext_agent_host_id" => "unknown"},
+            %{"version" => 2}
+          ] do
+        conn =
+          api_patch(fixture, path, "llm-providers", provider.id, %{
+            "auth_data" => Map.merge(data, change)
+          })
+
+        assert_invalid!(conn)
+        refute conn.resp_body =~ "-private"
+      end
+
+      conn =
+        api_patch(fixture, path, "llm-providers", provider.id, %{
+          "auth_method" => "openai_oauth_refresh_token"
+        })
+
+      assert_invalid!(conn)
+      assert Ash.get!(LlmProvider, provider.id, actor: actor).auth_data == data
+    end
+
+    test "duplicates keep their OAuth method but never copy a rotating session" do
+      %{user: actor} = fixture = user_fixture()
+
+      for {method, data} <- [
+            {"chatgpt_oauth", chatgpt_credentials()},
+            {"openai_oauth_refresh_token", %{"refresh_token" => "r"}}
+          ] do
+        provider =
+          create_provider!(actor,
+            type: :responses,
+            auth_method: method,
+            api_key: nil,
+            auth_data: data
+          )
+
+        {copy_id, _} = duplicate!(fixture, "/api/ash/llm-providers", "llm-providers", provider.id)
+        copy = Ash.get!(LlmProvider, copy_id, actor: actor)
+        assert copy.auth_method == method
+        assert is_nil(copy.auth_data)
+        assert Ash.get!(LlmProvider, provider.id, actor: actor).auth_data == data
+      end
     end
   end
 
@@ -199,7 +301,7 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmProvidersTest do
           create_provider!(owner,
             type: :openrouter_chat_completion,
             api_key: "sk-test-123",
-            oauth_refresh_token: "rt-test-123",
+            auth_data: %{"refresh_token" => "rt-test-123"},
             custom_headers: %{"X-Private" => "provider-secret"}
           )
 
@@ -208,7 +310,7 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmProvidersTest do
 
         {%{user: copier} = copier_fixture, expected_credentials} =
           if unquote(keeps_credentials?),
-            do: {owner_fixture, {"sk-test-123", "rt-test-123"}},
+            do: {owner_fixture, {"sk-test-123", nil}},
             else: {recipient_fixture, {nil, nil}}
 
         {copy_id, _response} =
@@ -221,7 +323,7 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmProvidersTest do
         assert copy.custom_headers ==
                  if(unquote(keeps_credentials?), do: source.custom_headers, else: %{})
 
-        assert {copy.api_key, copy.oauth_refresh_token} == expected_credentials
+        assert {copy.api_key, copy.auth_data} == expected_credentials
       end
     end
   end
@@ -232,7 +334,7 @@ defmodule IntellectualClubWeb.AshJsonApi.LlmProvidersTest do
       auth_method: :openai_oauth_refresh_token,
       base_url: "https://api.openai.com/v1",
       api_key: nil,
-      oauth_refresh_token: "rt_test_123"
+      auth_data: %{"refresh_token" => "rt_test_123"}
     }
   end
 

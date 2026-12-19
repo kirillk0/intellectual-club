@@ -1,15 +1,15 @@
 defmodule IntellectualClub.Llm.Auth.OpenAIOAuth do
   @moduledoc """
-  OpenAI OAuth refresh-token flow.
-
-  This module exchanges a refresh token for an access token using:
-  `POST https://auth.openai.com/oauth/token` with `grant_type=refresh_token`.
+  Serialized provider-owned OAuth grants. Codex has a fixed client and an ETS
+  access-token cache; ChatGPT hands off a complete, persistent session.
   """
 
-  import Ecto.Query, only: [from: 2]
+  alias IntellectualClub.Llm.Auth.{ChatGPTOAuth, OpenAIOAuthCache}
+  alias IntellectualClub.Llm.LlmProvider
 
-  alias IntellectualClub.Llm.Auth.OpenAIOAuthCache
-  alias IntellectualClub.Repo
+  @codex "openai_oauth_refresh_token"
+  @chatgpt "chatgpt_oauth"
+  @terminal_errors ~w(invalid_grant invalid_refresh_token token_expired refresh_token_expired refresh_token_invalidated refresh_token_reused)
 
   @default_lock_timeout_ms 15_000
   @retryable_http_status_codes MapSet.new([429, 502, 503, 504, 507, 520])
@@ -20,217 +20,235 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuth do
           optional(:status_code) => integer() | nil
         }
 
-  @spec get_access_token(String.t(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
-  def get_access_token(refresh_token, opts \\ []) when is_binary(refresh_token) do
-    case get_access_token_with_meta(refresh_token, opts) do
-      {:ok, token} -> {:ok, token}
-      {:error, message, _meta} -> {:error, message}
-    end
-  end
-
-  @spec get_access_token_with_meta(String.t(), keyword()) ::
+  @spec for_provider(String.t(), integer() | nil, integer() | nil) ::
           {:ok, String.t()} | {:error, String.t(), error_meta()}
-  def get_access_token_with_meta(refresh_token, opts \\ []) when is_binary(refresh_token) do
-    provider_id = Keyword.get(opts, :provider_id)
+  def for_provider(method, id, actor_id) when is_integer(id) and is_integer(actor_id) do
+    resolve = fn ->
+      case Ash.get(LlmProvider, id, actor: %{id: actor_id}) do
+        {:ok, %{auth_method: ^method} = provider} -> resolve(provider)
+        _ -> auth_error("OAuth provider is no longer available")
+      end
+    end
 
-    cache_key = cache_key(provider_id, refresh_token)
+    case resolve.() do
+      {:refresh, _} ->
+        # Do not serialize healthy sessions. Re-read after acquiring the lock:
+        # another caller may have rotated or the owner may have replaced the grant.
+        deadline = System.monotonic_time(:millisecond) + lock_timeout_ms()
 
-    result =
-      case lookup_cached_token(cache_key, System.system_time(:second)) do
-        {:ok, token} ->
-          {:ok, token}
-
-        :miss ->
-          refresh = fn ->
-            case resolve_refresh_token(refresh_token, provider_id) do
-              "" ->
-                {:error, "Refresh token is not set"}
-
-              latest ->
-                refresh_and_cache(latest, cache_key, System.system_time(:second),
-                  provider_id: provider_id
-                )
+        with_refresh_lock(
+          id,
+          fn ->
+            case resolve.() do
+              {:refresh, provider} -> refresh(provider, System.system_time(:second))
+              result -> result
             end
-          end
+          end,
+          deadline
+        )
 
-          if is_integer(provider_id) do
-            deadline = System.monotonic_time(:millisecond) + lock_timeout_ms()
-            with_refresh_lock(cache_key, refresh, deadline)
-          else
-            refresh.()
-          end
-      end
-
-    normalize_result(result)
-  end
-
-  defp lookup_cached_token(cache_key, now) do
-    early_seconds = refresh_early_seconds()
-
-    case OpenAIOAuthCache.lookup(cache_key) do
-      [{^cache_key, token, expires_at, _refresh_token}]
-      when is_binary(token) and is_integer(expires_at) ->
-        if now + early_seconds < expires_at do
-          {:ok, token}
-        else
-          :miss
-        end
-
-      [{^cache_key, token, expires_at}] when is_binary(token) and is_integer(expires_at) ->
-        if now + early_seconds < expires_at do
-          {:ok, token}
-        else
-          :miss
-        end
-
-      _ ->
-        :miss
+      result ->
+        result
     end
   end
 
-  defp with_refresh_lock(cache_key, refresh, deadline) do
-    locked_refresh = fn ->
-      case lookup_cached_token(cache_key, System.system_time(:second)) do
-        {:ok, token} -> {:ok, token}
-        :miss -> refresh.()
-      end
-    end
+  def for_provider(_, _, _), do: auth_error("OAuth provider is not set")
 
-    case :global.trans({cache_key, self()}, locked_refresh, [node()], 0) do
-      :aborted -> wait_for_refresh(cache_key, refresh, deadline)
-      result -> result
-    end
-  end
-
-  defp wait_for_refresh(cache_key, refresh, deadline) do
-    case lookup_cached_token(cache_key, System.system_time(:second)) do
-      {:ok, token} ->
-        {:ok, token}
-
-      :miss ->
+  defp with_refresh_lock(id, resolve, deadline) do
+    case :global.trans({{:openai_oauth, id}, self()}, resolve, [node()], 0) do
+      :aborted ->
         remaining = deadline - System.monotonic_time(:millisecond)
 
         if remaining > 0 do
           Process.sleep(min(50, remaining))
-          with_refresh_lock(cache_key, refresh, deadline)
+          with_refresh_lock(id, resolve, deadline)
         else
           {:error, "Timed out waiting for OAuth token refresh",
            %{retryable: true, error_kind: "timeout"}}
         end
+
+      result ->
+        result
     end
   end
 
-  defp refresh_and_cache(refresh_token, cache_key, now, opts) do
-    provider_id = Keyword.get(opts, :provider_id)
-    client_id = client_id()
-    token_url = token_url()
+  defp resolve(%{auth_method: @codex, auth_data: %{"refresh_token" => token}} = provider)
+       when is_binary(token) do
+    now = System.system_time(:second)
+    # Bind the cache to the last successfully persisted token, not just the provider ID.
+    fingerprint = :crypto.hash(:sha256, token)
+    key = {:openai_oauth, provider.id}
+    threshold = now + refresh_early_seconds()
 
-    request_opts =
+    case OpenAIOAuthCache.lookup(key) do
+      [{^key, access, expiry, ^fingerprint}] when expiry > threshold -> {:ok, access}
+      _ -> {:refresh, provider}
+    end
+  end
+
+  defp resolve(%{auth_method: @chatgpt} = provider) do
+    now = System.system_time(:second)
+
+    case ChatGPTOAuth.access_token(provider.auth_data, now) do
+      {:ok, token} ->
+        {:ok, token}
+
+      :refresh ->
+        {:refresh, provider}
+
+      :reauthorize ->
+        sign_in_required()
+
+      :not_ready ->
+        {:error, "ChatGPT token cannot be refreshed yet", %{retryable: true, error_kind: "auth"}}
+    end
+  end
+
+  defp resolve(_), do: auth_error("Provider OAuth refresh token is not set")
+
+  defp token_request(%{auth_method: @codex, auth_data: data}) do
+    {token_url(),
+     [
+       grant_type: "refresh_token",
+       refresh_token: String.trim(data["refresh_token"]),
+       client_id: client_id()
+     ]}
+  end
+
+  defp token_request(%{auth_method: @chatgpt, auth_data: data}),
+    do: {ChatGPTOAuth.token_url(), ChatGPTOAuth.refresh_form(data)}
+
+  defp refresh(provider, now) do
+    {url, form} = token_request(provider)
+
+    opts =
       [
-        url: token_url,
+        url: url,
         method: :post,
-        form: [
-          {"grant_type", "refresh_token"},
-          {"refresh_token", refresh_token},
-          {"client_id", client_id}
-        ],
+        form: form,
+        retry: false,
+        redirect: false,
         finch: IntellectualClub.HttpClient.finch_options(connect_timeout_ms()),
         receive_timeout: request_timeout_ms()
       ]
       |> Keyword.merge(req_options())
 
-    response =
-      try do
-        {:ok, Req.request!(request_opts)}
-      rescue
-        exception ->
-          {:error, Exception.message(exception), exception_error_meta(exception)}
-      catch
-        :exit, reason ->
-          {:error, Exception.format_exit(reason), exit_error_meta(reason)}
+    case request(opts) do
+      {:ok, %{status: status, body: body}} when status in 200..299 ->
+        case normalize_json(body) do
+          {:ok, data} -> rotate(provider, data, now)
+          :error -> unexpected_response()
+        end
+
+      {:ok, %{status: status, body: body}} ->
+        refresh_error(provider, status, body)
+
+      {:error, meta} ->
+        {:error, "OAuth token refresh failed: network request failed", meta}
+    end
+  end
+
+  defp request(opts) do
+    {:ok, Req.request!(opts)}
+  rescue
+    exception -> {:error, exception_error_meta(exception)}
+  catch
+    :exit, reason -> {:error, exit_error_meta(reason)}
+  end
+
+  defp rotate(%{auth_method: @codex} = provider, response, now) do
+    access = normalize_optional_token(response["access_token"])
+
+    refresh =
+      normalize_optional_token(response["refresh_token"]) || provider.auth_data["refresh_token"]
+
+    if access do
+      with :ok <- persist(provider, %{"refresh_token" => refresh}) do
+        expires = now + normalize_expires_in(response["expires_in"])
+
+        OpenAIOAuthCache.insert(
+          {{:openai_oauth, provider.id}, access, expires, :crypto.hash(:sha256, refresh)}
+        )
+
+        {:ok, access}
       end
-
-    case response do
-      {:ok, %{status: status, body: body}}
-      when is_integer(status) and status >= 200 and status < 300 ->
-        with {:ok, %{"access_token" => access_token} = data} <- normalize_json(body),
-             true <- is_binary(access_token) and String.trim(access_token) != "" do
-          expires_in = normalize_expires_in(Map.get(data, "expires_in"))
-          expires_at = now + expires_in
-          token = String.trim(access_token)
-          new_refresh_token = normalize_optional_token(Map.get(data, "refresh_token"))
-
-          refresh_token_for_cache =
-            if blank?(new_refresh_token) do
-              refresh_token
-            else
-              new_refresh_token
-            end
-
-          OpenAIOAuthCache.insert({cache_key, token, expires_at, refresh_token_for_cache})
-
-          if is_integer(provider_id) and is_binary(new_refresh_token) and
-               not blank?(new_refresh_token) do
-            _ = persist_refresh_token(provider_id, new_refresh_token)
-          end
-
-          {:ok, token}
-        else
-          _ ->
-            {:error, "OAuth token refresh returned an unexpected response",
-             %{retryable: false, error_kind: "provider"}}
-        end
-
-      {:ok, %{status: status, body: body}} when is_integer(status) ->
-        if refresh_token_reused?(body) and is_integer(provider_id) do
-          handle_refresh_token_reused(cache_key, provider_id, refresh_token, now)
-        else
-          message = extract_error_message(body)
-
-          {:error, "OAuth token refresh failed (status #{status}): #{message}",
-           http_error_meta(status)}
-        end
-
-      {:error, reason, meta} ->
-        {:error, "OAuth token refresh failed: #{reason}", meta}
+    else
+      unexpected_response()
     end
   end
 
-  defp handle_refresh_token_reused(cache_key, provider_id, refresh_token, _now) do
-    # Another process likely refreshed and rotated the refresh token.
-    now = System.system_time(:second)
+  defp rotate(%{auth_method: @chatgpt} = provider, response, now) do
+    case ChatGPTOAuth.rotate(provider.auth_data, response, now) do
+      {:ok, data} ->
+        with :ok <- persist(provider, data), do: {:ok, data["access_token"]}
 
-    case lookup_cached_token(cache_key, now) do
-      {:ok, token} ->
-        {:ok, token}
+      :reauthorize ->
+        disconnect(provider)
 
-      :miss ->
-        latest = load_refresh_token(provider_id)
-
-        cond do
-          blank?(latest) ->
-            {:error, "OAuth refresh token was already used and no new token is available",
-             %{retryable: false, error_kind: "auth"}}
-
-          String.trim(latest) == String.trim(refresh_token) ->
-            {:error, "OAuth refresh token was already used and no new token is available",
-             %{retryable: false, error_kind: "auth"}}
-
-          true ->
-            refresh_and_cache(String.trim(latest), cache_key, now, provider_id: provider_id)
-        end
+      :invalid ->
+        unexpected_response()
     end
   end
 
-  defp normalize_result({:ok, token}) when is_binary(token), do: {:ok, token}
+  # Refresh is a private maintenance write under the provider owner's policy,
+  # including when an authorized user of a shared configuration triggered it.
+  defp persist(provider, data) do
+    actor = %{id: provider.owner_id}
 
-  defp normalize_result({:error, message, meta}) when is_map(meta) do
-    {:error, to_string(message), meta}
+    result =
+      provider
+      |> Ash.Changeset.for_update(:rotate_auth_data, %{auth_data: data}, actor: actor)
+      |> Ash.update(actor: actor)
+
+    case result do
+      {:ok, _} ->
+        :ok
+
+      {:error, _} ->
+        auth_error(
+          "OAuth credentials changed or could not be saved. Check the provider connection."
+        )
+    end
   end
 
-  defp normalize_result({:error, message}) do
-    {:error, to_string(message), %{}}
+  defp refresh_error(provider, status, body) do
+    code = error_code(body)
+
+    cond do
+      provider.auth_method == @chatgpt and status in [400, 401, 403] and code in @terminal_errors ->
+        disconnect(provider)
+
+      code == "refresh_token_reused" ->
+        auth_error("OAuth refresh token was already used. Sign in again.")
+
+      true ->
+        message =
+          if code in (@terminal_errors ++ ["invalid_client", "invalid_scope"]),
+            do: ": " <> code,
+            else: ""
+
+        {:error, "OAuth token refresh failed (status #{status})" <> message,
+         http_error_meta(status)}
+    end
   end
+
+  defp error_code(body) do
+    case normalize_json(body) do
+      {:ok, %{"error" => %{"code" => code}}} -> code
+      {:ok, %{"error" => code}} when is_binary(code) -> code
+      {:ok, %{"error_description" => code}} -> code
+      _ -> nil
+    end
+  end
+
+  defp disconnect(provider) do
+    with :ok <- persist(provider, ChatGPTOAuth.registration(provider.auth_data)),
+         do: sign_in_required()
+  end
+
+  defp sign_in_required, do: auth_error("Sign in with ChatGPT again using IC Authenticator.")
+  defp unexpected_response, do: auth_error("OAuth token refresh returned an unexpected response")
+  defp auth_error(message), do: {:error, message, %{retryable: false, error_kind: "auth"}}
 
   defp http_error_meta(status) when is_integer(status) do
     %{
@@ -284,39 +302,6 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuth do
   defp transport_error_kind(reason) when reason in [:timeout, :request_timeout], do: "timeout"
   defp transport_error_kind(_reason), do: "transport"
 
-  defp refresh_token_reused?(body) do
-    case normalize_json(body) do
-      {:ok, %{"error" => %{"code" => "refresh_token_reused"}}} ->
-        true
-
-      {:ok, %{"error" => %{"code" => code}}} when is_binary(code) ->
-        String.trim(code) == "refresh_token_reused"
-
-      _ ->
-        false
-    end
-  end
-
-  defp extract_error_message(body) do
-    case normalize_json(body) do
-      {:ok, %{"error" => %{"message" => message, "code" => code}}}
-      when is_binary(message) and message != "" and is_binary(code) and code != "" ->
-        "#{code}: #{message}"
-
-      {:ok, %{"error" => %{"message" => message}}} when is_binary(message) and message != "" ->
-        message
-
-      {:ok, %{"error_description" => desc}} when is_binary(desc) and desc != "" ->
-        desc
-
-      {:ok, %{"error" => error}} when is_binary(error) and error != "" ->
-        error
-
-      _ ->
-        safe_string(body)
-    end
-  end
-
   defp normalize_json(body) when is_map(body) do
     {:ok, body}
   end
@@ -359,59 +344,6 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuth do
 
   defp normalize_optional_token(_value), do: nil
 
-  defp resolve_refresh_token(refresh_token, provider_id) do
-    if is_integer(provider_id) do
-      case load_refresh_token(provider_id) do
-        token when is_binary(token) ->
-          token = String.trim(token)
-          if token == "", do: String.trim(refresh_token), else: token
-
-        _ ->
-          String.trim(refresh_token)
-      end
-    else
-      String.trim(refresh_token)
-    end
-  end
-
-  defp load_refresh_token(provider_id) when is_integer(provider_id) do
-    repo = Repo
-
-    repo.one(
-      from(p in "llm_providers",
-        where: p.id == ^provider_id,
-        select: p.oauth_refresh_token
-      )
-    )
-  rescue
-    _exception -> nil
-  catch
-    :exit, _reason -> nil
-  end
-
-  defp persist_refresh_token(provider_id, refresh_token)
-       when is_integer(provider_id) and is_binary(refresh_token) do
-    repo = Repo
-    now = DateTime.utc_now()
-    token = String.trim(refresh_token)
-
-    if token == "" do
-      {:error, :blank}
-    else
-      {count, _} =
-        from(p in "llm_providers", where: p.id == ^provider_id)
-        |> repo.update_all(set: [oauth_refresh_token: token, updated_at: now])
-
-      if count > 0, do: :ok, else: {:error, :not_found}
-    end
-  rescue
-    exception ->
-      {:error, Exception.message(exception)}
-  catch
-    :exit, reason ->
-      {:error, Exception.format_exit(reason)}
-  end
-
   defp refresh_early_seconds do
     Application.get_env(:intellectual_club, :openai_oauth, [])
     |> Keyword.get(:refresh_early_seconds, 300)
@@ -441,29 +373,8 @@ defmodule IntellectualClub.Llm.Auth.OpenAIOAuth do
     Application.get_env(:intellectual_club, :openai_oauth_req_options, [])
   end
 
-  defp cache_key(provider_id, refresh_token) do
-    if is_integer(provider_id) do
-      {:openai_oauth, provider_id}
-    else
-      {:openai_oauth, token_hash(refresh_token)}
-    end
-  end
-
-  defp token_hash(token) when is_binary(token) do
-    :crypto.hash(:sha256, token)
-    |> Base.encode16(case: :lower)
-  end
-
-  defp token_hash(_token), do: "unknown"
-
   defp lock_timeout_ms do
     Application.get_env(:intellectual_club, :openai_oauth, [])
     |> Keyword.get(:lock_timeout_ms, @default_lock_timeout_ms)
   end
-
-  defp safe_string(value) when is_binary(value), do: value
-  defp safe_string(value), do: inspect(value)
-
-  defp blank?(value) when is_binary(value), do: String.trim(value) == ""
-  defp blank?(_value), do: true
 end

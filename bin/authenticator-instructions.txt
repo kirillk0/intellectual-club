@@ -1,0 +1,12 @@
+IC AUTHENTICATOR
+
+You can sign in without starting or connecting to an Intellectual Club server.
+Choose a mode, complete sign-in in your browser, then copy the result:
+
+- Sign in with ChatGPT: paste the entire JSON into your provider under
+  Responses API → Credentials → Sign in with ChatGPT.
+  Set the base URL to https://api.openai.com/v1
+- OpenAI OAuth (Codex): paste only the refresh token string into the
+  provider's Refresh token field.
+
+Keep both the JSON and the refresh token private.

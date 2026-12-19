@@ -13,6 +13,7 @@ Gatekeeper instructions.
 EOF
 }
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 APP_PATHS=()
 BINARY_PATHS=()
 OUTPUT_PATH=""
@@ -191,6 +192,11 @@ EOF
 Copy terminal tools to a directory on PATH, such as /usr/local/bin, or run
 them directly from this disk image.
 EOF
+  fi
+
+  if [[ -d "${SOURCE_DIR}/IC Authenticator.app" ]]; then
+    printf '\n'
+    cat "${SCRIPT_DIR}/authenticator-instructions.txt"
   fi
 
   cat <<'EOF'

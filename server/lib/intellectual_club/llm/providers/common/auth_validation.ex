@@ -32,16 +32,26 @@ defmodule IntellectualClub.Llm.Providers.Common.AuthValidation do
       credential == "api_key" and blank?(Map.get(provider, :api_key)) ->
         {:error, api_key: "is required"}
 
-      credential == "oauth_refresh_token" and blank?(Map.get(provider, :oauth_refresh_token)) ->
-        {:error, oauth_refresh_token: "is required"}
+      credential == "auth_data" ->
+        validate_auth_data(method.value, Map.get(provider, :auth_data))
 
-      credential in ["api_key", "oauth_refresh_token"] ->
+      credential == "api_key" ->
         :ok
 
       true ->
         {:error, auth_method: "uses unsupported credential field"}
     end
   end
+
+  defp validate_auth_data("openai_oauth_refresh_token", %{"refresh_token" => token} = data)
+       when map_size(data) == 1 and is_binary(token) do
+    if blank?(token), do: {:error, auth_data: "is required"}, else: :ok
+  end
+
+  defp validate_auth_data("chatgpt_oauth", data),
+    do: IntellectualClub.Llm.Auth.ChatGPTOAuth.validate(data)
+
+  defp validate_auth_data(_, _), do: {:error, auth_data: "is required"}
 
   defp normalize_id(value) when is_binary(value) do
     value

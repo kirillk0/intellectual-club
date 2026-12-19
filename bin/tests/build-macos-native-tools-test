@@ -9,38 +9,56 @@ fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
-TEST_ROOT="$(mktemp -d "${REPO_ROOT}/build/.native-tools-test.XXXXXX")"
-trap 'rm -rf "${TEST_ROOT}"' EXIT
 
-OUTPUT_DIR="${TEST_ROOT}/output"
-BUILD_VERSION="1234567890"
-BUILD_ID="test-native-tools"
-
-mkdir -p "${OUTPUT_DIR}/Outlet Shell.app"
-
-IC_BUNDLE_BUILD_ID="${BUILD_ID}" \
-IC_BUNDLE_BUILD_VERSION="${BUILD_VERSION}" \
+if [[ $# -eq 0 ]]; then
+  mkdir -p "${REPO_ROOT}/build"
+  TEST_ROOT="$(mktemp -d "${REPO_ROOT}/build/.native-tools-test.XXXXXX")"
+  trap 'rm -rf "${TEST_ROOT}"' EXIT
+  OUTPUT_DIR="${TEST_ROOT}/output"
+  export IC_BUNDLE_BUILD_VERSION="1234567890"
+  export IC_BUNDLE_BUILD_ID="test-native-tools"
+  mkdir -p "${OUTPUT_DIR}/Outlet Shell.app"
   "${REPO_ROOT}/bin/build-macos-native-tools" --output "${OUTPUT_DIR}"
+elif [[ $# -eq 2 && "$1" == "--check-only" ]]; then
+  OUTPUT_DIR="$2"
+  if [[ -z "${IC_BUNDLE_BUILD_VERSION:-}" ]]; then
+    IC_BUNDLE_BUILD_VERSION="$(plutil -extract CFBundleVersion raw "${OUTPUT_DIR}/IC Shell Outlet.app/Contents/Info.plist")"
+  fi
+  IC_BUNDLE_BUILD_ID="${IC_BUNDLE_BUILD_ID:-dev-${IC_BUNDLE_BUILD_VERSION}}"
+else
+  echo "Usage: $0 [--check-only <prebuilt-directory>]" >&2
+  exit 2
+fi
 
-APP="${OUTPUT_DIR}/IC Shell Outlet.app"
-EXECUTABLE="${APP}/Contents/MacOS/outlet-shell-desktop"
-PLIST="${APP}/Contents/Info.plist"
-OAUTH="${OUTPUT_DIR}/openai-oauth"
+check_app() {
+  local name="$1"
+  local executable="$2"
+  local identifier="$3"
+  local contents="${OUTPUT_DIR}/${name}.app/Contents"
+  local plist="${contents}/Info.plist"
+  local version
+  version="$(awk -F '"' '/^version = / {print $2; exit}' "${REPO_ROOT}/native_tools/crates/${executable}/Cargo.toml")"
 
-test -x "${EXECUTABLE}"
-test -x "${OAUTH}"
+  test -n "${version}"
+  test -x "${contents}/MacOS/${executable}"
+  test "$(lipo -archs "${contents}/MacOS/${executable}")" = "arm64"
+  test -s "${contents}/Resources/AppIcon.icns"
+  plutil -lint "${plist}" >/dev/null
+  test "$(plutil -extract CFBundleDisplayName raw "${plist}")" = "${name}"
+  test "$(plutil -extract CFBundleName raw "${plist}")" = "${name}"
+  test "$(plutil -extract CFBundleExecutable raw "${plist}")" = "${executable}"
+  test "$(plutil -extract CFBundleIdentifier raw "${plist}")" = "${identifier}"
+  test "$(plutil -extract CFBundleShortVersionString raw "${plist}")" = "${version%%[-+]*}"
+  test "$(plutil -extract CFBundleVersion raw "${plist}")" = "${IC_BUNDLE_BUILD_VERSION}"
+  test "$(plutil -extract CFBundleGetInfoString raw "${plist}")" = "${name} ${IC_BUNDLE_BUILD_ID}"
+  test "$(plutil -extract CFBundleIconFile raw "${plist}")" = "AppIcon"
+  test "$(plutil -extract LSMinimumSystemVersion raw "${plist}")" = "11.0"
+}
+
+check_app "IC Shell Outlet" outlet-shell-desktop org.intellectualclub.outlet-shell
+check_app "IC Authenticator" ic-authenticator org.intellectualclub.authenticator
 test ! -e "${OUTPUT_DIR}/Outlet Shell.app"
-test -s "${APP}/Contents/Resources/AppIcon.icns"
-plutil -lint "${PLIST}" >/dev/null
-test "$(plutil -extract CFBundleDisplayName raw "${PLIST}")" = "IC Shell Outlet"
-test "$(plutil -extract CFBundleExecutable raw "${PLIST}")" = "outlet-shell-desktop"
-test "$(plutil -extract CFBundleIdentifier raw "${PLIST}")" = "org.intellectualclub.outlet-shell"
-test "$(plutil -extract CFBundleShortVersionString raw "${PLIST}")" = "0.1.0"
-test "$(plutil -extract CFBundleVersion raw "${PLIST}")" = "${BUILD_VERSION}"
-test "$(plutil -extract CFBundleGetInfoString raw "${PLIST}")" = "IC Shell Outlet ${BUILD_ID}"
-test "$(plutil -extract CFBundleIconFile raw "${PLIST}")" = "AppIcon"
-test "$(plutil -extract LSMinimumSystemVersion raw "${PLIST}")" = "11.0"
-test "$(lipo -archs "${EXECUTABLE}")" = "arm64"
-test "$(lipo -archs "${OAUTH}")" = "arm64"
+test -x "${OUTPUT_DIR}/openai-oauth"
+test "$(lipo -archs "${OUTPUT_DIR}/openai-oauth")" = "arm64"
 
 printf 'Native tools bundle test passed\n'

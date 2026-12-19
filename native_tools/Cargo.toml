@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/ic-authenticator",
   "crates/intellectual-club-launcher",
   "crates/openai-oauth",
   "crates/outlet-core",
@@ -17,7 +18,9 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
+arboard = { version = "3.6", default-features = false }
 async-trait = "0.1"
+aws-lc-rs = "1"
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -28,7 +31,9 @@ fastrand = "2"
 gethostname = "1"
 getrandom = "0.2"
 hex = "0.4"
+httparse = "1"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 libc = "0.2"
 mime_guess = "2"
 postgresql_commands = { version = "=0.20.2", features = ["tokio"] }
@@ -37,8 +42,10 @@ postgresql_archive = { version = "=0.20.2", default-features = false, features =
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_urlencoded = "0.7"
 sha2 = "0.10"
 shellexpand = "3"
+subtle = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
@@ -49,3 +56,4 @@ webbrowser = "1"
 which = "8"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 winresource = "0.1"
+zeroize = "1"
