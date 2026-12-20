@@ -63,6 +63,10 @@ enum GuiEvent {
     Error(String),
 }
 
+fn open_browser_on_start(no_browser: Option<&str>) -> bool {
+    no_browser != Some("1")
+}
+
 impl LauncherGui {
     fn new(paths: AppPaths, config: LauncherConfig) -> Self {
         let (tx, rx) = mpsc::channel();
@@ -100,8 +104,9 @@ impl LauncherGui {
         let paths = self.paths.clone();
         let config = self.config.clone();
         let label = self.config.locale.text(TextKey::Start).to_string();
+        let open = open_browser_on_start(std::env::var("IC_LAUNCHER_NO_BROWSER").ok().as_deref());
         self.run_task(label.clone(), async move {
-            start_command(&paths, &config, true).await?;
+            start_command(&paths, &config, open).await?;
             Ok(label)
         });
     }
@@ -1181,7 +1186,7 @@ fn log_viewport_is_at_bottom(
 
 #[cfg(test)]
 mod tests {
-    use super::{launcher_viewport, log_viewport_is_at_bottom};
+    use super::{launcher_viewport, log_viewport_is_at_bottom, open_browser_on_start};
 
     #[cfg(not(target_os = "macos"))]
     use super::app_icon;
@@ -1201,6 +1206,13 @@ mod tests {
         assert!(icon.height >= 256);
         assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
         assert!(icon.rgba.iter().any(|byte| *byte != 0));
+    }
+
+    #[test]
+    fn gui_opens_browser_unless_explicitly_disabled() {
+        assert!(open_browser_on_start(None));
+        assert!(open_browser_on_start(Some("0")));
+        assert!(!open_browser_on_start(Some("1")));
     }
 
     #[test]

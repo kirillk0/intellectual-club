@@ -734,11 +734,18 @@ function Close-GuiProcess {
 }
 
 function Test-GuiLaunch {
-  param([Parameter(Mandatory = $true)][string]$Executable)
+  param(
+    [Parameter(Mandatory = $true)][string]$Executable,
+    [switch]$NoBrowser
+  )
 
   $startInfo = [Diagnostics.ProcessStartInfo]::new($Executable)
   $startInfo.WorkingDirectory = Split-Path -Parent $Executable
   $startInfo.UseShellExecute = $false
+  if ($NoBrowser) {
+    # A browser can outlive the launcher and lock files in the isolated profile.
+    $startInfo.Environment['IC_LAUNCHER_NO_BROWSER'] = '1'
+  }
   $process = [Diagnostics.Process]::Start($startInfo)
   try { Wait-ForMainWindow $process (Split-Path -Leaf $Executable) }
   finally { Close-GuiProcess $process }
@@ -864,7 +871,7 @@ function Invoke-EndToEndSmoke {
       if (-not (Test-Path -LiteralPath $backupPath)) { throw "Backup smoke output is missing: $backupPath" }
     }
 
-    Test-GuiLaunch $launcher
+    Test-GuiLaunch $launcher -NoBrowser
     $statusAfterGui = Invoke-CaptureNative $launcherCli @('status', '--json') $distribution | ConvertFrom-Json
     if (-not $statusAfterGui.app.healthy -or -not $statusAfterGui.postgres.healthy) {
       throw 'Closing the launcher GUI stopped a managed service.'

@@ -149,6 +149,10 @@ pwsh -NoProfile -File .\bin\tests\build-windows-release-test.ps1
 pwsh -NoProfile -File .\bin\tests\windows-launcher-subsystems-test.ps1
 ```
 
+The Windows smoke test sets `IC_LAUNCHER_NO_BROWSER=1` only for the launcher
+GUI so a browser cannot keep the temporary profile locked. This skips automatic
+browser opening on startup, not service startup or explicit open commands.
+
 The Windows job of `Publish Intellectual Club` runs on pull requests, pushes
 to `main`, and manual desktop builds. The combined desktop release is published
 only from `main`. Its tag uses the commit UTC timestamp and short SHA:
