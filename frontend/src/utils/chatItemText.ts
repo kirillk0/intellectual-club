@@ -1,4 +1,16 @@
-import type { ChatMessageContent } from '@/types/api';
+import type { ChatBranchMessage, ChatMessageContent } from '@/types/api';
+
+/** Hide provider annotations only at display time, before Markdown or preview truncation. */
+export const messageDisplayText = (
+  role: ChatBranchMessage['role'] | null | undefined,
+  text: string | null | undefined,
+  partial = false
+) => {
+  if (!text || role !== 'assistant' || !text.includes('\uE200')) return text ?? '';
+  // A stream or shortened preview can end before the closing delimiter arrives.
+  if (partial) text = text.replace(/\uE200[^\uE200\uE201]*$/u, '');
+  return text.replace(/\uE200[^\uE200\uE201]*\uE201/gu, '');
+};
 
 const sortBySequence = <T extends { sequence?: number | null }>(a: T, b: T) => {
   const aSeq = typeof a.sequence === 'number' && Number.isFinite(a.sequence) ? a.sequence : 0;

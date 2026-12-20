@@ -8,7 +8,7 @@ import type { ChatBranchMessage, ChatRelationSummary } from '@/types/api';
 const messageWithItem = (
   id: number,
   role: 'user' | 'assistant',
-  itemType: 'handoff_request' | 'handoff_summary' | 'input',
+  itemType: 'handoff_request' | 'handoff_summary' | 'input' | 'answer',
   text: string,
   status: ChatBranchMessage['status'] = 'done'
 ): ChatBranchMessage => ({
@@ -57,6 +57,38 @@ describe('ChatMessageBubble fork timeline', () => {
     if (!text) expect(wrapper.get('.message-steering-part').text()).not.toContain('…');
     expect(wrapper.findAll('.chat-media-item')).toHaveLength(1);
     expect(wrapper.find('.message-expanded-body > .chat-media-list').exists()).toBe(false);
+  });
+
+  it('hides provider annotations before rendering assistant Markdown, including during streaming', async () => {
+    const start = '**First**\uE200cite\uE202turn259287search13';
+    const wrapper = mount(ChatMessageBubble, {
+      props: { message: messageWithItem(10, 'assistant', 'answer', start, 'generating'), index: 0 },
+    });
+    expect(wrapper.get('.message-content p').text()).toBe('First');
+
+    const text = `${start}\uE202turn2view1\uE201 and \uE200[hidden](https://example.org)\n\uE201**last**`;
+    const message = messageWithItem(10, 'assistant', 'answer', text);
+    await wrapper.setProps({ message });
+    expect(wrapper.get('.message-content').text()).toBe('First and last');
+    expect(wrapper.findAll('.message-content strong').map((el) => el.text())).toEqual(['First', 'last']);
+    expect(wrapper.find('.message-content a').exists()).toBe(false);
+    expect(message.content?.parts[0]?.text).toBe(text);
+    wrapper.unmount();
+  });
+
+  it('keeps literal markers in user input and unmatched delimiters in completed answers', async () => {
+    const text = 'Example: \uE200cite\uE202turn1view2\uE201';
+    const wrapper = mount(ChatMessageBubble, {
+      props: { message: messageWithItem(10, 'user', 'input', text), index: 0 },
+    });
+    expect(wrapper.get('.message-content').text()).toBe(text);
+
+    const unmatched = 'Keep \uE200the rest of the answer';
+    await wrapper.setProps({ message: messageWithItem(11, 'assistant', 'answer', unmatched) });
+    expect(wrapper.get('.message-content').text()).toBe(unmatched);
+    await wrapper.setProps({ message: messageWithItem(11, 'assistant', 'answer', '\uE200cite\uE202turn1view2\uE201') });
+    expect(wrapper.find('.message-answer-part').exists()).toBe(false);
+    wrapper.unmount();
   });
 
   it('resolves attachment links as streamed Markdown becomes complete', async () => {
@@ -523,7 +555,7 @@ describe('ChatMessageBubble fork timeline', () => {
           {
             content_id: 1,
             sequence: 1,
-            text: 'Original request',
+            text: 'Original request\uE200cite\uE202turn1search2\uE201',
             item_type: 'handoff_history',
             step_id: 1,
             step_sequence: 1,
@@ -603,6 +635,7 @@ describe('ChatMessageBubble fork timeline', () => {
     await sections[0]!.trigger('toggle');
     expect(sections[0]!.attributes('open')).toBe('');
     expect(sections[0]!.text()).toContain('Ассистент');
+    expect(sections[0]!.get('[data-i18n-ignore]').text()).toBe('Original request');
     expect(sections[0]!.text()).toContain('Archived context note');
     expect(sections[0]!.text()).toContain('full_conversation.md');
     expect(sections[1]!.text()).not.toContain('Transfer summary');

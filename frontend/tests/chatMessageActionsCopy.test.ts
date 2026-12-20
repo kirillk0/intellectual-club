@@ -7,6 +7,7 @@ const copyTextWithFallback = vi.hoisted(() => vi.fn());
 
 vi.mock('@/utils/clipboard', () => ({ copyTextWithFallback }));
 
+const finalAnswer = 'Final answer\uE200cite\uE202turn1view2\uE201';
 const message: ChatBranchMessage = {
   id: 10,
   role: 'assistant',
@@ -33,7 +34,7 @@ const message: ChatBranchMessage = {
       {
         content_id: 3,
         sequence: 0,
-        text: 'Final answer',
+        text: finalAnswer,
         item_type: 'answer',
         step_sequence: 2,
         item_sequence: 1,
@@ -104,16 +105,17 @@ describe('chat message copy action', () => {
       pushChatRoute: () => undefined,
     });
 
+    expect(actions.messagePrimaryText(message)).toBe('Final answer');
     await actions.copyMessage(message);
     expect(actions.copiedAllMessageId.value).toBeNull();
 
     await actions.copyMessage(message);
     expect(actions.copiedAllMessageId.value).toBe(message.id);
 
-    expect(copyTextWithFallback).toHaveBeenNthCalledWith(1, 'Final answer', {
+    expect(copyTextWithFallback).toHaveBeenNthCalledWith(1, finalAnswer, {
       promptLabel: 'Copy the message text manually:',
     });
-    expect(copyTextWithFallback).toHaveBeenNthCalledWith(2, 'First answer\n\nFinal answer', {
+    expect(copyTextWithFallback).toHaveBeenNthCalledWith(2, `First answer\n\n${finalAnswer}`, {
       promptLabel: 'Copy the message text manually:',
     });
 

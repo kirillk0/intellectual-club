@@ -124,8 +124,8 @@
               >
                 <div class="branch-item-main">
                   <div class="branch-item-meta">{{ searchHitMeta(hit) || '—' }}</div>
-                  <div class="branch-item-snippet" data-i18n-ignore :title="hit.content">
-                    <ChatSearchSnippet :text="hit.snippet || preview(hit.content)" :terms="branchQuery.terms" :ordered="branchSearchOrdered" />
+                  <div class="branch-item-snippet" data-i18n-ignore :title="messageDisplayText(hit.role, hit.content)">
+                    <ChatSearchSnippet :text="searchHitSnippet(hit)" :terms="branchQuery.terms" :ordered="branchSearchOrdered" />
                   </div>
                 </div>
               </div>
@@ -141,8 +141,8 @@
                 >
                   <div class="branch-item-main">
                     <div class="branch-item-meta">{{ searchHitMeta(hit) || '—' }}</div>
-                    <div class="branch-item-snippet" data-i18n-ignore :title="hit.content">
-                      <ChatSearchSnippet :text="hit.snippet || preview(hit.content)" :terms="branchQuery.terms" :ordered="branchSearchOrdered" />
+                    <div class="branch-item-snippet" data-i18n-ignore :title="messageDisplayText(hit.role, hit.content)">
+                      <ChatSearchSnippet :text="searchHitSnippet(hit)" :terms="branchQuery.terms" :ordered="branchSearchOrdered" />
                     </div>
                   </div>
                 </div>
@@ -246,6 +246,7 @@ import KnowledgeBlockListItem from '@/components/KnowledgeBlockListItem.vue';
 import ToolBindingsCard from '@/components/ToolBindingsCard.vue';
 import { toolBindingDisplayText, toolTypeLabel as formatToolTypeLabel } from '@/features/tools/model/toolInstances';
 import { translate } from '@/i18n';
+import { messageDisplayText } from '@/utils/chatItemText';
 import { formatEstimatedTokens } from '@/utils/tokens';
 import type {
   ActiveToolBinding,
@@ -314,6 +315,9 @@ const emit = defineEmits<{
 }>();
 
 const branchQuery = computed(() => parseChatSearch(props.branchSearchTerm, props.branchSearchOrdered));
+const searchHitSnippet = (hit: ChatMessageSearchHit) => hit.snippet
+  ? messageDisplayText(hit.role, hit.snippet, true)
+  : props.preview(messageDisplayText(hit.role, hit.content));
 
 const activeToolBindingLabel = (binding: ActiveToolBinding) => {
   const tool = binding.tool_instance;

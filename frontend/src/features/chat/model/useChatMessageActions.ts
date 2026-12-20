@@ -29,6 +29,7 @@ import {
   sortedChatMessageContentParts,
 } from '@/features/chat/model/chatMessageContent';
 import type { ChatUploadSessionOptions } from '@/features/chat/upload';
+import { messageDisplayText } from '@/utils/chatItemText';
 import { copyTextWithFallback } from '@/utils/clipboard';
 import type { Chat, ChatBranchMessage, ChatMessageStep } from '@/types/api';
 
@@ -174,12 +175,13 @@ export function useChatMessageActions(params: Params) {
   const confirm = (message: string) => window.confirm(message);
   const alert = (message: string) => window.alert(message);
 
-  const messagePrimaryText = (msg: ChatBranchMessage) => primaryChatMessageText(msg);
+  const messagePrimaryText = (msg: ChatBranchMessage) =>
+    messageDisplayText(msg.role, primaryChatMessageText(msg), msg.status === 'generating');
 
   const copyMessage = async (msg: ChatBranchMessage) => {
     try {
       const repeatedCopy = copiedMessageId.value === msg.id;
-      const text = repeatedCopy ? fullChatMessageText(msg) : messagePrimaryText(msg);
+      const text = repeatedCopy ? fullChatMessageText(msg) : primaryChatMessageText(msg);
       const copied = await copyTextWithFallback(text, {
         promptLabel: 'Copy the message text manually:',
       });
@@ -715,7 +717,7 @@ export function useChatMessageActions(params: Params) {
     editingMessage.value = msg;
     modalMode.value = mode;
     editContentIds.value = [];
-    editContents.value = [messagePrimaryText(msg)];
+    editContents.value = [primaryChatMessageText(msg)];
     editExistingAttachments.value = attachments;
     editRemovedAttachmentIds.value = [];
     editPendingFiles.value = [];

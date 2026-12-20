@@ -112,7 +112,7 @@ describe('ChatMessageWorkingBlock canonical trace', () => {
       status: 'done',
       response_final: true,
       items: [
-        traceItem(4, 4, 'answer', longAnswer),
+        traceItem(4, 4, 'answer', `\uE200cite\uE202turn1view2\uE201${longAnswer}`),
         traceItem(2, 2, 'steering', 'Please\nchange   direction'),
         traceItem(1, 1, 'reasoning', 'First thought'),
         traceItem(3, 3, 'tool_result', 'Tool output'),

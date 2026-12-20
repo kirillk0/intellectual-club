@@ -407,6 +407,7 @@ import {
   renderChatMessageHtml,
 } from '@/utils/chatMarkdown';
 import ChatMessageWorkingBlock from '@/components/chat/ChatMessageWorkingBlock.vue';
+import { messageDisplayText } from '@/utils/chatItemText';
 import { formatTimeOfDay } from '@/utils/dates';
 import SvgIcon from '@/components/icons/SvgIcon.vue';
 import { copyTextWithFallback } from '@/utils/clipboard';
@@ -667,11 +668,17 @@ type StructuredHandoffEntry = {
   fullTextContentId: number | null;
 };
 
+const displayPartText = (part: ChatMessageContentPart) => messageDisplayText(
+  part.handoff_entry?.role ?? msg.value.role,
+  part.text,
+  msg.value.status === 'generating' || part.content_text_truncated
+);
+
 // Legacy checkpoints can contain only a stripped HTML tag. Check that rare
 // case without parsing Markdown or formatting metadata for the whole history.
 const hasHandoffContent = (part: ChatMessageContentPart) => {
   if (part.content_text_truncated && part.content_id > 0) return true;
-  const text = part.text?.trim() || '';
+  const text = displayPartText(part).trim();
   if (/^<[a-z][\w-]*(?:\s[^<>]*)?>$/iu.test(text)) return Boolean(DOMPurify.sanitize(text));
   return Boolean(text);
 };
@@ -680,6 +687,7 @@ const structuredHandoffEntry = (
   part: ChatMessageContentPart,
   index: number
 ): StructuredHandoffEntry => {
+  const text = displayPartText(part);
   const metadata = part.handoff_entry;
   const entryKind = metadata?.entry_kind || 'message';
   const role = metadata?.role ? translate(metadata.role === 'assistant' ? 'Assistant' : 'User') : '';
@@ -687,7 +695,7 @@ const structuredHandoffEntry = (
 
   return {
     key: `handoff-context-${part.content_id || index}`,
-    html: renderMessage(String(part.text ?? '')),
+    html: text ? renderMessage(text) : '',
     meta: entryKind === 'message' ? [role, timestamp].filter(Boolean).join(' · ') : '',
     fullTextContentId: part.content_text_truncated && part.content_id > 0 ? part.content_id : null,
   };
@@ -701,10 +709,9 @@ const messageParts = computed<Array<MessagePart | HandoffPart | HandoffCheckpoin
 
   for (const [index, part] of sortedParts.entries()) {
     if (isHandoffSystemEventItemType(part.item_type) || isHandoffContextItemType(part.item_type)) continue;
-    const text = String(part.text ?? '');
-    const steering = msg.value.role === 'assistant' && isSteeringContentPart(part);
-    if (steering) continue;
-    if (!text.trim() && !steering) continue;
+    if (msg.value.role === 'assistant' && isSteeringContentPart(part)) continue;
+    const text = displayPartText(part);
+    if (!text.trim()) continue;
 
     parts.push({
       kind: 'content',
@@ -715,7 +722,7 @@ const messageParts = computed<Array<MessagePart | HandoffPart | HandoffCheckpoin
       html: renderMessage(text),
       timestamp: formatTimeOfDay(part.created_at),
       showTimestamp: msg.value.role === 'assistant',
-      steering,
+      steering: false,
       stepSequence: part.step_sequence || 0,
       itemSequence: part.item_sequence || 0,
       sequence: part.sequence || 0,
@@ -800,7 +807,7 @@ const messageParts = computed<Array<MessagePart | HandoffPart | HandoffCheckpoin
       kind: 'handoff',
       key: `handoff-${identity || index}`,
       html: computed(() => {
-        const text = itemParts.map((part) => String(part.text ?? '')).join('\n\n');
+        const text = itemParts.map(displayPartText).join('\n\n');
         return text ? renderMessage(text) : '';
       }),
       media: itemMedia,

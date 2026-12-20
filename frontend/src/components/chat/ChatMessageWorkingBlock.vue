@@ -344,7 +344,7 @@ import type {
   ChatMessageStep,
   ChatMessageWorkingSummary,
 } from '@/types/api';
-import { joinItemTextContents } from '@/utils/chatItemText';
+import { joinItemTextContents, messageDisplayText } from '@/utils/chatItemText';
 import {
   clickedChatAttachmentFileId,
   enhanceRenderedChatMessageHtml,
@@ -801,7 +801,8 @@ const compactPreviewCharacterLimit = 50;
 const isCompactPreviewItem = (item: Pick<ChatMessageItem, 'type'>) => compactPreviewTypes.has(item.type);
 
 const compactItemPreview = (item: Pick<ChatMessageItem, 'type' | 'contents'>) => {
-  const text = itemText(item).trim().replace(/\s+/gu, ' ');
+  const role = item.type === 'answer' ? 'assistant' : 'user';
+  const text = messageDisplayText(role, itemText(item), true).trim().replace(/\s+/gu, ' ');
   const characters = Array.from(text);
   if (characters.length <= compactPreviewCharacterLimit) return text;
   return `${characters.slice(0, compactPreviewCharacterLimit).join('')}…`;

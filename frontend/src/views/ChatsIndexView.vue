@@ -117,7 +117,7 @@
                                 <span v-if="!hit.active" class="badge badge-muted">{{ translate('Inactive branch') }}</span>
                               </div>
                               <div class="chat-search-hit__snippet">
-                                <ChatSearchSnippet :text="hit.snippet" :terms="chatSearchTerms" :ordered="chatSearchOrdered" />
+                                <ChatSearchSnippet :text="messageDisplayText(hit.role, hit.snippet, true)" :terms="chatSearchTerms" :ordered="chatSearchOrdered" />
                               </div>
                             </a>
                           </RouterLink>
@@ -311,6 +311,7 @@ import { useStackLayer } from '@/features/stack/useStackLayer';
 import { serverStateKeys } from '@/features/serverState/queryClient';
 import { translate } from '@/i18n';
 import type { Bot, ChatSummary, ImageAsset } from '@/types/api';
+import { messageDisplayText } from '@/utils/chatItemText';
 import { formatChatBaseTitle } from '@/utils/chatTitle';
 import { formatRelativeDateTime } from '@/utils/dates';
 import SvgIcon from '@/components/icons/SvgIcon.vue';
@@ -1363,7 +1364,7 @@ async function deleteChatFromMenu() {
 }
 
 function chatPreviewText(chat: ChatSummary) {
-  const text = chat.draft_preview || chat.first_message_preview;
+  const text = chat.draft_preview || messageDisplayText(chat.first_message_role, chat.first_message_preview, true);
   if (hasChatSearch.value || !text) return null;
 
   const limit = previewLength.value;

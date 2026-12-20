@@ -37,7 +37,7 @@
             :config-label="entry.chat.llm_configuration_label || null"
             :meta-text="`${niceDate(entry.chat.last_activity_at || entry.chat.created_at || null)} · ${entry.chat.message_count ?? 0} msgs`"
             :secondary-meta="entry.bookmarked_at ? `Bookmarked ${niceDate(entry.bookmarked_at)}` : null"
-            :preview-text="entry.preview || 'No preview available.'"
+            :preview-text="messageDisplayText(entry.message_role, entry.preview, true) || 'No preview available.'"
             :preview-role="entry.message_role"
             @navigate="openBookmark"
           >
@@ -67,6 +67,7 @@ import { useRecoverableRead } from '@/features/app/useRecoverableRead';
 import { fetchChatSummary } from '@/features/chat/chatSummaries';
 import { useChatChanges } from '@/features/chat/chatEvents';
 import { useStackNavigation } from '@/features/stack/useStackNavigation';
+import { messageDisplayText } from '@/utils/chatItemText';
 import { formatChatBaseTitle } from '@/utils/chatTitle';
 import { formatRelativeDateTime } from '@/utils/dates';
 import type { ChatSummary } from '@/types/api';

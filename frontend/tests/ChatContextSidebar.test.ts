@@ -77,6 +77,24 @@ describe('ChatContextSidebar tool list', () => {
 describe('search within a chat', () => {
   afterEach(() => setPreferredLocale(null));
 
+  it('hides annotations in answer snippets and titles without filtering user input', async () => {
+    const content = 'Result\uE200cite\uE202turn1search2\uE201';
+    const wrapper = mountSidebar([]);
+    await wrapper.setProps({
+      leftTab: 'messages', branchSearchTerm: 'Result', hasBranchSearch: true,
+      branchSearchResults: {
+        active: [{ id: 1, role: 'assistant', content, snippet: 'Result\uE200cite\uE202turn1' }],
+        inactive: [{ id: 2, role: 'user', content }],
+      },
+    });
+    const snippets = wrapper.findAll('.branch-item-snippet');
+    expect(snippets[0].text()).toBe('Result');
+    expect(snippets[0].attributes('title')).toBe('Result');
+    expect(snippets[0].get('mark').text()).toBe('Result');
+    expect(snippets[1].text()).toBe(content);
+    wrapper.unmount();
+  });
+
   it('explains short queries and exposes the ordered toggle in the selected language', async () => {
     setPreferredLocale('ru');
     const wrapper = mountSidebar([]);
