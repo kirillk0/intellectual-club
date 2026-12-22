@@ -125,7 +125,7 @@ describe('ChatMessageBubble fork timeline', () => {
       id: index + 2, sequence: index + 1, kind: 'media', item_type: 'artifact',
       media: {
         external_id: `content-${index}`, file_external_id: id, filename: 'map.png', mime_type: 'image/png',
-        size_bytes: 1024 * 1024 + index, sha256: '', is_image: true,
+        size_bytes: 1024 * 1024 + index, width: 480, height: 540, sha256: '', is_image: true,
       },
     }));
     const message: ChatBranchMessage = {
@@ -139,6 +139,8 @@ describe('ChatMessageBubble fork timeline', () => {
     const body = wrapper.get('.message-content');
     expect(body.findAll('img')).toHaveLength(1);
     expect(body.get('img').attributes('src')).toBe(`/api/bff/chat-files/${smallId}?inline=1`);
+    expect(body.get('img').attributes()).toMatchObject({ width: '480', height: '540', loading: 'lazy' });
+    expect(body.get('img').classes()).not.toContain('chat-image-pending');
     const link = body.get('a');
     expect(link.text()).toBe('Открыть изображение «Карта»');
     expect(link.attributes('href')).toBe(`/api/bff/chat-files/${largeId}`);

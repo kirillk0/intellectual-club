@@ -59,6 +59,29 @@ export function useChatMessageWindow(branch: Ref<ChatBranchMessage[]>, active: R
     if (active.value && remaining.value) setEnd(end.value + PAGE_SIZE);
   };
 
+  const compensateScroll = (displacement: number) => {
+    // WebKit truncates fractional scrolls, particularly with scaled images.
+    const delta = Math.round(displacement);
+    if (delta) window.scrollBy(0, delta);
+  };
+
+  const onImageLoad = (event: Event) => {
+    const image = event.target;
+    if (!(image instanceof HTMLImageElement) || !image.classList.contains('chat-image-pending')) return;
+
+    // Only anchor images above the reading area. A picture further down the
+    // screen should expand in place, not scroll the reader past it.
+    const anchor = active.value && !printing.value && window.scrollY > 0 &&
+      image.getBoundingClientRect().top < window.innerHeight / 4
+      ? image.closest('.message') : null;
+    const bottom = anchor?.getBoundingClientRect().bottom;
+    image.classList.remove('chat-image-pending');
+    if (!anchor || bottom === undefined) return;
+
+    // Compare in the same event, after any user scroll and browser anchoring.
+    compensateScroll(anchor.getBoundingClientRect().bottom - bottom);
+  };
+
   const showEarlier = async () => {
     const anchor = marker.value?.nextElementSibling;
     if (!anchor?.isConnected || !start.value || !active.value) return;
@@ -68,8 +91,7 @@ export function useChatMessageWindow(branch: Ref<ChatBranchMessage[]>, active: R
     if (!anchor.isConnected || !active.value) return;
     // Measure the remaining displacement, not scrollHeight: some browsers
     // already anchor the viewport and a reply may be growing below us.
-    const delta = anchor.getBoundingClientRect().top - top;
-    if (delta) window.scrollBy(0, delta);
+    compensateScroll(anchor.getBoundingClientRect().top - top);
   };
 
   const observeEdge = (
@@ -104,5 +126,5 @@ export function useChatMessageWindow(branch: Ref<ChatBranchMessage[]>, active: R
     window.removeEventListener('afterprint', afterPrint);
   });
 
-  return { start, remaining, messages, reset, reveal, setMarker, setLaterMarker, showEarlier, showLater };
+  return { start, remaining, messages, reset, reveal, setMarker, setLaterMarker, showEarlier, showLater, onImageLoad };
 }

@@ -9,6 +9,7 @@ defmodule IntellectualClubWeb.Bff.ChatBranchPayload do
   alias IntellectualClub.Chat.ChatMessageItem
   alias IntellectualClub.Chat.ChatMessageStep
   alias IntellectualClub.Chat.SubchatCosts
+  alias IntellectualClub.Files.ImageVerdicts
   alias IntellectualClubWeb.Bff.Serializer
 
   require Ash.Query
@@ -56,6 +57,7 @@ defmodule IntellectualClubWeb.Bff.ChatBranchPayload do
 
       Serializer.branch_message_light(message, branch_meta_by_id, bookmarked_message_ids, extras)
     end)
+    |> with_image_dimensions([Access.all(), :content, :media, Access.all(), :media])
   end
 
   def message(%ChatMessage{} = message, actor, opts \\ []) do
@@ -81,9 +83,40 @@ defmodule IntellectualClubWeb.Bff.ChatBranchPayload do
            step_count: length(summaries),
            steps: summaries,
            selected_step_id: selected_step_id,
-           step: if(step, do: Serializer.step(step), else: nil)
+           step: if(step, do: working_step(step), else: nil)
          }}
       end
+    end
+  end
+
+  def working_step(step) do
+    step
+    |> Serializer.step()
+    |> with_image_dimensions([:items, Access.all(), :contents, Access.all(), :media])
+  end
+
+  # Only look up hashes from already authorized descriptors. Never open files
+  # or run image checks while rendering a branch, including on a cache miss.
+  defp with_image_dimensions(payload, path) do
+    hashes = for %{is_image: true, sha256: hash} <- List.flatten(get_in(payload, path)), do: hash
+
+    with [_ | _] <- hashes,
+         {:ok, verdicts} <- ImageVerdicts.load(hashes) do
+      update_in(payload, path, fn
+        %{is_image: true, sha256: hash} = media ->
+          verdict = verdicts[hash]
+
+          if ImageVerdicts.classify(verdict) == :valid do
+            Map.merge(media, Map.take(verdict, [:width, :height]))
+          else
+            media
+          end
+
+        media ->
+          media
+      end)
+    else
+      _ -> payload
     end
   end
 

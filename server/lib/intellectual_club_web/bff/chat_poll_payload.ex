@@ -511,7 +511,7 @@ defmodule IntellectualClubWeb.Bff.ChatPollPayload do
         |> Ash.read_one!(actor: actor)
         |> case do
           nil -> nil
-          step -> Serializer.step(step)
+          step -> ChatBranchPayload.working_step(step)
         end
       end)
     end

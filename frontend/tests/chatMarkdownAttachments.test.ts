@@ -39,6 +39,14 @@ describe('chat Markdown attachment references', () => {
     }
   });
 
+  it('only holds unsized live images until the chat can measure their expansion', () => {
+    const root = render(`![External](https://example.com/image.png) <img src="file://${fileId}" width="42">`);
+    expect(root.querySelectorAll('img.chat-image-pending')).toHaveLength(1);
+    expect(root.querySelector('img.chat-image-pending')?.getAttribute('alt')).toBe('External');
+    expect(root.querySelector('img.chat-attachment-image')?.getAttribute('width')).toBe('42');
+    expect(render('![External](https://example.com/image.png)', false).querySelector('.chat-image-pending')).toBeNull();
+  });
+
   it('supports reference-style Markdown, multiple files and uppercase UUIDs', () => {
     const root = render(`[First][file]\n\n![Second](file://${otherFileId})\n\n[file]: file://${fileId.toUpperCase()}`);
 
@@ -50,7 +58,7 @@ describe('chat Markdown attachment references', () => {
     const root = document.createElement('div');
     root.innerHTML = renderChatMessageHtml(
       `[![](file://${fileId})](file://${fileId})\n\n<a href="https://example.com"><img src="file://${fileId}" alt="&lt;img src=x&gt;"></a>`,
-      { attachmentLinks: true, largeImageIds: new Set([fileId]) }
+      { attachmentLinks: true, imageHints: new Map([[fileId, 'link']]) }
     );
     expect(root.querySelector('img, a a')).toBeNull();
     expect([...root.querySelectorAll('a')].map((link) => link.getAttribute('href'))).toEqual([

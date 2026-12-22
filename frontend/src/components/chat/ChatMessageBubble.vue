@@ -403,7 +403,7 @@ import {
   clickedChatAttachmentFileId,
   enhanceRenderedChatMessageHtml,
   handleChatImageError,
-  largeImageFileIds,
+  chatImageHints,
   renderChatMessageHtml,
 } from '@/utils/chatMarkdown';
 import ChatMessageWorkingBlock from '@/components/chat/ChatMessageWorkingBlock.vue';
@@ -653,12 +653,12 @@ const displayItemIdentity = chatMessageDisplayItemIdentity;
 const messageMediaContents = computed(() =>
   (msg.value.content?.media || []).slice().sort(sortBySequence).filter((content) => content.kind === 'media')
 );
-const largeImageIds = computed(() => largeImageFileIds(messageMediaContents.value));
+const imageHints = computed(() => chatImageHints(messageMediaContents.value));
 const renderMessage = (text: string) => renderChatMessageHtml(text, {
   highlightCode: shouldHighlightCode.value,
   codeCopyButtons: true,
   attachmentLinks: true,
-  largeImageIds: largeImageIds.value,
+  imageHints: imageHints.value,
 });
 
 type StructuredHandoffEntry = {

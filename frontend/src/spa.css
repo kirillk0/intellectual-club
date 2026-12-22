@@ -1897,6 +1897,13 @@ select.full {
   text-decoration-thickness: 0.12em;
 }
 
+/* Hold unsized images at a stable, lazy-loadable size until the chat can
+   measure and reveal them in a single load event. */
+.message-list img.chat-image-pending {
+  width: 1px;
+  height: 1px;
+}
+
 .chat-attachment-image {
   max-width: 100%;
   height: auto;

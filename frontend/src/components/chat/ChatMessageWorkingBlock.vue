@@ -349,7 +349,7 @@ import {
   clickedChatAttachmentFileId,
   enhanceRenderedChatMessageHtml,
   handleChatImageError,
-  largeImageFileIds,
+  chatImageHints,
   renderChatMessageHtml as renderMessage,
 } from '@/utils/chatMarkdown';
 import { copyTextWithFallback } from '@/utils/clipboard';
@@ -705,12 +705,12 @@ const scheduleHighlightWorkingJsonBlocks = () => {
 onMounted(scheduleHighlightWorkingJsonBlocks);
 onUpdated(scheduleHighlightWorkingJsonBlocks);
 
-const largeImageIds = computed(() => largeImageFileIds([
+const imageHints = computed(() => chatImageHints([
   ...(props.messageMedia || []),
   ...(currentStep.value?.items || []).flatMap((item) => item.contents || []),
 ]));
 const renderCache = new Map<string, string>();
-watch([effectiveLocale, () => [...largeImageIds.value].join(',')], () => renderCache.clear());
+watch([effectiveLocale, () => JSON.stringify([...imageHints.value])], () => renderCache.clear());
 
 const renderHtml = (text: string) => {
   const highlightCode = isMessageFinished.value;
@@ -718,7 +718,7 @@ const renderHtml = (text: string) => {
   const cached = renderCache.get(key);
   if (cached != null) return cached;
 
-  const html = renderMessage(text, { highlightCode, attachmentLinks: true, largeImageIds: largeImageIds.value });
+  const html = renderMessage(text, { highlightCode, attachmentLinks: true, imageHints: imageHints.value });
   if (renderCache.size > 100) renderCache.clear();
   renderCache.set(key, html);
   return html;

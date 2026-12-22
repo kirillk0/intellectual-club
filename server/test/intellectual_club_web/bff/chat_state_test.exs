@@ -570,6 +570,34 @@ defmodule IntellectualClubWeb.Bff.ChatStateTest do
       assert Enum.map(assistant["content"]["parts"], & &1["text"]) == ["Ordinary answer"]
     end
 
+    test "branch and working step reserve only known, current image dimensions" do
+      %{user: actor} = user_fixture()
+      chat = create_empty_chat!(actor)
+      message = create_message!(actor, chat)
+      step = create_step!(actor, message)
+      item = create_item!(actor, step, type: :artifact)
+
+      [known, stale, _unknown] =
+        for width <- 1..3 do
+          file = create_file!(filename: "map.png", mime_type: "image/png", payload: png(width, 4))
+          create_content!(actor, item, kind: :media, file_id: file.id, sequence: width)
+          file
+        end
+
+      image_verdict!(known.sha256, width: 1, height: 4)
+      image_verdict!(stale.sha256, check_version: 0)
+      branch = ChatBranchPayload.message(message, actor)
+
+      assert {:ok, %{step: %{items: [artifact]}}} =
+               ChatBranchPayload.working_payload(message.id, step.id, actor)
+
+      for contents <- [branch.content.media, artifact.contents] do
+        assert [%{media: %{width: 1, height: 4}}, old, missing] = contents
+        refute Map.has_key?(old.media, :width)
+        refute Map.has_key?(missing.media, :height)
+      end
+    end
+
     test "assistant checkpoint pairs stay ordered with archives in persisted and runtime content",
          %{conn: conn} do
       %{user: actor} = fixture = user_fixture()

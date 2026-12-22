@@ -149,7 +149,7 @@
         />
 
         <section class="card chat-window" :style="getChatWindowGridStyle()" :ref="chatWindowRefEl">
-          <div class="message-list">
+          <div class="message-list" @load.capture="vm.messageWindow.onImageLoad">
             <RouterLink
               v-if="!vm.messageWindow.start && vm.parentRelationBanner"
               class="chat-relation-banner chat-relation-banner--parent"

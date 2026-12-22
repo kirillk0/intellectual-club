@@ -125,7 +125,7 @@ async function mountViewModel(path = '/chats/1', previousPath?: string, renderMe
   const Harness = defineComponent({
     setup() {
       viewModel = useChatViewModel();
-      return () => h('div', renderMessages
+      return () => h('div', { onLoadCapture: viewModel.messageWindow.onImageLoad }, renderMessages
         ? [
             viewModel.messageWindow.start.value ? h('button', { ref: viewModel.messageWindow.setMarker }) : null,
             ...viewModel.messageWindow.messages.value.map(({ msg, idx }) => h(ChatMessageBubble, {
@@ -221,6 +221,36 @@ describe('useChatViewModel loading', () => {
     vm.branch.value = vm.branch.value.slice(0, 3);
     await flushPromises();
     expect(numbers()).toEqual(['#1', '#2', '#3']);
+  });
+
+  it('anchors only the uncorrected expansion of late images above the reading area', async () => {
+    setupLongBranch();
+    vi.stubGlobal('scrollY', 500);
+    vi.stubGlobal('innerHeight', 740);
+    const scroll = vi.fn();
+    vi.stubGlobal('scrollBy', scroll);
+    const { viewModel: vm } = await mountViewModel('/chats/1', undefined, true);
+    await flushPromises();
+    await vm.messageWindow.showEarlier();
+    const message = activeWrapper!.get('.message').element;
+    const image = document.createElement('img');
+    message.append(image);
+    const load = (top: number, adjustment: number) => {
+      image.classList.add('chat-image-pending');
+      image.getBoundingClientRect = () => ({ top } as DOMRect);
+      message.getBoundingClientRect = () => ({
+        bottom: image.classList.contains('chat-image-pending') ? 230 : 230 + adjustment,
+      } as DOMRect);
+      image.dispatchEvent(new Event('load'));
+      expect(image.classList.contains('chat-image-pending')).toBe(false);
+    };
+    load(79, 539.75);
+    expect(scroll).toHaveBeenCalledWith(0, 540);
+    load(-500, 0);
+    load(400, 540);
+    vi.stubGlobal('scrollY', 0);
+    load(79, 540);
+    expect(scroll).toHaveBeenCalledTimes(1);
   });
 
   it('jumps across a long branch without mounting the gap and pages forward from the target', async () => {

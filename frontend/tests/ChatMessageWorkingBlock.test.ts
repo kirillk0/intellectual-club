@@ -68,6 +68,11 @@ describe('ChatMessageWorkingBlock canonical trace', () => {
         },
       }],
     };
+    const media = artifact.contents![0]!.media!;
+    await wrapper.setProps({ messageMedia: [{
+      ...artifact.contents![0]!, media: { ...media, size_bytes: 512, width: 640, height: 360 },
+    }] });
+    expect(wrapper.get('.working-item-body img').attributes()).toMatchObject({ width: '640', height: '360' });
     await wrapper.setProps({ selectedStep: { ...step, items: [...step.items!, artifact] } });
     expect(wrapper.find('.working-item-body img').exists()).toBe(false);
     expect(wrapper.get('.working-item-body a').text()).toBe('View image “Map”');

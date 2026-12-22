@@ -309,6 +309,8 @@ export type ChatMessageContent = {
     mime_type: string;
     size_bytes: number;
     sha256: string;
+    width?: number | null;
+    height?: number | null;
     is_image: boolean;
   } | null;
 };

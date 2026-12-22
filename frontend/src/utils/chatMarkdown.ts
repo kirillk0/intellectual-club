@@ -735,10 +735,13 @@ const addSafeExternalLinkTargets = (root: HTMLElement) => {
   });
 };
 
-const applyImageLoadingDefaults = (root: HTMLElement) => {
+const applyImageLoadingDefaults = (root: HTMLElement, liveChat: boolean) => {
   root.querySelectorAll<HTMLImageElement>('img').forEach((image) => {
     image.setAttribute('loading', 'lazy');
     image.setAttribute('decoding', 'async');
+    if (liveChat && image.hasAttribute('src') && !image.hasAttribute('width') && !image.hasAttribute('height')) {
+      image.classList.add('chat-image-pending');
+    }
   });
 };
 
@@ -746,14 +749,21 @@ const applyImageLoadingDefaults = (root: HTMLElement) => {
 const MAX_INLINE_IMAGE_BYTES = 1024 * 1024;
 const attachmentPath = /^\/api\/bff\/chat-files\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu;
 
-export const largeImageFileIds = (contents: ChatMessageContent[]) => {
-  const ids = new Set<string>();
+type ImageHint = 'link' | { width: number; height: number };
+
+export const chatImageHints = (contents: ChatMessageContent[]) => {
+  const hints = new Map<string, ImageHint>();
   for (const { media } of contents) {
-    if (media?.file_external_id && media.size_bytes > MAX_INLINE_IMAGE_BYTES) {
-      ids.add(media.file_external_id.toLowerCase());
+    if (!media?.file_external_id) continue;
+    const id = media.file_external_id.toLowerCase();
+    const { width, height } = media;
+    if (media.size_bytes > MAX_INLINE_IMAGE_BYTES) {
+      hints.set(id, 'link');
+    } else if (width && height && width > 0 && height > 0 && !hints.has(id)) {
+      hints.set(id, { width, height });
     }
   }
-  return ids;
+  return hints;
 };
 
 const replaceImageWithLink = (image: Element, url: string) => {
@@ -783,12 +793,14 @@ const replaceImageWithLink = (image: Element, url: string) => {
 // A file from another message can return 204 for an inline request. Its full preview still works.
 export const handleChatImageError = (event: Event) => {
   const image = event.target;
-  if (!(image instanceof HTMLImageElement) || !image.classList.contains('chat-attachment-image')) return;
+  if (!(image instanceof HTMLImageElement)) return;
+  image.classList.remove('chat-image-pending');
+  if (!image.classList.contains('chat-attachment-image')) return;
   const url = image.getAttribute('src')?.split('?')[0];
   if (url && attachmentPath.test(url)) replaceImageWithLink(image, url);
 };
 
-const resolveAttachmentReferences = (root: HTMLElement, largeImageIds?: ReadonlySet<string>) => {
+const resolveAttachmentReferences = (root: HTMLElement, imageHints?: ReadonlyMap<string, ImageHint>) => {
   const fileReference = /^file:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu;
 
   root.querySelectorAll<HTMLAnchorElement | HTMLImageElement>('a[href], img[src]').forEach((element) => {
@@ -802,7 +814,12 @@ const resolveAttachmentReferences = (root: HTMLElement, largeImageIds?: Readonly
     const fileId = match[1].toLowerCase();
     const url = `/api/bff/chat-files/${fileId}`;
     if (isImage) {
-      if (largeImageIds?.has(fileId)) return replaceImageWithLink(element, url);
+      const hint = imageHints?.get(fileId);
+      if (hint === 'link') return replaceImageWithLink(element, url);
+      if (hint && !element.hasAttribute('width') && !element.hasAttribute('height')) {
+        element.setAttribute('width', String(hint.width));
+        element.setAttribute('height', String(hint.height));
+      }
       element.setAttribute('src', `${url}?inline=1`);
       element.classList.add('chat-attachment-image');
     } else {
@@ -824,7 +841,7 @@ export const clickedChatAttachmentFileId = (event: MouseEvent): string | null =>
 
 export const renderChatMessageHtml = (
   content: string | null | undefined,
-  options?: { highlightCode?: boolean; codeCopyButtons?: boolean; attachmentLinks?: boolean; largeImageIds?: ReadonlySet<string> }
+  options?: { highlightCode?: boolean; codeCopyButtons?: boolean; attachmentLinks?: boolean; imageHints?: ReadonlyMap<string, ImageHint> }
 ) => {
   const raw = content == null || content === '' ? '…' : content;
   const prepared = prepareMarkdownMath(raw);
@@ -837,7 +854,7 @@ export const renderChatMessageHtml = (
   wrapper.innerHTML = html;
 
   if (options?.attachmentLinks) {
-    resolveAttachmentReferences(wrapper, options.largeImageIds);
+    resolveAttachmentReferences(wrapper, options.imageHints);
   }
 
   highlightQuotes(wrapper);
@@ -853,7 +870,7 @@ export const renderChatMessageHtml = (
   sanitizedTemplate.content.append(sanitizedWrapper);
   sanitizedWrapper.innerHTML = sanitized;
   addSafeExternalLinkTargets(sanitizedWrapper);
-  applyImageLoadingDefaults(sanitizedWrapper);
+  applyImageLoadingDefaults(sanitizedWrapper, Boolean(options?.attachmentLinks));
   return wrapTables(sanitizedWrapper.innerHTML);
 };
 
