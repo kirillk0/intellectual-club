@@ -1035,6 +1035,7 @@ export const ruMessages: Record<string, string> = {
   'Show context': 'Показать контекст',
   'Show filters': 'Показать фильтры',
   'Show earlier messages': 'Показать предыдущие сообщения',
+  'Show later messages': 'Показать следующие сообщения',
   'Show full text': 'Показать полностью',
   'Show library': 'Показать библиотеку',
   'Show model options': 'Показать настройки модели',

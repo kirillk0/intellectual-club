@@ -330,6 +330,7 @@ export function useChatContextPanel(params: Params) {
   ) => {
     const last = params.branch.value[params.branch.value.length - 1];
     if (!last?.id) return;
+    if (!messageRefs.has(last.id)) params.revealMessage(last.id);
 
     await nextTick();
     await waitForAnimationFrame();
@@ -354,7 +355,8 @@ export function useChatContextPanel(params: Params) {
     }
     const el = messageRefs.get(id);
     if (!el) return;
-    el.scrollIntoView({ behavior: mounted ? 'smooth' : 'auto', block: 'start' });
+    const nearby = mounted && Math.abs(el.getBoundingClientRect().top) <= 2 * window.innerHeight;
+    el.scrollIntoView({ behavior: nearby ? 'smooth' : 'auto', block: 'start' });
     if (params.isMobile.value) {
       params.leftOpen.value = false;
     }

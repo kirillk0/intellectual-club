@@ -132,6 +132,7 @@ async function mountViewModel(path = '/chats/1', previousPath?: string, renderMe
               key: msg.id, message: msg, index: idx,
               registerRef: (el) => viewModel.setMessageRef(msg.id, el),
             })),
+            viewModel.messageWindow.remaining.value ? h('button', { ref: viewModel.messageWindow.setLaterMarker }) : null,
           ]
         : []);
     },
@@ -168,9 +169,9 @@ describe('useChatViewModel loading', () => {
     vi.useRealTimers();
   });
 
-  const setupLongBranch = () => {
+  const setupLongBranch = (length = 20) => {
     const state = chatState(1);
-    state.branch = Array.from({ length: 20 }, (_, index) => ({
+    state.branch = Array.from({ length }, (_, index) => ({
       id: index + 101, role: 'user', status: 'done',
     }));
     apiMocks.get.mockImplementation(async (path: string) => {
@@ -220,6 +221,50 @@ describe('useChatViewModel loading', () => {
     vm.branch.value = vm.branch.value.slice(0, 3);
     await flushPromises();
     expect(numbers()).toEqual(['#1', '#2', '#3']);
+  });
+
+  it('jumps across a long branch without mounting the gap and pages forward from the target', async () => {
+    setupLongBranch(108);
+    const intersections = new Map<Element, () => void>();
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private notify: (entries: Partial<IntersectionObserverEntry>[]) => void) {}
+      observe(element: Element) {
+        intersections.set(element, () => this.notify([{ isIntersecting: true, target: element }]));
+      }
+      disconnect() {}
+    });
+    const scrolled: string[] = [];
+    HTMLElement.prototype.scrollIntoView = function () {
+      scrolled.push(this.querySelector('.message-number')?.textContent || '');
+    };
+    const { viewModel: vm } = await mountViewModel('/chats/1', undefined, true);
+    await vi.waitFor(() => expect(scrolled).toEqual(['#108']));
+    const numbers = () => activeWrapper!.findAll('.message-number').map((node) => node.text());
+    await vm.handleBranchItemClick(175);
+    expect(scrolled.at(-1)).toBe('#75');
+    expect(numbers()).toEqual(['#72', '#73', '#74', '#75', '#76', '#77']);
+    const target = activeWrapper!.findAll('.message')[3]!.element;
+    const later = target.parentElement!.lastElementChild!;
+    await vi.waitFor(() => expect(intersections.has(later)).toBe(true));
+    intersections.get(later)!();
+    await flushPromises();
+    expect(numbers().at(-1)).toBe('#83');
+    expect(activeWrapper!.findAll('.message')[3]!.element).toBe(target);
+
+    vm.branch.value.push({ id: 209, role: 'assistant', status: 'generating' });
+    await flushPromises();
+    expect(numbers().at(-1)).toBe('#83');
+    window.dispatchEvent(new Event('beforeprint'));
+    await flushPromises();
+    expect(numbers()).toHaveLength(109);
+    window.dispatchEvent(new Event('afterprint'));
+    await flushPromises();
+    expect(numbers()).toHaveLength(12);
+
+    await vm.handleBranchItemClick(209);
+    expect(scrolled.at(-1)).toBe('#109');
+    expect(numbers()).toEqual(['#104', '#105', '#106', '#107', '#108', '#109']);
+    expect(vm.messageWindow.remaining.value).toBe(0);
   });
 
   it('reveals a deferred message before scrolling from a deep link or a search hit', async () => {

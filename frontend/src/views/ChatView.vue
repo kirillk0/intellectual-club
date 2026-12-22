@@ -247,7 +247,16 @@
               </div>
             </template>
 
-            <div v-if="vm.fallbackChildRelations.length" class="chat-relation-fallback">
+            <button
+              v-if="vm.messageWindow.remaining"
+              :ref="vm.messageWindow.setLaterMarker"
+              type="button"
+              class="link later-messages"
+              @click="vm.messageWindow.showLater"
+            >
+              {{ translate('Show later messages') }}
+            </button>
+            <div v-else-if="vm.fallbackChildRelations.length" class="chat-relation-fallback">
               <RouterLink
                 v-for="relation in vm.fallbackChildRelations"
                 :key="`relation-fallback-${relation.chat_id}`"
@@ -1258,7 +1267,12 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
-.chat-page .earlier-messages {
+.chat-page .message .bubble {
+  scroll-margin-top: calc(var(--app-header-height) + 8px);
+}
+
+.chat-page .earlier-messages,
+.chat-page .later-messages {
   display: block;
   margin: 0 auto 12px;
 }
